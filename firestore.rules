@@ -1,0 +1,683 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Primitives & Identity Helpers
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedFounder() {
+      return isVerifiedUser() && request.auth.token.email == 'tiramofarm@gmail.com';
+    }
+
+    function platformUserPath(uid) {
+      return /databases/$(database)/documents/platform_users/$(uid);
+    }
+
+    function isFounder() {
+      return isBootstrappedFounder() || (
+        isVerifiedUser() &&
+        exists(platformUserPath(request.auth.uid)) &&
+        get(platformUserPath(request.auth.uid)).data.platformRole == 'founder' &&
+        get(platformUserPath(request.auth.uid)).data.active == true
+      );
+    }
+
+    function isPlatformAdmin() {
+      return isFounder() || (
+        isVerifiedUser() &&
+        exists(platformUserPath(request.auth.uid)) &&
+        get(platformUserPath(request.auth.uid)).data.platformRole == 'platform_admin' &&
+        get(platformUserPath(request.auth.uid)).data.active == true
+      );
+    }
+
+    function isSupportAdmin() {
+      return isVerifiedUser() &&
+        exists(platformUserPath(request.auth.uid)) &&
+        get(platformUserPath(request.auth.uid)).data.platformRole == 'support_admin' &&
+        get(platformUserPath(request.auth.uid)).data.active == true;
+    }
+
+    function isPlatformStaff() {
+      return isPlatformAdmin() || isSupportAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Tenant Membership & Support Grant Helpers
+    // -------------------------------------------------------------------------
+    function membershipPath(tenantId, uid) {
+      return /databases/$(database)/documents/tenant_memberships/$(tenantId + '_' + uid);
+    }
+
+    function hasActiveMembership(tenantId) {
+      return isVerifiedUser() &&
+        exists(membershipPath(tenantId, request.auth.uid)) &&
+        get(membershipPath(tenantId, request.auth.uid)).data.status == 'active' &&
+        get(membershipPath(tenantId, request.auth.uid)).data.tenantId == tenantId;
+    }
+
+    function tenantRole(tenantId) {
+      return get(membershipPath(tenantId, request.auth.uid)).data.role;
+    }
+
+    function hasTenantRole(tenantId, allowedRoles) {
+      return hasActiveMembership(tenantId) && (tenantRole(tenantId) in allowedRoles);
+    }
+
+    function isTenantAdmin(tenantId) {
+      return hasTenantRole(tenantId, ['tenant_super_admin', 'admin']);
+    }
+
+    function supportGrantPath(tenantId, uid) {
+      return /databases/$(database)/documents/support_grants/$(tenantId + '_' + uid);
+    }
+
+    function hasActiveSupportGrant(tenantId) {
+      return isPlatformStaff() &&
+        exists(supportGrantPath(tenantId, request.auth.uid)) &&
+        get(supportGrantPath(tenantId, request.auth.uid)).data.active == true &&
+        get(supportGrantPath(tenantId, request.auth.uid)).data.tenantId == tenantId &&
+        get(supportGrantPath(tenantId, request.auth.uid)).data.expiresAt > request.time;
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidPlatformUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'platformRole', 'active', 'mfaEnabled', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'platformRole', 'active', 'mfaEnabled', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.platformRole in ['founder', 'platform_admin', 'support_admin', 'none'] &&
+        data.active is bool &&
+        data.mfaEnabled is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubscriptionPlan(data) {
+      return data.keys().hasAll(['planId', 'code', 'name', 'description', 'monthlyPrice', 'annualPrice', 'trialDays', 'maxUsers', 'maxLocations', 'storageQuotaMb', 'aiQuotaMonthly', 'features', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['planId', 'code', 'name', 'description', 'monthlyPrice', 'annualPrice', 'trialDays', 'maxUsers', 'maxLocations', 'storageQuotaMb', 'aiQuotaMonthly', 'features', 'active', 'createdAt', 'updatedAt']) &&
+        isValidId(data.planId) &&
+        data.code in ['starter', 'professional', 'enterprise'] &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.description is string && data.description.size() <= 400 &&
+        data.monthlyPrice is number && data.monthlyPrice >= 0 &&
+        data.annualPrice is number && data.annualPrice >= 0 &&
+        data.trialDays is number && data.trialDays >= 0 &&
+        data.maxUsers is number && data.maxUsers >= 1 &&
+        data.maxLocations is number && data.maxLocations >= 1 &&
+        data.storageQuotaMb is number && data.storageQuotaMb >= 10 &&
+        data.aiQuotaMonthly is number && data.aiQuotaMonthly >= 0 &&
+        data.features is list && data.features.size() <= 30 &&
+        (data.features.size() == 0 || data.features[0] is string) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTenant(data) {
+      return data.keys().hasAll(['tenantId', 'name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'ownerUid', 'ownerEmail', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'trialEndsAt', 'subscriptionEndsAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'ownerUid', 'ownerEmail', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'trialEndsAt', 'subscriptionEndsAt', 'createdAt', 'updatedAt']) &&
+        isValidId(data.tenantId) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.phone is string && data.phone.size() <= 40 &&
+        data.address is string && data.address.size() <= 300 &&
+        data.businessType is string && data.businessType.size() <= 80 &&
+        data.status in ['pending', 'trial', 'active', 'past_due', 'suspended', 'cancelled', 'expired'] &&
+        isValidId(data.planId) &&
+        data.billingCycle in ['monthly', 'annual'] &&
+        isValidId(data.ownerUid) &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200 &&
+        data.storageUsedMb is number && data.storageUsedMb >= 0 &&
+        data.aiTokensUsed is number && data.aiTokensUsed >= 0 &&
+        data.memberCount is number && data.memberCount >= 1 &&
+        data.trialEndsAt is string && data.trialEndsAt.size() <= 40 &&
+        data.subscriptionEndsAt is string && data.subscriptionEndsAt.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMembership(data) {
+      return data.keys().hasAll(['membershipId', 'tenantId', 'uid', 'email', 'displayName', 'role', 'investorId', 'status', 'invitedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['membershipId', 'tenantId', 'uid', 'email', 'displayName', 'role', 'investorId', 'status', 'invitedBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.membershipId) &&
+        isValidId(data.tenantId) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.role in ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'investor', 'anggota'] &&
+        data.investorId is string && data.investorId.size() <= 128 &&
+        data.status in ['active', 'invited', 'suspended'] &&
+        data.invitedBy is string && data.invitedBy.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTenantRequest(data) {
+      return data.keys().hasAll(['companyName', 'email', 'phone', 'address', 'businessType', 'planId', 'requesterUid', 'status', 'reviewedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['companyName', 'email', 'phone', 'address', 'businessType', 'planId', 'requesterUid', 'status', 'reviewedBy', 'createdAt', 'updatedAt']) &&
+        data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.phone is string && data.phone.size() <= 40 &&
+        data.address is string && data.address.size() <= 300 &&
+        data.businessType is string && data.businessType.size() <= 80 &&
+        isValidId(data.planId) &&
+        isValidId(data.requesterUid) &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        data.reviewedBy is string && data.reviewedBy.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformSetting(data) {
+      return data.keys().hasAll(['registrationMode', 'maintenanceMode', 'paymentGatewayProvider', 'paymentGatewayEnabled', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['registrationMode', 'maintenanceMode', 'paymentGatewayProvider', 'paymentGatewayEnabled', 'updatedBy', 'updatedAt']) &&
+        data.registrationMode in ['approval_required', 'automatic'] &&
+        data.maintenanceMode is bool &&
+        data.paymentGatewayProvider is string && data.paymentGatewayProvider.size() <= 60 &&
+        data.paymentGatewayEnabled is bool &&
+        data.updatedBy is string && data.updatedBy.size() <= 128 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll(['title', 'body', 'type', 'targetScope', 'targetId', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['title', 'body', 'type', 'targetScope', 'targetId', 'createdBy', 'createdAt']) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 150 &&
+        data.body is string && data.body.size() >= 2 && data.body.size() <= 2000 &&
+        data.type in ['feature', 'maintenance', 'update', 'billing', 'important'] &&
+        data.targetScope in ['all', 'plan', 'tenant'] &&
+        data.targetId is string && data.targetId.size() <= 128 &&
+        data.createdBy is string && data.createdBy.size() <= 128 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSupportGrant(data) {
+      return data.keys().hasAll(['tenantId', 'supportUid', 'supportEmail', 'grantedByUid', 'reason', 'scope', 'expiresAt', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'supportUid', 'supportEmail', 'grantedByUid', 'reason', 'scope', 'expiresAt', 'active', 'createdAt', 'updatedAt']) &&
+        isValidId(data.tenantId) &&
+        isValidId(data.supportUid) &&
+        data.supportEmail is string && data.supportEmail.size() <= 200 &&
+        isValidId(data.grantedByUid) &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 300 &&
+        data.scope in ['read_only', 'diagnostic'] &&
+        data.expiresAt is timestamp &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSupportTicket(data) {
+      return data.keys().hasAll(['tenantId', 'tenantName', 'requesterUid', 'requesterEmail', 'subject', 'category', 'priority', 'status', 'description', 'rating', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'tenantName', 'requesterUid', 'requesterEmail', 'subject', 'category', 'priority', 'status', 'description', 'rating', 'createdAt', 'updatedAt']) &&
+        isValidId(data.tenantId) &&
+        data.tenantName is string && data.tenantName.size() <= 120 &&
+        isValidId(data.requesterUid) &&
+        data.requesterEmail is string && data.requesterEmail.size() <= 200 &&
+        data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 160 &&
+        data.category is string && data.category.size() <= 60 &&
+        data.priority in ['low', 'medium', 'high', 'urgent'] &&
+        data.status in ['open', 'in_progress', 'resolved', 'closed'] &&
+        data.description is string && data.description.size() <= 2000 &&
+        data.rating is number && data.rating >= 0 && data.rating <= 5 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformPayment(data) {
+      return data.keys().hasAll(['tenantId', 'planId', 'amount', 'currency', 'method', 'status', 'invoiceNumber', 'externalRef', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'planId', 'amount', 'currency', 'method', 'status', 'invoiceNumber', 'externalRef', 'createdAt', 'updatedAt']) &&
+        isValidId(data.tenantId) &&
+        isValidId(data.planId) &&
+        data.amount is number && data.amount >= 0 &&
+        data.currency is string && data.currency.size() <= 10 &&
+        data.method in ['va', 'qris', 'ewallet', 'bank_transfer', 'card'] &&
+        data.status in ['pending', 'paid', 'failed', 'refunded'] &&
+        data.invoiceNumber is string && data.invoiceNumber.size() <= 60 &&
+        data.externalRef is string && data.externalRef.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFeatureFlag(data) {
+      return data.keys().hasAll(['key', 'name', 'description', 'enabledGlobally', 'enabledPlans', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['key', 'name', 'description', 'enabledGlobally', 'enabledPlans', 'updatedBy', 'updatedAt']) &&
+        isValidId(data.key) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.description is string && data.description.size() <= 300 &&
+        data.enabledGlobally is bool &&
+        data.enabledPlans is list && data.enabledPlans.size() <= 10 &&
+        (data.enabledPlans.size() == 0 || data.enabledPlans[0] is string) &&
+        data.updatedBy is string && data.updatedBy.size() <= 128 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformAuditLog(data) {
+      return data.keys().hasAll(['actorUid', 'actorEmail', 'action', 'module', 'targetId', 'beforeSummary', 'afterSummary', 'reason', 'createdAt']) &&
+        data.keys().hasOnly(['actorUid', 'actorEmail', 'action', 'module', 'targetId', 'beforeSummary', 'afterSummary', 'reason', 'createdAt']) &&
+        isValidId(data.actorUid) &&
+        data.actorEmail is string && data.actorEmail.size() <= 200 &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
+        data.module is string && data.module.size() >= 2 && data.module.size() <= 80 &&
+        data.targetId is string && data.targetId.size() <= 128 &&
+        data.beforeSummary is string && data.beforeSummary.size() <= 500 &&
+        data.afterSummary is string && data.afterSummary.size() <= 500 &&
+        data.reason is string && data.reason.size() <= 300 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidTenantRecordBase(data, tenantId) {
+      return data.tenantId == tenantId &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTenantAuditLog(data, tenantId) {
+      return data.keys().hasAll(['tenantId', 'actorUid', 'actorEmail', 'role', 'module', 'action', 'beforeValue', 'afterValue', 'reason', 'createdAt']) &&
+        data.keys().hasOnly(['tenantId', 'actorUid', 'actorEmail', 'role', 'module', 'action', 'beforeValue', 'afterValue', 'reason', 'createdAt']) &&
+        data.tenantId == tenantId &&
+        isValidId(data.actorUid) &&
+        data.actorEmail is string && data.actorEmail.size() <= 200 &&
+        data.role is string && data.role.size() <= 60 &&
+        data.module is string && data.module.size() <= 60 &&
+        data.action is string && data.action.size() <= 80 &&
+        data.beforeValue is string && data.beforeValue.size() <= 800 &&
+        data.afterValue is string && data.afterValue.size() <= 800 &&
+        data.reason is string && data.reason.size() <= 300 &&
+        data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Connection Probe
+    // -------------------------------------------------------------------------
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // -------------------------------------------------------------------------
+    // Platform Collections
+    // -------------------------------------------------------------------------
+    match /platform_users/{uid} {
+      allow get: if isVerifiedUser() && isValidId(uid) && (request.auth.uid == uid || isPlatformAdmin());
+      allow list: if isPlatformAdmin();
+      allow create: if isVerifiedUser() && isValidId(uid) && isValidPlatformUser(incoming()) &&
+        incoming().uid == uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (uid == request.auth.uid && isBootstrappedFounder() && incoming().platformRole == 'founder') ||
+          (uid == request.auth.uid && incoming().platformRole == 'none' && incoming().active == true) ||
+          (isFounder() && incoming().platformRole in ['platform_admin', 'support_admin', 'none'])
+        );
+      allow update: if isVerifiedUser() && isValidId(uid) && isValidPlatformUser(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'mfaEnabled', 'updatedAt'])) ||
+          (isFounder() && existing().platformRole != 'founder' && incoming().diff(existing()).affectedKeys().hasOnly(['platformRole', 'active', 'displayName', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /subscription_plans/{planId} {
+      allow get: if isSignedIn() && isValidId(planId);
+      allow list: if isSignedIn();
+      allow create: if isFounder() && isValidId(planId) && isValidSubscriptionPlan(incoming()) &&
+        incoming().planId == planId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isFounder() && isValidId(planId) && isValidSubscriptionPlan(incoming()) &&
+        incoming().planId == existing().planId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'monthlyPrice', 'annualPrice', 'trialDays', 'maxUsers', 'maxLocations', 'storageQuotaMb', 'aiQuotaMonthly', 'features', 'active', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /platform_settings/{settingId} {
+      allow get: if isSignedIn() && isValidId(settingId);
+      allow list: if isPlatformStaff();
+      allow create: if isFounder() && isValidId(settingId) && isValidPlatformSetting(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isFounder() && isValidId(settingId) && isValidPlatformSetting(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['registrationMode', 'maintenanceMode', 'paymentGatewayProvider', 'paymentGatewayEnabled', 'updatedBy', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /feature_flags/{flagId} {
+      allow get: if isSignedIn() && isValidId(flagId);
+      allow list: if isSignedIn();
+      allow create, update: if isFounder() && isValidId(flagId) && isValidFeatureFlag(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /platform_announcements/{announcementId} {
+      allow get: if isSignedIn() && isValidId(announcementId);
+      allow list: if isSignedIn();
+      allow create: if isFounder() && isValidId(announcementId) && isValidAnnouncement(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if isFounder() && isValidId(announcementId);
+    }
+
+    match /tenant_requests/{requestId} {
+      allow get: if isVerifiedUser() && isValidId(requestId) && (existing().requesterUid == request.auth.uid || isPlatformAdmin());
+      allow list: if isVerifiedUser() && (isPlatformAdmin() || resource.data.requesterUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(requestId) && isValidTenantRequest(incoming()) &&
+        incoming().requesterUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isPlatformAdmin() && isValidId(requestId) && isValidTenantRequest(incoming()) &&
+        incoming().requesterUid == existing().requesterUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /tenants/{tenantId} {
+      allow get: if isVerifiedUser() && isValidId(tenantId) && (hasActiveMembership(tenantId) || isPlatformStaff());
+      allow list: if isVerifiedUser() && (isPlatformStaff() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(tenantId) && isValidTenant(incoming()) &&
+        incoming().tenantId == tenantId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isPlatformAdmin() ||
+          (
+            incoming().ownerUid == request.auth.uid &&
+            incoming().status == 'trial' &&
+            exists(/databases/$(database)/documents/platform_settings/global) &&
+            get(/databases/$(database)/documents/platform_settings/global).data.registrationMode == 'automatic'
+          )
+        );
+      allow update: if isVerifiedUser() && isValidId(tenantId) && isValidTenant(incoming()) &&
+        incoming().tenantId == existing().tenantId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (isPlatformAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'planId', 'billingCycle', 'trialEndsAt', 'subscriptionEndsAt', 'updatedAt'])) ||
+          (hasTenantRole(tenantId, ['tenant_super_admin']) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'address', 'businessType', 'planId', 'billingCycle', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'updatedAt']))
+        );
+      allow delete: if false;
+
+      // -----------------------------------------------------------------------
+      // Tenant Subcollections — Strict Tenant Isolation
+      // -----------------------------------------------------------------------
+      match /invitations/{invitationId} {
+        allow get: if isVerifiedUser() && isValidId(tenantId) && isValidId(invitationId) &&
+          (isTenantAdmin(tenantId) || existing().email == request.auth.token.email);
+        allow list: if isVerifiedUser() && isValidId(tenantId) &&
+          (isTenantAdmin(tenantId) || resource.data.email == request.auth.token.email);
+        allow create: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(invitationId) &&
+          isValidTenantRecordBase(incoming(), tenantId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() && isValidId(tenantId) && isValidId(invitationId) &&
+          isValidTenantRecordBase(incoming(), tenantId) &&
+          incoming().tenantId == existing().tenantId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (isTenantAdmin(tenantId) || (existing().email == request.auth.token.email && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])));
+        allow delete: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(invitationId);
+      }
+
+      match /investors/{investorId} {
+        allow get: if isValidId(tenantId) && isValidId(investorId) && (
+          hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) ||
+          hasActiveSupportGrant(tenantId) ||
+          (hasTenantRole(tenantId, ['investor']) && get(membershipPath(tenantId, request.auth.uid)).data.investorId == investorId)
+        );
+        allow list: if isValidId(tenantId) && (
+          hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) ||
+          hasActiveSupportGrant(tenantId)
+        );
+        allow create: if hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance']) &&
+          isValidId(tenantId) && isValidId(investorId) &&
+          isValidTenantRecordBase(incoming(), tenantId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance']) &&
+          isValidId(tenantId) && isValidId(investorId) &&
+          isValidTenantRecordBase(incoming(), tenantId) &&
+          incoming().tenantId == existing().tenantId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time;
+        allow delete: if hasTenantRole(tenantId, ['tenant_super_admin']) && isValidId(tenantId) && isValidId(investorId);
+      }
+
+      match /profit_sharing/{cycleId} {
+        allow get: if isValidId(tenantId) && isValidId(cycleId) && (
+          hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) ||
+          hasActiveSupportGrant(tenantId) ||
+          (hasTenantRole(tenantId, ['investor']) && existing().status in ['approved', 'distributed'])
+        );
+        allow list: if isValidId(tenantId) && (
+          hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) ||
+          hasActiveSupportGrant(tenantId) ||
+          (hasTenantRole(tenantId, ['investor']) && resource.data.status in ['approved', 'distributed'])
+        );
+        allow create: if hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance']) &&
+          isValidId(tenantId) && isValidId(cycleId) &&
+          isValidTenantRecordBase(incoming(), tenantId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance']) &&
+          isValidId(tenantId) && isValidId(cycleId) &&
+          isValidTenantRecordBase(incoming(), tenantId) &&
+          incoming().tenantId == existing().tenantId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time;
+        allow delete: if hasTenantRole(tenantId, ['tenant_super_admin']) && isValidId(tenantId) && isValidId(cycleId);
+      }
+
+      match /audit_logs/{logId} {
+        allow get: if isValidId(tenantId) && isValidId(logId) && (isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId));
+        allow list: if isValidId(tenantId) && (isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId));
+        allow create: if hasActiveMembership(tenantId) && isValidId(tenantId) && isValidId(logId) &&
+          isValidTenantAuditLog(incoming(), tenantId) &&
+          incoming().actorUid == request.auth.uid &&
+          incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /{subCol}/{docId} {
+        allow get: if isValidId(tenantId) && isValidId(docId) &&
+          subCol in ['master_items', 'transactions', 'journal_entries', 'opex_budgets', 'assets', 'baglog_batches', 'production_records', 'climate_records', 'employees', 'attendance_payroll', 'customers', 'sales', 'suppliers', 'inventory_items', 'inventory_movements', 'purchase_orders', 'simulations', 'tasks', 'approvals', 'notifications', 'documents', 'financial_periods'] &&
+          (
+            hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'anggota']) ||
+            hasActiveSupportGrant(tenantId)
+          );
+        allow list: if isValidId(tenantId) &&
+          subCol in ['master_items', 'transactions', 'journal_entries', 'opex_budgets', 'assets', 'baglog_batches', 'production_records', 'climate_records', 'employees', 'attendance_payroll', 'customers', 'sales', 'suppliers', 'inventory_items', 'inventory_movements', 'purchase_orders', 'simulations', 'tasks', 'approvals', 'notifications', 'documents', 'financial_periods'] &&
+          (
+            hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'anggota']) ||
+            hasActiveSupportGrant(tenantId)
+          );
+        allow create: if isValidId(tenantId) && isValidId(docId) &&
+          subCol in ['master_items', 'transactions', 'journal_entries', 'opex_budgets', 'assets', 'baglog_batches', 'production_records', 'climate_records', 'employees', 'attendance_payroll', 'customers', 'sales', 'suppliers', 'inventory_items', 'inventory_movements', 'purchase_orders', 'simulations', 'tasks', 'approvals', 'notifications', 'documents', 'financial_periods'] &&
+          hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'anggota']) &&
+          isValidTenantRecordBase(incoming(), tenantId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(tenantId) && isValidId(docId) &&
+          subCol in ['master_items', 'transactions', 'journal_entries', 'opex_budgets', 'assets', 'baglog_batches', 'production_records', 'climate_records', 'employees', 'attendance_payroll', 'customers', 'sales', 'suppliers', 'inventory_items', 'inventory_movements', 'purchase_orders', 'simulations', 'tasks', 'approvals', 'notifications', 'documents', 'financial_periods'] &&
+          hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) &&
+          isValidTenantRecordBase(incoming(), tenantId) &&
+          incoming().tenantId == existing().tenantId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time;
+        allow delete: if isValidId(tenantId) && isValidId(docId) &&
+          subCol in ['master_items', 'transactions', 'journal_entries', 'opex_budgets', 'assets', 'baglog_batches', 'production_records', 'climate_records', 'employees', 'attendance_payroll', 'customers', 'sales', 'suppliers', 'inventory_items', 'inventory_movements', 'purchase_orders', 'simulations', 'tasks', 'approvals', 'notifications', 'documents', 'financial_periods'] &&
+          hasTenantRole(tenantId, ['tenant_super_admin', 'admin']);
+      }
+    }
+
+    match /tenant_memberships/{membershipId} {
+      allow get: if isVerifiedUser() && isValidId(membershipId) && (
+        existing().uid == request.auth.uid ||
+        isTenantAdmin(existing().tenantId)
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.uid == request.auth.uid ||
+        isTenantAdmin(resource.data.tenantId)
+      );
+      allow create: if isVerifiedUser() && isValidId(membershipId) && isValidMembership(incoming()) &&
+        membershipId == incoming().tenantId + '_' + incoming().uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isPlatformAdmin() ||
+          isTenantAdmin(incoming().tenantId) ||
+          (
+            incoming().uid == request.auth.uid &&
+            incoming().role == 'tenant_super_admin' &&
+            exists(/databases/$(database)/documents/tenants/$(incoming().tenantId)) &&
+            get(/databases/$(database)/documents/tenants/$(incoming().tenantId)).data.ownerUid == request.auth.uid
+          ) ||
+          (
+            incoming().uid == request.auth.uid &&
+            incoming().invitedBy != '' &&
+            exists(/databases/$(database)/documents/tenants/$(incoming().tenantId)/invitations/$(incoming().invitedBy)) &&
+            get(/databases/$(database)/documents/tenants/$(incoming().tenantId)/invitations/$(incoming().invitedBy)).data.email == request.auth.token.email &&
+            get(/databases/$(database)/documents/tenants/$(incoming().tenantId)/invitations/$(incoming().invitedBy)).data.role == incoming().role &&
+            get(/databases/$(database)/documents/tenants/$(incoming().tenantId)/invitations/$(incoming().invitedBy)).data.status == 'pending'
+          )
+        );
+      allow update: if isVerifiedUser() && isValidId(membershipId) && isValidMembership(incoming()) &&
+        incoming().membershipId == existing().membershipId &&
+        incoming().tenantId == existing().tenantId &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (isTenantAdmin(existing().tenantId) || isPlatformAdmin()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['role', 'investorId', 'status', 'displayName', 'updatedAt']);
+      allow delete: if isValidId(membershipId) && isTenantAdmin(existing().tenantId);
+    }
+
+    match /support_grants/{grantId} {
+      allow get: if isVerifiedUser() && isValidId(grantId) && (
+        isTenantAdmin(existing().tenantId) ||
+        existing().supportUid == request.auth.uid ||
+        isFounder()
+      );
+      allow list: if isVerifiedUser() && (
+        isFounder() ||
+        resource.data.supportUid == request.auth.uid ||
+        isTenantAdmin(resource.data.tenantId)
+      );
+      allow create: if isVerifiedUser() && isValidId(grantId) && isValidSupportGrant(incoming()) &&
+        grantId == incoming().tenantId + '_' + incoming().supportUid &&
+        isTenantAdmin(incoming().tenantId) &&
+        incoming().grantedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(grantId) && isValidSupportGrant(incoming()) &&
+        isTenantAdmin(existing().tenantId) &&
+        incoming().tenantId == existing().tenantId &&
+        incoming().supportUid == existing().supportUid &&
+        incoming().grantedByUid == existing().grantedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['active', 'expiresAt', 'scope', 'reason', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /support_tickets/{ticketId} {
+      allow get: if isVerifiedUser() && isValidId(ticketId) && (
+        isPlatformStaff() ||
+        hasActiveMembership(existing().tenantId)
+      );
+      allow list: if isVerifiedUser() && (
+        isPlatformStaff() ||
+        hasActiveMembership(resource.data.tenantId)
+      );
+      allow create: if isVerifiedUser() && isValidId(ticketId) && isValidSupportTicket(incoming()) &&
+        hasActiveMembership(incoming().tenantId) &&
+        incoming().requesterUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(ticketId) && isValidSupportTicket(incoming()) &&
+        incoming().tenantId == existing().tenantId &&
+        incoming().requesterUid == existing().requesterUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (isPlatformStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'priority', 'updatedAt'])) ||
+          (hasActiveMembership(existing().tenantId) && incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'status', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /platform_payments/{paymentId} {
+      allow get: if isVerifiedUser() && isValidId(paymentId) && (
+        isPlatformAdmin() ||
+        isTenantAdmin(existing().tenantId)
+      );
+      allow list: if isVerifiedUser() && (
+        isPlatformAdmin() ||
+        isTenantAdmin(resource.data.tenantId)
+      );
+      allow create: if isVerifiedUser() && isValidId(paymentId) && isValidPlatformPayment(incoming()) &&
+        (isPlatformAdmin() || isTenantAdmin(incoming().tenantId)) &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isPlatformAdmin() && isValidId(paymentId) && isValidPlatformPayment(incoming()) &&
+        incoming().tenantId == existing().tenantId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'externalRef', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /platform_audit_logs/{logId} {
+      allow get: if isPlatformAdmin() && isValidId(logId);
+      allow list: if isPlatformAdmin();
+      allow create: if isVerifiedUser() && isValidId(logId) && isValidPlatformAuditLog(incoming()) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

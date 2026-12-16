@@ -1,0 +1,616 @@
+export type PlatformRole = 'founder' | 'platform_admin' | 'support_admin' | 'none';
+
+export type TenantRole =
+  | 'tenant_super_admin'
+  | 'admin'
+  | 'finance'
+  | 'pengelola'
+  | 'investor'
+  | 'anggota';
+
+export type TenantStatus =
+  | 'pending'
+  | 'trial'
+  | 'active'
+  | 'past_due'
+  | 'suspended'
+  | 'cancelled'
+  | 'expired';
+
+export type PlanCode = 'starter' | 'professional' | 'enterprise';
+
+export type DataClassification = 'actual' | 'estimate' | 'adjustment' | 'unverified';
+
+export interface PlatformUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  platformRole: PlatformRole;
+  active: boolean;
+  mfaEnabled: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SubscriptionPlan {
+  id: string;
+  planId: string;
+  code: PlanCode;
+  name: string;
+  description: string;
+  monthlyPrice: number;
+  annualPrice: number;
+  trialDays: number;
+  maxUsers: number;
+  maxLocations: number;
+  storageQuotaMb: number;
+  aiQuotaMonthly: number;
+  features: string[];
+  active: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Tenant {
+  id: string;
+  tenantId: string;
+  name: string;
+  email: string;
+  phone: string;
+  address: string;
+  businessType: string;
+  status: TenantStatus;
+  planId: string;
+  billingCycle: 'monthly' | 'annual';
+  ownerUid: string;
+  ownerEmail: string;
+  storageUsedMb: number;
+  aiTokensUsed: number;
+  memberCount: number;
+  trialEndsAt: string;
+  subscriptionEndsAt: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface TenantMembership {
+  id: string;
+  membershipId: string;
+  tenantId: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  role: TenantRole;
+  investorId: string;
+  status: 'active' | 'invited' | 'suspended';
+  invitedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface TenantRequest {
+  id: string;
+  companyName: string;
+  email: string;
+  phone: string;
+  address: string;
+  businessType: string;
+  planId: string;
+  requesterUid: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PlatformSetting {
+  registrationMode: 'approval_required' | 'automatic';
+  maintenanceMode: boolean;
+  paymentGatewayProvider: string;
+  paymentGatewayEnabled: boolean;
+  updatedBy: string;
+  updatedAt?: unknown;
+}
+
+export interface PlatformAnnouncement {
+  id: string;
+  title: string;
+  body: string;
+  type: 'feature' | 'maintenance' | 'update' | 'billing' | 'important';
+  targetScope: 'all' | 'plan' | 'tenant';
+  targetId: string;
+  createdBy: string;
+  createdAt?: unknown;
+}
+
+export interface SupportTicket {
+  id: string;
+  tenantId: string;
+  tenantName: string;
+  requesterUid: string;
+  requesterEmail: string;
+  subject: string;
+  category: string;
+  priority: 'low' | 'medium' | 'high' | 'urgent';
+  status: 'open' | 'in_progress' | 'resolved' | 'closed';
+  description: string;
+  rating: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SupportGrant {
+  id: string;
+  tenantId: string;
+  supportUid: string;
+  supportEmail: string;
+  grantedByUid: string;
+  reason: string;
+  scope: 'read_only' | 'diagnostic';
+  expiresAt: unknown;
+  active: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PlatformPayment {
+  id: string;
+  tenantId: string;
+  planId: string;
+  amount: number;
+  currency: string;
+  method: 'va' | 'qris' | 'ewallet' | 'bank_transfer' | 'card';
+  status: 'pending' | 'paid' | 'failed' | 'refunded';
+  invoiceNumber: string;
+  externalRef: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface FeatureFlag {
+  id: string;
+  key: string;
+  name: string;
+  description: string;
+  enabledGlobally: boolean;
+  enabledPlans: string[];
+  updatedBy: string;
+  updatedAt?: unknown;
+}
+
+export interface MasterItem {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  itemType: 'account' | 'kumbung' | 'product' | 'category';
+  code: string;
+  name: string;
+  subType: string;
+  meta: string;
+  active: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface TransactionRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  date: string;
+  type: 'income' | 'expense';
+  category: string;
+  subcategory: string;
+  amount: number;
+  paymentMethod: string;
+  cashAccount: string;
+  description: string;
+  invoiceRef: string;
+  relatedParty: string;
+  classification: DataClassification;
+  cycle: string;
+  status: 'posted' | 'pending_approval' | 'reversed';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface JournalLine {
+  accountCode: string;
+  accountName: string;
+  debit: number;
+  credit: number;
+}
+
+export interface JournalEntry {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  date: string;
+  reference: string;
+  description: string;
+  entryType: 'general' | 'auto' | 'adjusting' | 'correcting';
+  status: 'draft' | 'posted' | 'reversed' | 'approved';
+  debitTotal: number;
+  creditTotal: number;
+  lines: JournalLine[];
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface OpexBudget {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  cycle: string;
+  period: string;
+  category: string;
+  budgetAmount: number;
+  notes: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface AssetRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  name: string;
+  category: string;
+  acquisitionDate: string;
+  acquisitionCost: number;
+  usefulLifeMonths: number;
+  residualValue: number;
+  depreciationMethod: 'straight_line';
+  condition: 'excellent' | 'good' | 'needs_maintenance' | 'damaged';
+  nextMaintenanceDate: string;
+  maintenanceCostTotal: number;
+  location: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface BaglogBatch {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  batchCode: string;
+  supplier: string;
+  quantity: number;
+  unitPrice: number;
+  totalCost: number;
+  purchaseDate: string;
+  kumbungEntryDate: string;
+  incubationEndDate: string;
+  productiveStartDate: string;
+  kumbungLocation: string;
+  failedCount: number;
+  culledCount: number;
+  status: 'incubating' | 'productive' | 'completed';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ProductionRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  date: string;
+  kumbung: string;
+  rack: string;
+  batchCode: string;
+  officer: string;
+  harvestKg: number;
+  gradeAKg: number;
+  gradeBKg: number;
+  gradeCKg: number;
+  damagedKg: number;
+  unsellableKg: number;
+  targetKg: number;
+  notes: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ClimateRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  recordedAt: string;
+  location: string;
+  tempC: number;
+  humidityRh: number;
+  officer: string;
+  source: 'manual' | 'esp32_iot';
+  status: 'optimal' | 'warning' | 'critical';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface EmployeeRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  name: string;
+  roleTitle: string;
+  dailyWage: number;
+  perKgRate: number;
+  phone: string;
+  active: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PayrollRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  date: string;
+  employeeId: string;
+  employeeName: string;
+  hoursWorked: number;
+  harvestKg: number;
+  baseWage: number;
+  kgIncentive: number;
+  overtime: number;
+  deductions: number;
+  bonus: number;
+  netPay: number;
+  status: 'pending' | 'paid';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface CustomerRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  name: string;
+  phone: string;
+  address: string;
+  segment: 'active' | 'potential' | 'inactive';
+  notes: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SaleRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  date: string;
+  invoiceNumber: string;
+  customerId: string;
+  customerName: string;
+  product: string;
+  qtyKg: number;
+  unitPrice: number;
+  discount: number;
+  total: number;
+  channel: 'tiramo_revenue' | 'consignment' | 'free_non_revenue';
+  paymentStatus: 'paid' | 'receivable' | 'returned';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SupplierRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  name: string;
+  contact: string;
+  category: string;
+  address: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface InventoryItem {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  sku: string;
+  name: string;
+  category: 'baglog' | 'raw_material' | 'operational' | 'packaging' | 'equipment' | 'harvest' | 'finished_good';
+  unit: string;
+  currentStock: number;
+  minStock: number;
+  maxStock: number;
+  unitCost: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface InventoryMovement {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  date: string;
+  itemId: string;
+  itemName: string;
+  movementType: 'in' | 'out' | 'transfer' | 'adjustment' | 'opname';
+  quantity: number;
+  unitCost: number;
+  reference: string;
+  notes: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  date: string;
+  poNumber: string;
+  docType: 'pr' | 'po';
+  supplierName: string;
+  itemSummary: string;
+  totalAmount: number;
+  status: 'pending' | 'approved' | 'received' | 'paid' | 'rejected';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface CapitalHistoryItem {
+  date: string;
+  amount: number;
+  note: string;
+}
+
+export interface InvestorRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  name: string;
+  email: string;
+  capitalInvested: number;
+  ownershipPct: number;
+  allocationWeight: number;
+  specialTerms: string;
+  status: 'active' | 'inactive';
+  capitalHistory: CapitalHistoryItem[];
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ProfitSharingAllocation {
+  investorId: string;
+  investorName: string;
+  ownershipPct: number;
+  weight: number;
+  shareAmount: number;
+  paymentStatus: 'pending' | 'paid';
+}
+
+export interface ProfitSharingCycle {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  cycleName: string;
+  periodStart: string;
+  periodEnd: string;
+  revenue: number;
+  expenses: number;
+  grossProfit: number;
+  depreciation: number;
+  capexRecovery: number;
+  obligations: number;
+  netBeforeZakat: number;
+  zakatEnabled: boolean;
+  zakatAmount: number;
+  retainedEarningsPct: number;
+  retainedEarningsAmount: number;
+  distributableProfit: number;
+  allocations: ProfitSharingAllocation[];
+  status: 'draft' | 'pending_approval' | 'approved' | 'distributed';
+  approvedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SimulationScenario {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  name: string;
+  scenarioType: 'optimistic' | 'normal' | 'pessimistic' | 'custom';
+  baglogCount: number;
+  productivityKgPerBaglog: number;
+  sellingPricePerKg: number;
+  opexMonthly: number;
+  capexAllocation: number;
+  laborCostMonthly: number;
+  retainedPct: number;
+  projectedRevenue: number;
+  projectedNetProfit: number;
+  projectedCostPerKg: number;
+  projectedBepKg: number;
+  projectedRoiPct: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface TaskRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  title: string;
+  assignee: string;
+  deadline: string;
+  priority: 'low' | 'medium' | 'high';
+  status: 'todo' | 'in_progress' | 'review' | 'done';
+  notes: string;
+  approvedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ApprovalRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  module: string;
+  refId: string;
+  title: string;
+  amount: number;
+  requestedBy: string;
+  reviewedBy: string;
+  approvedBy: string;
+  status: 'pending' | 'approved' | 'rejected' | 'revision_requested';
+  reason: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface DocumentRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  title: string;
+  category: 'invoice' | 'receipt' | 'contract' | 'report' | 'production_photo' | 'asset_doc' | 'sop';
+  driveUrl: string;
+  mimeType: string;
+  sizeLabel: string;
+  uploadedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface FinancialPeriod {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  periodName: string;
+  startDate: string;
+  endDate: string;
+  status: 'open' | 'under_review' | 'approved' | 'locked';
+  lockedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface TenantNotification {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  title: string;
+  message: string;
+  category: string;
+  severity: 'info' | 'warning' | 'critical';
+  read: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  tenantId: string;
+  actorUid: string;
+  actorEmail: string;
+  role: string;
+  module: string;
+  action: string;
+  beforeValue: string;
+  afterValue: string;
+  reason: string;
+  createdAt?: unknown;
+}

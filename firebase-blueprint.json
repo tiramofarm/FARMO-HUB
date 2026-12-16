@@ -1,0 +1,304 @@
+{
+  "entities": {
+    "PlatformUser": {
+      "title": "PlatformUser",
+      "description": "Platform-level user identity and role assignment (Founder, Platform Admin, Support Admin).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "platformRole": { "type": "string", "enum": ["founder", "platform_admin", "support_admin", "none"] },
+        "active": { "type": "boolean" },
+        "mfaEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "platformRole", "active", "createdAt", "updatedAt"]
+    },
+    "SubscriptionPlan": {
+      "title": "SubscriptionPlan",
+      "description": "Dynamic SaaS subscription plan configurable by Founder.",
+      "type": "object",
+      "properties": {
+        "planId": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "enum": ["starter", "professional", "enterprise"] },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 400 },
+        "monthlyPrice": { "type": "number" },
+        "annualPrice": { "type": "number" },
+        "trialDays": { "type": "number" },
+        "maxUsers": { "type": "number" },
+        "maxLocations": { "type": "number" },
+        "storageQuotaMb": { "type": "number" },
+        "aiQuotaMonthly": { "type": "number" },
+        "features": { "type": "array" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["planId", "code", "name", "monthlyPrice", "annualPrice", "trialDays", "maxUsers", "maxLocations", "storageQuotaMb", "aiQuotaMonthly", "features", "active", "createdAt", "updatedAt"]
+    },
+    "Tenant": {
+      "title": "Tenant",
+      "description": "Isolated company/farm tenant workspace.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 300 },
+        "businessType": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["pending", "trial", "active", "past_due", "suspended", "cancelled", "expired"] },
+        "planId": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "billingCycle": { "type": "string", "enum": ["monthly", "annual"] },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "storageUsedMb": { "type": "number" },
+        "aiTokensUsed": { "type": "number" },
+        "memberCount": { "type": "number" },
+        "trialEndsAt": { "type": "string" },
+        "subscriptionEndsAt": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "name", "email", "status", "planId", "billingCycle", "ownerUid", "ownerEmail", "createdAt", "updatedAt"]
+    },
+    "TenantMembership": {
+      "title": "TenantMembership",
+      "description": "Verified membership linking a Firebase Auth UID to a specific tenant and role.",
+      "type": "object",
+      "properties": {
+        "membershipId": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "tenantId": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["tenant_super_admin", "admin", "finance", "pengelola", "investor", "anggota"] },
+        "investorId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "invited", "suspended"] },
+        "invitedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["membershipId", "tenantId", "uid", "email", "displayName", "role", "status", "createdAt", "updatedAt"]
+    },
+    "TenantRequest": {
+      "title": "TenantRequest",
+      "description": "Customer tenant onboarding registration application.",
+      "type": "object",
+      "properties": {
+        "companyName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 300 },
+        "businessType": { "type": "string", "maxLength": 80 },
+        "planId": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "requesterUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyName", "email", "planId", "requesterUid", "status", "createdAt", "updatedAt"]
+    },
+    "PlatformSetting": {
+      "title": "PlatformSetting",
+      "description": "Global SaaS platform configuration controlled by Founder.",
+      "type": "object",
+      "properties": {
+        "registrationMode": { "type": "string", "enum": ["approval_required", "automatic"] },
+        "maintenanceMode": { "type": "boolean" },
+        "paymentGatewayProvider": { "type": "string", "maxLength": 60 },
+        "paymentGatewayEnabled": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["registrationMode", "maintenanceMode", "updatedBy", "updatedAt"]
+    },
+    "SupportGrant": {
+      "title": "SupportGrant",
+      "description": "Explicit, time-bounded, tenant-approved support access permission.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "supportUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "supportEmail": { "type": "string", "maxLength": 200 },
+        "grantedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 300 },
+        "scope": { "type": "string", "enum": ["read_only", "diagnostic"] },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "supportUid", "grantedByUid", "reason", "scope", "expiresAt", "active", "createdAt", "updatedAt"]
+    },
+    "TenantBusinessRecord": {
+      "title": "TenantBusinessRecord",
+      "description": "Generic tenant-scoped operational or financial document stored under a tenant subcollection.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/platform_users/{uid}": {
+      "schema": { "$ref": "#/entities/PlatformUser" },
+      "description": "Platform-level user accounts and Founder/Admin roles"
+    },
+    "/subscription_plans/{planId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPlan" },
+      "description": "Commercial SaaS subscription packages"
+    },
+    "/tenants/{tenantId}": {
+      "schema": { "$ref": "#/entities/Tenant" },
+      "description": "Registered tenant organizations"
+    },
+    "/tenant_memberships/{membershipId}": {
+      "schema": { "$ref": "#/entities/TenantMembership" },
+      "description": "Deterministic tenant-to-user RBAC membership records"
+    },
+    "/tenant_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/TenantRequest" },
+      "description": "Tenant onboarding applications"
+    },
+    "/platform_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PlatformSetting" },
+      "description": "Platform-wide configuration flags"
+    },
+    "/platform_announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/PlatformSetting" },
+      "description": "Broadcast announcements from Founder"
+    },
+    "/support_tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Tenant support requests"
+    },
+    "/support_grants/{grantId}": {
+      "schema": { "$ref": "#/entities/SupportGrant" },
+      "description": "Time-limited tenant-approved support access grants"
+    },
+    "/platform_payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Subscription billing and payment gateway transactions"
+    },
+    "/platform_audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Immutable platform-level audit trail"
+    },
+    "/feature_flags/{flagId}": {
+      "schema": { "$ref": "#/entities/PlatformSetting" },
+      "description": "Dynamic feature gates"
+    },
+    "/tenants/{tenantId}/invitations/{invitationId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Tenant user invitations"
+    },
+    "/tenants/{tenantId}/master_items/{itemId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Chart of accounts, kumbung rooms, products, and master settings"
+    },
+    "/tenants/{tenantId}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Single-input operational income and expense ledger"
+    },
+    "/tenants/{tenantId}/journal_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Double-entry accounting journal entries"
+    },
+    "/tenants/{tenantId}/opex_budgets/{budgetId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "OPEX & cycle budget targets"
+    },
+    "/tenants/{tenantId}/assets/{assetId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "CAPEX assets, depreciation schedules, and maintenance logs"
+    },
+    "/tenants/{tenantId}/baglog_batches/{batchId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Baglog batch lifecycle and supplier tracking"
+    },
+    "/tenants/{tenantId}/production_records/{recordId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Daily mushroom harvest & quality control records"
+    },
+    "/tenants/{tenantId}/climate_records/{recordId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Temperature & RH monitoring and ESP32 IoT sensor logs"
+    },
+    "/tenants/{tenantId}/employees/{employeeId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Farm workers and configurable wage rates"
+    },
+    "/tenants/{tenantId}/attendance_payroll/{payrollId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Attendance logs and payroll slips"
+    },
+    "/tenants/{tenantId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "CRM customer profiles and analytics"
+    },
+    "/tenants/{tenantId}/sales/{saleId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Sales, consignment, non-revenue distribution, and invoices"
+    },
+    "/tenants/{tenantId}/suppliers/{supplierId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Procurement supplier directory"
+    },
+    "/tenants/{tenantId}/inventory_items/{itemId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Warehouse SKU master"
+    },
+    "/tenants/{tenantId}/inventory_movements/{movementId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Stock cards and inventory movement audit"
+    },
+    "/tenants/{tenantId}/purchase_orders/{poId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Purchase requests and purchase orders"
+    },
+    "/tenants/{tenantId}/investors/{investorId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Dynamic tenant investor registry and capital history"
+    },
+    "/tenants/{tenantId}/profit_sharing/{cycleId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Profit sharing calculations, zakat 2.5%, retained earnings, and approvals"
+    },
+    "/tenants/{tenantId}/simulations/{simId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Isolated scenario planning simulations"
+    },
+    "/tenants/{tenantId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Operational farm tasks and evidence"
+    },
+    "/tenants/{tenantId}/approvals/{approvalId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Multi-step approval workflow records"
+    },
+    "/tenants/{tenantId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Tenant alerts and notifications"
+    },
+    "/tenants/{tenantId}/documents/{docId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Tenant document registry and Google Drive links"
+    },
+    "/tenants/{tenantId}/financial_periods/{periodId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Financial period locking states"
+    },
+    "/tenants/{tenantId}/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Immutable tenant-scoped audit trail"
+    }
+  }
+}

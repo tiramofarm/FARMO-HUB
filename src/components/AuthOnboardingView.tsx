@@ -1,0 +1,540 @@
+import React, { useState } from 'react';
+import { ArrowRight, Building2, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { signInWithGoogle } from '../firebase';
+import type { PlatformSetting, PlatformUser, SubscriptionPlan, Tenant, TenantMembership, TenantRequest } from '../types/farmo';
+import { formatIdr } from '../lib/formatters';
+import { PanelCard } from './ui/Primitives';
+import { BrandLogo } from './branding/BrandLogo';
+import { AppIcon } from './branding/AppIcon';
+import { TenantLogo } from './branding/TenantLogo';
+import { PWAInstallButton } from './branding/PWAInstallButton';
+
+interface AuthOnboardingViewProps {
+  authReady: boolean;
+  userEmail: string | null;
+  platformUser: PlatformUser | null;
+  memberships: TenantMembership[];
+  tenantsMap: Record<string, Tenant>;
+  tenantLogosMap?: Record<string, string>;
+  plans: SubscriptionPlan[];
+  platformSettings: PlatformSetting | null;
+  pendingRequests: TenantRequest[];
+  onSelectTenant: (tenantId: string) => void;
+  onEnterFounderCenter: () => void;
+  onRegisterTenant: (data: {
+    companyName: string;
+    email: string;
+    phone: string;
+    address: string;
+    businessType: string;
+    planId: string;
+  }) => Promise<void>;
+  onSignOut: () => void;
+  onNotify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+export function AuthOnboardingView({
+  authReady,
+  userEmail,
+  platformUser,
+  memberships,
+  tenantsMap,
+  tenantLogosMap,
+  plans,
+  platformSettings,
+  pendingRequests,
+  onSelectTenant,
+  onEnterFounderCenter,
+  onRegisterTenant,
+  onSignOut,
+  onNotify,
+}: AuthOnboardingViewProps) {
+  const [showRegisterModal, setShowRegisterModal] = useState(false);
+  const [companyName, setCompanyName] = useState('');
+  const [contactEmail, setContactEmail] = useState(userEmail ?? '');
+  const [phone, setPhone] = useState('');
+  const [address, setAddress] = useState('');
+  const [businessType, setBusinessType] = useState('Budidaya Jamur Tiram');
+  const [selectedPlanId, setSelectedPlanId] = useState(plans[0]?.planId || 'plan_starter');
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleGoogleLogin = async () => {
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal masuk dengan Google.', 'error');
+    }
+  };
+
+  const handleSubmitRegistration = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!companyName.trim() || !contactEmail.trim()) {
+      onNotify('Nama perusahaan dan email wajib diisi.', 'error');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onRegisterTenant({
+        companyName: companyName.trim(),
+        email: contactEmail.trim(),
+        phone: phone.trim(),
+        address: address.trim(),
+        businessType: businessType.trim(),
+        planId: selectedPlanId || plans[0]?.planId || 'plan_starter',
+      });
+      setShowRegisterModal(false);
+      setCompanyName('');
+      setPhone('');
+      setAddress('');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const isPlatformStaff =
+    platformUser &&
+    ['founder', 'platform_admin', 'support_admin'].includes(platformUser.platformRole);
+
+  if (userEmail && authReady) {
+    return (
+      <div className="min-h-screen bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF]">
+        <header className="border-b border-[#E2E8E3] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17]">
+          <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-6">
+            <BrandLogo variant="lockup" size="sm" className="shrink-0" />
+            <div className="hidden md:flex items-center gap-4 text-xs text-[#5B6D62] dark:text-[#96AEA0]">
+              <span>{userEmail}</span>
+              <span aria-hidden="true">·</span>
+              <span>{platformUser?.platformRole === 'founder' ? 'Founder / Platform Owner' : 'Workspace Member'}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <PWAInstallButton compact />
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] whitespace-nowrap shrink-0"
+              >
+                Keluar
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <main className="max-w-5xl mx-auto px-6 py-10 space-y-8">
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <p className="text-xs font-medium text-[#6D9773]">Pemilihan Workspace Multi-Tenant</p>
+              <h1 className="text-2xl font-bold text-[#0C3B2E] dark:text-[#EAF3ED] mt-1">
+                Pilih Lingkungan Kerja Perusahaan Anda
+              </h1>
+              <p className="text-sm text-[#5B6D62] dark:text-[#96AEA0] mt-1">
+                Setiap tenant memiliki isolasi data, investor, transaksi, dan laporan yang terpisah.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setContactEmail(userEmail);
+                setShowRegisterModal(true);
+              }}
+              className="px-4 py-2.5 text-xs font-semibold rounded-lg bg-[#BB8A52] text-white hover:bg-[#A67843] transition-colors whitespace-nowrap shrink-0"
+            >
+              Daftarkan Perusahaan Baru
+            </button>
+          </div>
+
+          {isPlatformStaff && (
+            <PanelCard
+              title="FARMO HUB Control Center"
+              subtitle="Konsol tata kelola SaaS untuk Founder, manajemen paket, dan tenant"
+              action={
+                <button
+                  type="button"
+                  onClick={onEnterFounderCenter}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors whitespace-nowrap"
+                >
+                  Buka Control Center
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              }
+            >
+              <div className="flex items-center gap-4 text-xs text-[#5B6D62] dark:text-[#96AEA0]">
+                <ShieldCheck className="w-4 h-4 text-[#6D9773] shrink-0" />
+                <span>
+                  Peran Platform: <strong className="text-[#0C3B2E] dark:text-[#EAF3ED]">{platformUser?.platformRole}</strong> ·
+                  Akses data bisnis privat pelanggan tetap terlindungi oleh persetujuan dukungan & isolasi tenant.
+                </span>
+              </div>
+            </PanelCard>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            {memberships.map((m) => {
+              const t = tenantsMap[m.tenantId];
+              return (
+                <div
+                  key={m.id}
+                  className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5 flex flex-col justify-between gap-4"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <TenantLogo
+                          tenantName={t?.name || m.tenantId}
+                          logoUrl={tenantLogosMap?.[m.tenantId]}
+                          size="md"
+                        />
+                        <h3 className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED] truncate">
+                          {t?.name || m.tenantId}
+                        </h3>
+                      </div>
+                      <span className="text-xs font-medium text-[#6D9773] uppercase shrink-0">
+                        {t?.status || 'active'}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#5B6D62] dark:text-[#96AEA0]">
+                      <span>ID: {m.tenantId}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Peran: {m.role}</span>
+                      {t?.planId && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>Paket: {t.planId.replace('plan_', '').toUpperCase()}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onSelectTenant(m.tenantId)}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
+                  >
+                    Masuk ke Farm Command Center
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          {memberships.length === 0 && (
+            <PanelCard
+              title="Belum Terhubung ke Workspace"
+              subtitle="Daftarkan perusahaan Anda untuk memulai uji coba gratis atau tunggu persetujuan undangan admin."
+            >
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0]">
+                  Mode registrasi aktif saat ini:{' '}
+                  <strong className="text-[#0C3B2E] dark:text-[#EAF3ED]">
+                    {platformSettings?.registrationMode === 'automatic'
+                      ? 'Aktivasi Otomatis (Langsung Trial)'
+                      : 'Persetujuan Founder (Approval Required)'}
+                  </strong>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContactEmail(userEmail);
+                    setShowRegisterModal(true);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240]"
+                >
+                  Daftar Perusahaan Sekarang
+                </button>
+              </div>
+            </PanelCard>
+          )}
+
+          {pendingRequests.length > 0 && (
+            <PanelCard title="Status Permohonan Tenant Anda">
+              <div className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
+                {pendingRequests.map((req) => (
+                  <div key={req.id} className="py-3 flex items-center justify-between gap-4 text-xs">
+                    <div>
+                      <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                        {req.companyName}
+                      </div>
+                      <div className="text-[#5B6D62] dark:text-[#96AEA0]">
+                        {req.businessType} · Paket {req.planId}
+                      </div>
+                    </div>
+                    <span className="font-medium uppercase text-[#BB8A52]">{req.status}</span>
+                  </div>
+                ))}
+              </div>
+            </PanelCard>
+          )}
+
+          {showRegisterModal && (
+            <PanelCard
+              title="Registrasi Perusahaan / Farm Baru"
+              subtitle="Formulir pengajuan tenant baru pada platform FARMO HUB"
+              action={
+                <button
+                  type="button"
+                  onClick={() => setShowRegisterModal(false)}
+                  className="text-xs text-[#5B6D62] hover:text-[#0C3B2E]"
+                >
+                  Tutup
+                </button>
+              }
+            >
+              <form onSubmit={handleSubmitRegistration} className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium mb-1">Nama Perusahaan / Farm *</label>
+                  <input
+                    required
+                    value={companyName}
+                    onChange={(e) => setCompanyName(e.target.value)}
+                    placeholder="Contoh: Koperasi Jamur Makmur"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">Email Bisnis *</label>
+                  <input
+                    required
+                    type="email"
+                    value={contactEmail}
+                    onChange={(e) => setContactEmail(e.target.value)}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">Nomor Kontak / WhatsApp</label>
+                  <input
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    placeholder="+62 812..."
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">Jenis Usaha Budidaya</label>
+                  <input
+                    value={businessType}
+                    onChange={(e) => setBusinessType(e.target.value)}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                  />
+                </div>
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-medium mb-1">Alamat Lengkap Farm</label>
+                  <input
+                    value={address}
+                    onChange={(e) => setAddress(e.target.value)}
+                    placeholder="Kabupaten, Provinsi"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                  />
+                </div>
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-medium mb-1">Pilih Paket Langganan</label>
+                  <select
+                    value={selectedPlanId}
+                    onChange={(e) => setSelectedPlanId(e.target.value)}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
+                  >
+                    {plans.length > 0 ? (
+                      plans.map((p) => (
+                        <option key={p.planId} value={p.planId}>
+                          {p.name} — {formatIdr(p.monthlyPrice)}/bulan (Trial {p.trialDays} hari)
+                        </option>
+                      ))
+                    ) : (
+                      <>
+                        <option value="plan_starter">FARMO STARTER</option>
+                        <option value="plan_professional">FARMO PROFESSIONAL</option>
+                        <option value="plan_enterprise">FARMO ENTERPRISE</option>
+                      </>
+                    )}
+                  </select>
+                </div>
+                <div className="md:col-span-2 flex justify-end gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowRegisterModal(false)}
+                    className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D4DFD7] dark:border-[#244435]"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="px-5 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] disabled:opacity-50"
+                  >
+                    {submitting ? 'Memproses...' : 'Kirim Pendaftaran Perusahaan'}
+                  </button>
+                </div>
+              </form>
+            </PanelCard>
+          )}
+        </main>
+      </div>
+    );
+  }
+
+  // Public Unauthenticated Landing + Sign-In Portal
+  return (
+    <div className="min-h-screen bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF]">
+      {/* Strict 3-Zone Top Bar */}
+      <header className="border-b border-[#E2E8E3] dark:border-[#1B3529] bg-white/95 dark:bg-[#0D1E17]/95 backdrop-blur sticky top-0 z-30">
+        <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
+          <a href="#top" className="inline-flex items-center gap-2.5 text-lg font-bold tracking-tight text-[#0C3B2E] dark:text-[#EAF3ED] whitespace-nowrap shrink-0">
+            <AppIcon size="xs" />
+            <span>FARMO HUB</span>
+          </a>
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#5B6D62] dark:text-[#96AEA0]">
+            <a href="#ekosistem" className="hover:text-[#0C3B2E] dark:hover:text-white whitespace-nowrap shrink-0">Ekosistem</a>
+            <a href="#fitur" className="hover:text-[#0C3B2E] dark:hover:text-white whitespace-nowrap shrink-0">Operasional</a>
+            <a href="#keuangan" className="hover:text-[#0C3B2E] dark:hover:text-white whitespace-nowrap shrink-0">Akuntansi</a>
+            <a href="#paket" className="hover:text-[#0C3B2E] dark:hover:text-white whitespace-nowrap shrink-0">Paket SaaS</a>
+          </nav>
+          <button
+            type="button"
+            onClick={handleGoogleLogin}
+            className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors whitespace-nowrap shrink-0"
+          >
+            Masuk dengan Google
+          </button>
+        </div>
+      </header>
+
+      <main id="top" className="max-w-7xl mx-auto px-6 py-10 space-y-14">
+        {/* Hero 2-Column Split featuring official FARMO HUB logo */}
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+          <div className="lg:col-span-6 flex flex-col justify-between bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-2xl p-8">
+            <div className="space-y-5">
+              <div className="flex flex-col items-start gap-2">
+                <BrandLogo variant="full" size="md" />
+                <div className="text-xs font-semibold text-[#6D9773] pt-1">
+                  FARMO HUB · Integrated Mushroom Management System
+                </div>
+              </div>
+              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#0C3B2E] dark:text-[#EAF3ED] leading-tight" style={{ textWrap: 'balance' }}>
+                Platform Smart Farm, Akuntansi &amp; Business Intelligence Jamur Terintegrasi
+              </h1>
+              <p className="text-sm sm:text-base text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
+                Satu ekosistem SaaS multi-perusahaan untuk mengelola produksi kumbung, siklus baglog, akuntansi double-entry, profit sharing investor, iklim ESP32, dan analisis FARMO AI.
+              </p>
+            </div>
+
+            <div className="pt-8 space-y-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleGoogleLogin}
+                  className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold rounded-xl bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
+                >
+                  Masuk / Daftar Perusahaan
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+                <PWAInstallButton />
+              </div>
+              <p className="text-xs text-[#6B7E72] dark:text-[#849B8D]">
+                Isolasi tenant penuh berbasis Cloud Firestore · Role-Based Access Control · Rekonsiliasi &amp; Audit Log
+              </p>
+            </div>
+          </div>
+
+          <div className="lg:col-span-6 rounded-2xl overflow-hidden border border-[#E2E8E3] dark:border-[#1B3529] bg-[#0C3B2E] relative min-h-[320px]">
+            <img
+              src="/src/assets/images/hero_mushroom_farm_1797429290569.jpg"
+              alt="Budidaya Jamur Pintar FARMO HUB"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent flex items-end p-6">
+              <div className="text-white space-y-1">
+                <div className="text-xs font-medium text-[#E5C59A]">
+                  RECORD → PROCESS → ANALYZE → PREDICT → RECOMMEND
+                </div>
+                <div className="text-sm font-semibold">
+                  Tiramo Farm &amp; Mitra Agribisnis Jamur Indonesia
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Full-Width 4-Column Proof Strip */}
+        <section id="ekosistem" className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5">
+            <div className="text-2xl font-bold font-mono text-[#0C3B2E] dark:text-[#86C390]">17 Sheet</div>
+            <div className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-1">Kompatibel Ekspor &amp; Impor Workbook IMS</div>
+          </div>
+          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5">
+            <div className="text-2xl font-bold font-mono text-[#0C3B2E] dark:text-[#86C390]">Double-Entry</div>
+            <div className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-1">Jurnal Otomatis, Cost/KG, BEP &amp; Cash Flow</div>
+          </div>
+          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5">
+            <div className="text-2xl font-bold font-mono text-[#0C3B2E] dark:text-[#86C390]">Multi-Tenant</div>
+            <div className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-1">Isolasi Data Privat Antar Perusahaan</div>
+          </div>
+          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5">
+            <div className="text-2xl font-bold font-mono text-[#BB8A52]">FARMO AI</div>
+            <div className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-1">Analis Keuangan, Panen &amp; Anomali Real-Time</div>
+          </div>
+        </section>
+
+        {/* Operational Pillars */}
+        <section id="fitur" className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-6 space-y-2">
+            <Building2 className="w-5 h-5 text-[#6D9773]" />
+            <h3 className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">Operasional Kumbung &amp; Baglog</h3>
+            <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
+              Pantau panen harian per rak &amp; grade A/B/C, umur baglog, tingkat kegagalan, suhu &amp; kelembapan ESP32, serta upah pekerja berbasis harian &amp; kg.
+            </p>
+          </div>
+          <div id="keuangan" className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-6 space-y-2">
+            <CheckCircle2 className="w-5 h-5 text-[#6D9773]" />
+            <h3 className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">Akuntansi, Investor &amp; Profit Sharing</h3>
+            <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
+              Satu input transaksi terhubung ke OPEX, CAPEX, penyusutan, dan jurnal. Dilengkapi portal privat investor, Zakat 2,5%, dan laba ditahan.
+            </p>
+          </div>
+          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-6 space-y-2">
+            <ShieldCheck className="w-5 h-5 text-[#BB8A52]" />
+            <h3 className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">Tata Kelola SaaS &amp; Persetujuan</h3>
+            <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
+              Kendali penuh Founder Control Center untuk paket langganan, onboarding tenant, feature flags, audit log, dan izin dukungan berbatas waktu.
+            </p>
+          </div>
+        </section>
+
+        {/* SaaS Tier Overview */}
+        <section id="paket" className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          {[
+            {
+              name: 'FARMO STARTER',
+              target: 'Untuk petani & usaha skala kecil',
+              desc: 'Transaksi, Produksi, Baglog, Penjualan, OPEX, CAPEX, Dashboard Dasar, dan Ekspor Excel/PDF.',
+            },
+            {
+              name: 'FARMO PROFESSIONAL',
+              target: 'Untuk usaha jamur berkembang',
+              desc: 'Semua fitur Starter + Investor Management, Profit Sharing, Financial Intelligence, Inventory, CRM, Budget & Approval.',
+            },
+            {
+              name: 'FARMO ENTERPRISE',
+              target: 'Untuk perusahaan & farm skala besar',
+              desc: 'Semua fitur Professional + FARMO AI, Production Forecasting, IoT ESP32, Multi-lokasi & Dedicated Support.',
+            },
+          ].map((tier) => (
+            <div key={tier.name} className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-6 flex flex-col justify-between gap-4">
+              <div>
+                <div className="text-xs font-medium text-[#6D9773]">{tier.target}</div>
+                <h3 className="text-lg font-bold text-[#0C3B2E] dark:text-[#EAF3ED] mt-1">{tier.name}</h3>
+                <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-2 leading-relaxed">{tier.desc}</p>
+              </div>
+              <button
+                type="button"
+                onClick={handleGoogleLogin}
+                className="w-full py-2.5 text-xs font-semibold rounded-lg border border-[#0C3B2E] text-[#0C3B2E] dark:border-[#6D9773] dark:text-[#86C390] hover:bg-[#0C3B2E] hover:text-white transition-colors"
+              >
+                Mulai Trial Gratis
+              </button>
+            </div>
+          ))}
+        </section>
+      </main>
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "FARMO HUB",
+  "description": "Integrated Mushroom Management System — Smart Farm Management, Business Intelligence & Commercial SaaS Platform",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

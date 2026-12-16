@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "FARMO HUB — Integrated Mushroom Management System",
+  "short_name": "FARMO HUB",
+  "description": "Smart Farm Management, Business Intelligence & Commercial SaaS Platform untuk budidaya jamur terintegrasi.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0C3B2E",
+  "background_color": "#6D9773",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
