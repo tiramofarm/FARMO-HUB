@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { FileDown, Image as ImageIcon, PackageCheck, ShoppingCart } from 'lucide-react';
+import { Eye, FileDown, Image as ImageIcon, PackageCheck, ShoppingCart } from 'lucide-react';
 import { createTenantDoc, updateTenantDoc } from '../../services/tenantDataService';
 import { exportInvoicePdf, exportInvoicePng } from '../../services/reportExportService';
 import { formatIdr, formatKg, todayIso } from '../../lib/formatters';
+import { useMotionSettings } from '../../context/MotionContext';
 import type {
   ApprovalRecord,
   CustomerRecord,
@@ -17,6 +18,8 @@ import type {
   TenantRole,
 } from '../../types/farmo';
 import { KpiMetric, PanelCard } from '../ui/Primitives';
+import { TenantLogo } from '../branding/TenantLogo';
+import { MotionButton, MotionModal } from '../motion/MotionPrimitives';
 
 interface Props {
   tenant: Tenant;
@@ -57,7 +60,9 @@ export function SalesInventoryOpsView({
   onRefresh,
   onNotify,
 }: Props) {
+  const { haptic } = useMotionSettings();
   const [subTab, setSubTab] = useState<SubTab>('sales');
+  const [previewSale, setPreviewSale] = useState<SaleRecord | null>(null);
   const canEdit = ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'anggota'].includes(role);
   const canApprove = ['tenant_super_admin', 'admin', 'finance'].includes(role);
 
@@ -377,22 +382,36 @@ export function SalesInventoryOpsView({
                       <td className="py-2.5 text-right">
                         <div className="inline-flex items-center justify-end gap-1.5">
                           <span className="uppercase mr-1">{s.paymentStatus}</span>
-                          <button
+                          <MotionButton
                             type="button"
-                            onClick={() => void exportInvoicePdf(tenant, s, tenantLogoUrl)}
+                            onClick={() => setPreviewSale(s)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+                          >
+                            <Eye className="w-3 h-3" />
+                            Pratinjau
+                          </MotionButton>
+                          <MotionButton
+                            type="button"
+                            onClick={() => {
+                              haptic('success');
+                              void exportInvoicePdf(tenant, s, tenantLogoUrl);
+                            }}
                             className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
                           >
                             <FileDown className="w-3 h-3" />
                             PDF
-                          </button>
-                          <button
+                          </MotionButton>
+                          <MotionButton
                             type="button"
-                            onClick={() => void exportInvoicePng(tenant, s, tenantLogoUrl)}
+                            onClick={() => {
+                              haptic('success');
+                              void exportInvoicePng(tenant, s, tenantLogoUrl);
+                            }}
                             className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
                           >
                             <ImageIcon className="w-3 h-3" />
                             PNG
-                          </button>
+                          </MotionButton>
                         </div>
                       </td>
                     </tr>
@@ -723,6 +742,84 @@ export function SalesInventoryOpsView({
           </PanelCard>
         </div>
       )}
+      {/* Contextual Invoice Preview Modal */}
+      <MotionModal
+        open={Boolean(previewSale)}
+        onClose={() => setPreviewSale(null)}
+        title={previewSale ? `Pratinjau Invoice · ${previewSale.invoiceNumber}` : ''}
+        subtitle={previewSale ? `Tanggal ${previewSale.date} · Pelanggan ${previewSale.customerName}` : undefined}
+        maxWidthClass="max-w-xl"
+      >
+        {previewSale && (
+          <div className="space-y-4 text-xs">
+            <div className="rounded-xl border border-[#E2E8E3] bg-white p-5 text-[#111C17] space-y-4">
+              <div className="flex items-start justify-between gap-4 pb-3 border-b border-[#EBF0EC]">
+                <div className="flex items-center gap-3 min-w-0">
+                  <TenantLogo tenantName={tenant.name} logoUrl={tenantLogoUrl} size="md" />
+                  <div className="min-w-0">
+                    <div className="font-bold text-sm text-[#0C3B2E] truncate">{tenant.name}</div>
+                    <div className="text-[11px] text-[#5B6D62] truncate">{tenant.address || 'Indonesia'}</div>
+                  </div>
+                </div>
+                <div className="text-right shrink-0">
+                  <div className="text-sm font-extrabold text-[#0C3B2E]">INVOICE</div>
+                  <div className="font-mono text-[11px] text-[#5B6D62]">{previewSale.invoiceNumber}</div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-[11px]">
+                <div>
+                  <div className="text-[#5B6D62]">Kepada Yth:</div>
+                  <div className="font-semibold">{previewSale.customerName}</div>
+                </div>
+                <div className="text-right">
+                  <div className="text-[#5B6D62]">Status Pembayaran:</div>
+                  <div className="font-semibold uppercase text-[#0C3B2E]">{previewSale.paymentStatus}</div>
+                </div>
+              </div>
+
+              <div className="rounded-lg bg-[#F6F8F6] p-3 flex items-center justify-between gap-4">
+                <div>
+                  <div className="font-semibold">{previewSale.product}</div>
+                  <div className="text-[#5B6D62]">
+                    {formatKg(previewSale.qtyKg)} × {formatIdr(previewSale.unitPrice)}
+                    {previewSale.discount > 0 ? ` · Diskon ${formatIdr(previewSale.discount)}` : ''}
+                  </div>
+                </div>
+                <div className="text-base font-bold font-mono text-[#0C3B2E]">
+                  {formatIdr(previewSale.total)}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <MotionButton
+                type="button"
+                onClick={() => {
+                  haptic('success');
+                  void exportInvoicePdf(tenant, previewSale, tenantLogoUrl);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                Unduh Invoice PDF
+              </MotionButton>
+              <MotionButton
+                type="button"
+                onClick={() => {
+                  haptic('success');
+                  void exportInvoicePng(tenant, previewSale, tenantLogoUrl);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] font-semibold"
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                Unduh Invoice PNG
+              </MotionButton>
+            </div>
+          </div>
+        )}
+      </MotionModal>
     </div>
   );
 }
+

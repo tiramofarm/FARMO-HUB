@@ -21,7 +21,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { auth, db, logOut } from './firebase';
+import { auth, db, getDriveTokenInfo, logOut } from './firebase';
 import {
   bootstrapUserAndPlatform,
   fetchUserMemberships,
@@ -30,11 +30,19 @@ import {
 import { listTenantDocs } from './services/tenantDataService';
 import { computeFinancialSummary } from './lib/financialEngine';
 import { exportTenantPdfReport, exportTenantWorkbookXlsx } from './services/reportExportService';
+import {
+  loadTenantBackupState,
+  runTenantBackupToDrive,
+  syncPlatformBackupTelemetry,
+} from './services/backupService';
 import { formatIdr, formatKg } from './lib/formatters';
 import type {
   ApprovalRecord,
   AssetRecord,
   AuditLogRecord,
+  BackupConnectionRecord,
+  BackupHistoryRecord,
+  BackupScheduleRecord,
   BaglogBatch,
   ClimateRecord,
   CustomerRecord,
@@ -81,6 +89,17 @@ import { SplashScreen } from './components/branding/SplashScreen';
 import { LoadingIndicator } from './components/branding/LoadingIndicator';
 import { OfflineIndicator, PWAInstallButton } from './components/branding/PWAInstallButton';
 import { fetchTenantLogoUrl } from './services/tenantBrandingService';
+import { motion } from 'motion/react';
+import { MotionProvider, useMotionSettings } from './context/MotionContext';
+import {
+  MotionButton,
+  MotionDrawer,
+  MotionDropdown,
+  MotionIcon,
+  MotionPage,
+  MotionToast,
+} from './components/motion/MotionPrimitives';
+import { MOTION_SPRINGS } from './config/motion';
 
 type ThemeMode = 'light' | 'dark' | 'system';
 type ViewMode = 'auth' | 'founder_center' | 'tenant_workspace';
@@ -95,12 +114,27 @@ type TenantNavTab =
   | 'settings';
 
 export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  return (
+    <MotionProvider uid={user?.uid ?? null}>
+      <AppWorkspace user={user} setUser={setUser} />
+    </MotionProvider>
+  );
+}
+
+function AppWorkspace({
+  user,
+  setUser,
+}: {
+  user: User | null;
+  setUser: React.Dispatch<React.SetStateAction<User | null>>;
+}) {
+  const { effectiveMode, haptic } = useMotionSettings();
   const [authReady, setAuthReady] = useState(false);
   const [bootstrapDone, setBootstrapDone] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [hasCompletedInitialSplash, setHasCompletedInitialSplash] = useState(false);
   const [splashPhaseLabel, setSplashPhaseLabel] = useState('Memeriksa sesi autentikasi Firebase...');
-  const [user, setUser] = useState<User | null>(null);
   const [platformUser, setPlatformUser] = useState<PlatformUser | null>(null);
   const [memberships, setMemberships] = useState<TenantMembership[]>([]);
   const [tenantsMap, setTenantsMap] = useState<Record<string, Tenant>>({});
@@ -137,10 +171,14 @@ export default function App() {
 
   // Toast feedback
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
-  const notify = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
-    setToast({ msg, type });
-    setTimeout(() => setToast(null), 4200);
-  }, []);
+  const notify = useCallback(
+    (msg: string, type: 'success' | 'error' = 'success') => {
+      haptic(type === 'error' ? 'error' : 'success');
+      setToast({ msg, type });
+      setTimeout(() => setToast(null), 4200);
+    },
+    [haptic],
+  );
 
   // Tenant operational datasets
   const [tenantLoading, setTenantLoading] = useState(false);
@@ -167,6 +205,10 @@ export default function App() {
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [periods, setPeriods] = useState<FinancialPeriod[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
+  const [backupConnection, setBackupConnection] = useState<BackupConnectionRecord | null>(null);
+  const [backupSchedule, setBackupSchedule] = useState<BackupScheduleRecord | null>(null);
+  const [backupHistory, setBackupHistory] = useState<BackupHistoryRecord[]>([]);
+  const scheduledRunGuardRef = React.useRef<string>('');
 
   const loadBootstrapContext = useCallback(async (u: User) => {
     setBootstrapError(null);
@@ -235,7 +277,7 @@ export default function App() {
       }
     });
     return unsub;
-  }, [loadBootstrapContext, notify]);
+  }, [loadBootstrapContext, notify, setUser]);
 
   const showColdStartSplash =
     !hasCompletedInitialSplash &&
@@ -348,8 +390,18 @@ export default function App() {
       setPeriods(pers);
 
       if (activeMembership.role === 'tenant_super_admin' || activeMembership.role === 'admin') {
-        const logs = await listTenantDocs<AuditLogRecord>(activeTenantId, 'audit_logs', 100);
+        const [logs, bState] = await Promise.all([
+          listTenantDocs<AuditLogRecord>(activeTenantId, 'audit_logs', 100),
+          loadTenantBackupState(activeTenantId),
+        ]);
         setAuditLogs(logs);
+        setBackupConnection(bState.connection);
+        setBackupSchedule(bState.schedule);
+        setBackupHistory(bState.history);
+      } else {
+        setBackupConnection(null);
+        setBackupSchedule(null);
+        setBackupHistory([]);
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Gagal memuat data tenant.', 'error');
@@ -407,11 +459,100 @@ export default function App() {
         tone: 'info',
       });
     }
+    if (activeMembership && ['tenant_super_admin', 'admin'].includes(activeMembership.role)) {
+      const tokenState = getDriveTokenInfo();
+      if (!backupConnection || backupConnection.status === 'disconnected') {
+        list.push({
+          title: 'Google Drive Backup Belum Terhubung',
+          detail: 'Hubungkan Google Drive di Pengaturan → Backup & Restore untuk melindungi data perusahaan.',
+          tone: 'warn',
+        });
+      } else if (backupConnection.status === 'expired' || tokenState.expired) {
+        list.push({
+          title: 'Token Google Drive Kedaluwarsa',
+          detail: 'Buka Pengaturan → Backup & Restore dan klik Reconnect Google Drive.',
+          tone: 'warn',
+        });
+      }
+      const latestBackup = backupHistory[0];
+      if (latestBackup?.status === 'failed') {
+        list.push({
+          title: 'Backup Google Drive Terakhir Gagal',
+          detail: latestBackup.errorMessage || 'Periksa koneksi Google Drive dan jalankan backup ulang.',
+          tone: 'warn',
+        });
+      } else if (latestBackup?.status === 'verified') {
+        list.push({
+          title: `Backup Terverifikasi: ${latestBackup.fileName}`,
+          detail: `${latestBackup.recordCount} dokumen tersimpan aman di Google Drive.`,
+          tone: 'info',
+        });
+      }
+      if (backupSchedule?.enabled && backupSchedule.nextRunAt) {
+        list.push({
+          title: 'Jadwal Backup Otomatis Aktif',
+          detail: `Eksekusi berikutnya: ${new Date(backupSchedule.nextRunAt).toLocaleString('id-ID')}`,
+          tone: 'info',
+        });
+      }
+    }
     for (const ann of announcements) {
       list.push({ title: `Pengumuman: ${ann.title}`, detail: ann.body, tone: 'info' });
     }
     return list;
-  }, [inventory, climate, approvals, announcements]);
+  }, [inventory, climate, approvals, announcements, activeMembership, backupConnection, backupHistory, backupSchedule]);
+
+  // Execute due automatic backup cleanly when Drive session is active
+  useEffect(() => {
+    if (
+      viewMode !== 'tenant_workspace' ||
+      !activeTenant ||
+      !activeMembership ||
+      !['tenant_super_admin', 'admin'].includes(activeMembership.role) ||
+      !user ||
+      !backupSchedule?.enabled ||
+      !backupSchedule.nextRunAt
+    ) {
+      return;
+    }
+    const dueTime = new Date(backupSchedule.nextRunAt).getTime();
+    if (!Number.isFinite(dueTime) || dueTime > Date.now()) return;
+    const guardKey = `${activeTenant.tenantId}:${backupSchedule.nextRunAt}`;
+    if (scheduledRunGuardRef.current === guardKey) return;
+    const tokenInfo = getDriveTokenInfo();
+    if (!tokenInfo.connected) return;
+
+    scheduledRunGuardRef.current = guardKey;
+    void runTenantBackupToDrive({
+      tenant: activeTenant,
+      uid: user.uid,
+      userEmail: user.email ?? '',
+      role: activeMembership.role,
+      triggerType: 'scheduled',
+      schedule: backupSchedule,
+      currentHistory: backupHistory,
+    })
+      .then(async (rec) => {
+        const updatedState = await loadTenantBackupState(activeTenant.tenantId);
+        setBackupConnection(updatedState.connection);
+        setBackupSchedule(updatedState.schedule);
+        setBackupHistory(updatedState.history);
+        void syncPlatformBackupTelemetry({
+          tenant: activeTenant,
+          connection: updatedState.connection,
+          schedule: updatedState.schedule,
+          history: updatedState.history,
+        });
+        if (backupSchedule.notifyOnSuccess) {
+          notify(`Backup terjadwal otomatis selesai: ${rec.fileName}`);
+        }
+      })
+      .catch((err) => {
+        if (backupSchedule.notifyOnFailure) {
+          notify(err instanceof Error ? err.message : 'Backup terjadwal otomatis gagal.', 'error');
+        }
+      });
+  }, [viewMode, activeTenant, activeMembership, user, backupSchedule, backupHistory, notify]);
 
   const handleExportExcel = async () => {
     if (!activeTenant) return;
@@ -491,19 +632,8 @@ export default function App() {
 
       <OfflineIndicator />
 
-      {/* Global Toast Notification */}
-      {toast && (
-        <div
-          role="status"
-          className={`fixed bottom-5 right-5 z-50 max-w-sm px-4 py-3 rounded-xl text-xs font-medium shadow-lg border ${
-            toast.type === 'error'
-              ? 'bg-red-50 text-red-900 border-red-200 dark:bg-red-950 dark:text-red-100 dark:border-red-900'
-              : 'bg-[#0C3B2E] text-white border-[#1B5744]'
-          }`}
-        >
-          {toast.msg}
-        </div>
-      )}
+      {/* Global Motion Toast Notification */}
+      <MotionToast toast={toast} />
 
       {showColdStartSplash ? null : viewMode === 'auth' || !user ? (
         <AuthOnboardingView
@@ -571,7 +701,7 @@ export default function App() {
               </div>
             </div>
 
-            <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
+            <nav className="flex-1 p-3 space-y-1 overflow-y-auto farmo-momentum-scroll">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
@@ -579,15 +709,27 @@ export default function App() {
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setActiveTab(item.id)}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors ${
+                    onClick={() => {
+                      haptic('selection');
+                      setActiveTab(item.id);
+                    }}
+                    className={`relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors ${
                       active
-                        ? 'bg-[#0C3B2E] text-white'
+                        ? 'text-white'
                         : 'text-[#44544A] dark:text-[#96AEA0] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]'
                     }`}
                   >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span className="truncate">{item.label}</span>
+                    {active && (
+                      <motion.span
+                        layoutId={effectiveMode === 'full' ? 'farmo-sidebar-active' : undefined}
+                        transition={MOTION_SPRINGS.micro}
+                        className="absolute inset-0 rounded-lg bg-[#0C3B2E] -z-0"
+                      />
+                    )}
+                    <MotionIcon active={active} className="relative z-10 shrink-0">
+                      <Icon className="w-4 h-4" />
+                    </MotionIcon>
+                    <span className="relative z-10 truncate">{item.label}</span>
                   </button>
                 );
               })}
@@ -623,59 +765,55 @@ export default function App() {
             </div>
           </aside>
 
-          {/* Mobile Drawer */}
-          {mobileMenuOpen && (
-            <div className="fixed inset-0 z-50 lg:hidden flex">
-              <div className="w-64 bg-white dark:bg-[#0D1E17] border-r border-[#E2E8E3] dark:border-[#1B3529] p-4 flex flex-col justify-between">
-                <div>
-                  <div className="flex items-center justify-between gap-2 mb-4">
-                    <BrandLogo variant="lockup" size="sm" />
-                    <button type="button" onClick={() => setMobileMenuOpen(false)} className="shrink-0 p-1">
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-                  <div className="space-y-1">
-                    {navItems.map((item) => {
-                      const Icon = item.icon;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            setActiveTab(item.id);
-                            setMobileMenuOpen(false);
-                          }}
-                          className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium ${
-                            activeTab === item.id
-                              ? 'bg-[#0C3B2E] text-white'
-                              : 'text-[#44544A] dark:text-[#96AEA0]'
-                          }`}
-                        >
-                          <Icon className="w-4 h-4" />
-                          {item.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    setViewMode('auth');
-                  }}
-                  className="w-full py-2 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435]"
-                >
-                  Ganti Workspace
+          {/* Mobile Spring Drawer */}
+          <MotionDrawer open={mobileMenuOpen} onClose={() => setMobileMenuOpen(false)}>
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-4">
+                <BrandLogo variant="lockup" size="sm" />
+                <button type="button" onClick={() => setMobileMenuOpen(false)} aria-label="Tutup menu" className="shrink-0 p-1">
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-              <div className="flex-1 bg-black/40" onClick={() => setMobileMenuOpen(false)} />
+              <div className="space-y-1">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        haptic('selection');
+                        setActiveTab(item.id);
+                        setMobileMenuOpen(false);
+                      }}
+                      className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors ${
+                        activeTab === item.id
+                          ? 'bg-[#0C3B2E] text-white'
+                          : 'text-[#44544A] dark:text-[#96AEA0] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" />
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          )}
+            <MotionButton
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setViewMode('auth');
+              }}
+              className="w-full py-2 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435]"
+            >
+              Ganti Workspace
+            </MotionButton>
+          </MotionDrawer>
 
           {/* Main Workspace Area */}
           <div className="flex-1 min-w-0 flex flex-col">
-            <header className="sticky top-0 z-20 bg-white/95 dark:bg-[#0D1E17]/95 backdrop-blur border-b border-[#E2E8E3] dark:border-[#1B3529] px-5 py-3 flex items-center justify-between gap-4">
+            <header className="sticky top-0 z-20 bg-white/85 dark:bg-[#0D1E17]/85 backdrop-blur-md border-b border-[#E2E8E3] dark:border-[#1B3529] px-5 py-3 flex items-center justify-between gap-4">
               <div className="flex items-center gap-3 min-w-0">
                 <button
                   type="button"
@@ -729,38 +867,41 @@ export default function App() {
                 </div>
 
                 <div className="relative">
-                  <button
+                  <MotionButton
                     type="button"
                     onClick={() => setNotifOpen((o) => !o)}
                     aria-label="Pusat Notifikasi"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] text-xs"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] text-xs bg-white/70 dark:bg-[#0D1E17]/70"
                   >
-                    <Bell className="w-3.5 h-3.5" />
+                    <MotionIcon active={notifOpen}>
+                      <Bell className="w-3.5 h-3.5" />
+                    </MotionIcon>
                     <span className="font-mono">{alertsList.length}</span>
-                  </button>
+                  </MotionButton>
 
-                  {notifOpen && (
-                    <div className="absolute right-0 mt-2 w-80 bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl shadow-lg p-4 z-40">
-                      <div className="flex items-center justify-between pb-2 border-b border-[#EBF0EC] dark:border-[#183025]">
-                        <span className="text-xs font-semibold">Pusat Notifikasi</span>
-                        <button type="button" onClick={() => setNotifOpen(false)} className="text-xs text-[#5B6D62]">
-                          Tutup
-                        </button>
-                      </div>
-                      <div className="max-h-72 overflow-y-auto divide-y divide-[#EBF0EC] dark:divide-[#183025] text-xs">
-                        {alertsList.length === 0 ? (
-                          <div className="py-4 text-[#5B6D62]">Tidak ada notifikasi baru.</div>
-                        ) : (
-                          alertsList.map((al, idx) => (
-                            <div key={idx} className="py-2.5 space-y-0.5">
-                              <div className="font-semibold">{al.title}</div>
-                              <div className="text-[#5B6D62] dark:text-[#96AEA0]">{al.detail}</div>
-                            </div>
-                          ))
-                        )}
-                      </div>
+                  <MotionDropdown
+                    open={notifOpen}
+                    className="absolute right-0 mt-2 w-80 bg-white/95 dark:bg-[#0D1E17]/95 backdrop-blur-xl border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl shadow-2xl p-4 z-40"
+                  >
+                    <div className="flex items-center justify-between pb-2 border-b border-[#EBF0EC] dark:border-[#183025]">
+                      <span className="text-xs font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">Pusat Notifikasi</span>
+                      <button type="button" onClick={() => setNotifOpen(false)} className="text-xs text-[#5B6D62] hover:text-[#0C3B2E]">
+                        Tutup
+                      </button>
                     </div>
-                  )}
+                    <div className="max-h-72 overflow-y-auto farmo-momentum-scroll divide-y divide-[#EBF0EC] dark:divide-[#183025] text-xs">
+                      {alertsList.length === 0 ? (
+                        <div className="py-4 text-[#5B6D62]">Tidak ada notifikasi baru.</div>
+                      ) : (
+                        alertsList.map((al, idx) => (
+                          <div key={idx} className="py-2.5 space-y-0.5">
+                            <div className="font-semibold">{al.title}</div>
+                            <div className="text-[#5B6D62] dark:text-[#96AEA0]">{al.detail}</div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </MotionDropdown>
                 </div>
               </div>
             </header>
@@ -772,10 +913,11 @@ export default function App() {
                   <LoadingSkeleton rows={6} />
                 </div>
               ) : (
-                <>
+                <MotionPage pageKey={`${activeTenant.tenantId}:${activeTab}`} transitionType="fadeSlide">
                   {activeTab === 'dashboard' && (
                     <FarmCommandCenter
                       tenant={activeTenant}
+                      uid={user.uid}
                       summary={financialSummary}
                       transactions={transactions}
                       sales={sales}
@@ -894,11 +1036,16 @@ export default function App() {
                           return next;
                         });
                       }}
+                      onBackupStateUpdated={({ connection, schedule, history }) => {
+                        setBackupConnection(connection);
+                        setBackupSchedule(schedule);
+                        setBackupHistory(history);
+                      }}
                       onExportExcel={handleExportExcel}
                       onNotify={notify}
                     />
                   )}
-                </>
+                </MotionPage>
               )}
             </main>
           </div>

@@ -1,14 +1,19 @@
 import React, { useState } from 'react';
-import { collection, doc, getDocs, limit, query, serverTimestamp, setDoc, Timestamp, updateDoc, where } from 'firebase/firestore';
-import { CreditCard, Download, FileSpreadsheet, ImagePlus, LifeBuoy, RotateCcw, ShieldCheck, Trash2, Upload } from 'lucide-react';
+import { collection, doc, getDocs, limit, query, serverTimestamp, setDoc, Timestamp, where } from 'firebase/firestore';
+import { CheckCircle2, CreditCard, Download, FileSpreadsheet, ImagePlus, LifeBuoy, RotateCcw, ShieldCheck, Sparkles, Trash2, Upload } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../firebase';
 import { createTenantDoc, resetTenantOperationalData } from '../../services/tenantDataService';
 import { logTenantAudit } from '../../services/bootstrapService';
 import { parseImportWorkbookPreview, type WorkbookPreviewRow } from '../../services/reportExportService';
 import { resizeLogoImageFile, saveTenantLogoUrl } from '../../services/tenantBrandingService';
 import { formatIdr, generateDocId } from '../../lib/formatters';
+import type { MotionPreference } from '../../config/motion';
+import { useMotionSettings } from '../../context/MotionContext';
 import type {
   AuditLogRecord,
+  BackupConnectionRecord,
+  BackupHistoryRecord,
+  BackupScheduleRecord,
   InvestorRecord,
   ProductionRecord,
   SubscriptionPlan,
@@ -20,6 +25,7 @@ import type {
 import { PanelCard } from '../ui/Primitives';
 import { BrandLogo } from '../branding/BrandLogo';
 import { TenantLogo } from '../branding/TenantLogo';
+import { BackupRestoreView } from './BackupRestoreView';
 
 interface Props {
   tenant: Tenant;
@@ -34,11 +40,24 @@ interface Props {
   auditLogs: AuditLogRecord[];
   onRefresh: () => Promise<void>;
   onTenantLogoChanged: (url: string | null) => void;
+  onBackupStateUpdated?: (summary: {
+    connection: BackupConnectionRecord | null;
+    schedule: BackupScheduleRecord | null;
+    history: BackupHistoryRecord[];
+  }) => void;
   onExportExcel: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
 
-type SubTab = 'import_export' | 'branding' | 'team' | 'subscription' | 'support' | 'audit_reset';
+type SubTab =
+  | 'import_export'
+  | 'backup_restore'
+  | 'branding'
+  | 'motion_prefs'
+  | 'team'
+  | 'subscription'
+  | 'support'
+  | 'audit_reset';
 
 export function TenantSettingsGovernanceView({
   tenant,
@@ -53,9 +72,11 @@ export function TenantSettingsGovernanceView({
   auditLogs,
   onRefresh,
   onTenantLogoChanged,
+  onBackupStateUpdated,
   onExportExcel,
   onNotify,
 }: Props) {
+  const { preference: motionPref, effectiveMode, prefersDeviceReduced, setPreference: setMotionPref, haptic } = useMotionSettings();
   const [subTab, setSubTab] = useState<SubTab>('import_export');
   const [savingLogo, setSavingLogo] = useState(false);
   const isSuperAdmin = role === 'tenant_super_admin';
@@ -373,7 +394,9 @@ export function TenantSettingsGovernanceView({
         {(
           [
             ['import_export', 'Impor & Ekspor Excel (17 Sheet)'],
+            ['backup_restore', 'Backup & Restore (Google Drive)'],
             ['branding', 'Logo & Identitas Tenant'],
+            ['motion_prefs', 'Preferensi Motion'],
             ['team', 'Tim & Role RBAC'],
             ['subscription', 'Paket & Pembayaran SaaS'],
             ['support', 'Bantuan & Izin Support'],
@@ -397,6 +420,88 @@ export function TenantSettingsGovernanceView({
           </button>
         ))}
       </div>
+
+      {subTab === 'backup_restore' && (
+        <BackupRestoreView
+          tenant={tenant}
+          uid={uid}
+          userEmail={userEmail}
+          role={role}
+          onRefreshTenantData={onRefresh}
+          onBackupStateUpdated={onBackupStateUpdated}
+          onNotify={onNotify}
+        />
+      )}
+
+      {subTab === 'motion_prefs' && (
+        <PanelCard
+          title="Preferensi Motion & Kenyamanan Visual (Per Profil Pengguna)"
+          subtitle="Pengaturan ini hanya berlaku untuk akun Anda dan tidak mengubah data operasional tenant"
+        >
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {(
+                [
+                  {
+                    id: 'device',
+                    title: 'Follow Device (Otomatis)',
+                    desc: `Mengikuti pengaturan aksesibilitas perangkat Anda (${prefersDeviceReduced ? 'Reduced Motion aktif' : 'Full Motion aktif'}).`,
+                  },
+                  {
+                    id: 'full',
+                    title: 'Full Motion',
+                    desc: 'Animasi fisika spring penuh, efek parallax halus, transisi antarhalaman, jiggle mode, dan waveform AI dinamis.',
+                  },
+                  {
+                    id: 'reduced',
+                    title: 'Reduced Motion',
+                    desc: 'Menghilangkan animasi gerak berlebihan, parallax, dan jiggle; menyisakan transisi pudar (fade) yang lembut.',
+                  },
+                  {
+                    id: 'minimal',
+                    title: 'Minimal Motion',
+                    desc: 'Transisi hampir instan tanpa efek gerak dekoratif untuk aksesibilitas sensitif gerak atau perangkat hemat daya.',
+                  },
+                ] as Array<{ id: MotionPreference; title: string; desc: string }>
+              ).map((opt) => {
+                const selected = motionPref === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setMotionPref(opt.id);
+                      haptic('selection');
+                      onNotify(`Preferensi motion diubah ke ${opt.title}.`);
+                    }}
+                    className={`text-left p-4 rounded-xl border transition-colors ${
+                      selected
+                        ? 'border-[#0C3B2E] bg-[#EFF5F1] dark:border-[#6D9773] dark:bg-[#132920]'
+                        : 'border-[#E2E8E3] dark:border-[#1B3529] hover:border-[#6D9773]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-sm text-[#0C3B2E] dark:text-[#EAF3ED]">
+                        {opt.title}
+                      </span>
+                      {selected && <CheckCircle2 className="w-4 h-4 text-[#0C3B2E] dark:text-[#86C390] shrink-0" />}
+                    </div>
+                    <p className="mt-1.5 text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
+                      {opt.desc}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="p-3.5 rounded-lg bg-[#F6F8F6] dark:bg-[#091611] border border-[#E2E8E3] dark:border-[#1B3529] flex items-center gap-2.5 text-[#5B6D62] dark:text-[#96AEA0]">
+              <Sparkles className="w-4 h-4 text-[#6D9773] shrink-0" />
+              <span>
+                Mode aktif saat ini: <strong className="text-[#0C3B2E] dark:text-[#EAF3ED] uppercase">{effectiveMode}</strong> (disimpan pada profil UID {uid.slice(0, 8)}…).
+              </span>
+            </div>
+          </div>
+        </PanelCard>
+      )}
 
       {subTab === 'branding' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

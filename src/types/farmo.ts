@@ -614,3 +614,123 @@ export interface AuditLogRecord {
   reason: string;
   createdAt?: unknown;
 }
+
+export type BackupModuleKey =
+  | 'tenant_config'
+  | 'finance_transactions'
+  | 'accounting_journals'
+  | 'production_smart_farm'
+  | 'hr_payroll'
+  | 'sales_crm'
+  | 'inventory_procurement'
+  | 'investors_profit_sharing'
+  | 'bi_simulations_ops'
+  | 'users_governance';
+
+export interface BackupConnectionRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  provider: 'google_drive';
+  status: 'connected' | 'disconnected' | 'expired' | 'error';
+  googleEmail: string;
+  folderId: string;
+  folderName: string;
+  folderUrl: string;
+  scopeGranted: string;
+  permissionStatus: 'active' | 'revoked' | 'expired';
+  connectedAt: string;
+  lastSyncedAt: string;
+  lastError: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface BackupScheduleRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  enabled: boolean;
+  frequency: 'daily' | 'weekly' | 'monthly';
+  dayOfWeek: number;
+  dayOfMonth: number;
+  timeOfDay: string;
+  timezone: string;
+  retentionDaily: number;
+  retentionWeekly: number;
+  retentionMonthly: number;
+  autoBackupBeforeRestore: boolean;
+  notifyOnSuccess: boolean;
+  notifyOnFailure: boolean;
+  nextRunAt: string;
+  lastRunAt: string;
+  lastRunStatus: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface BackupHistoryRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  backupId: string;
+  triggerType: 'manual' | 'scheduled' | 'pre_restore';
+  status: 'in_progress' | 'verified' | 'failed' | 'deleted';
+  fileName: string;
+  driveFileId: string;
+  driveFolderId: string;
+  driveWebViewLink: string;
+  googleEmail: string;
+  appVersion: string;
+  schemaVersion: string;
+  fileSizeBytes: number;
+  recordCount: number;
+  checksumSha256: string;
+  encrypted: boolean;
+  encryptionAlgorithm: string;
+  lockedByRestore: boolean;
+  moduleCountsJson: string;
+  errorMessage: string;
+  startedAt: string;
+  completedAt: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface RestoreJobRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  backupId: string;
+  fileName: string;
+  mode: 'full' | 'selective';
+  selectedModulesJson: string;
+  preRestoreBackupId: string;
+  status: 'validating' | 'restoring' | 'completed' | 'rolled_back' | 'failed';
+  restoredCount: number;
+  warningsJson: string;
+  errorMessage: string;
+  actorEmail: string;
+  startedAt: string;
+  completedAt: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PlatformBackupTelemetry {
+  id: string;
+  tenantId: string;
+  tenantName: string;
+  driveConnected: boolean;
+  connectionStatus: 'connected' | 'disconnected' | 'expired' | 'error';
+  autoBackupEnabled: boolean;
+  frequency: string;
+  lastBackupAt: string;
+  lastBackupStatus: string;
+  successCount: number;
+  failedCount: number;
+  totalStorageBytes: number;
+  nextScheduledAt: string;
+  updatedAt?: unknown;
+}
+

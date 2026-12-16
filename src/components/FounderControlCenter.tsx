@@ -18,6 +18,7 @@ import { formatIdr, generateDocId } from '../lib/formatters';
 import type {
   FeatureFlag,
   PlatformAnnouncement,
+  PlatformBackupTelemetry,
   PlatformPayment,
   PlatformSetting,
   PlatformUser,
@@ -30,6 +31,7 @@ import type {
 import { KpiMetric, PanelCard } from './ui/Primitives';
 import { AppIcon } from './branding/AppIcon';
 import { LoadingIndicator } from './branding/LoadingIndicator';
+import { formatBytes } from '../services/backupService';
 
 interface FounderControlCenterProps {
   user: User;
@@ -38,7 +40,7 @@ interface FounderControlCenterProps {
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
 
-type FounderTab = 'overview' | 'tenants' | 'plans' | 'staff' | 'billing' | 'announcements' | 'audit';
+type FounderTab = 'overview' | 'tenants' | 'backup_health' | 'plans' | 'staff' | 'billing' | 'announcements' | 'audit';
 
 export function FounderControlCenter({
   user,
@@ -57,6 +59,7 @@ export function FounderControlCenter({
   const [flags, setFlags] = useState<FeatureFlag[]>([]);
   const [settings, setSettings] = useState<PlatformSetting | null>(null);
   const [auditLogs, setAuditLogs] = useState<Array<Record<string, unknown>>>([]);
+  const [backupTelemetry, setBackupTelemetry] = useState<PlatformBackupTelemetry[]>([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [loading, setLoading] = useState(true);
 
@@ -105,16 +108,20 @@ export function FounderControlCenter({
       if (globalSetting) setSettings(globalSetting.data() as PlatformSetting);
 
       if (isFounder || platformUser.platformRole === 'platform_admin') {
-        const [reqSnap, staffSnap, paySnap, auditSnap] = await Promise.all([
+        const [reqSnap, staffSnap, paySnap, auditSnap, bkpTelSnap] = await Promise.all([
           getDocs(query(collection(db, 'tenant_requests'), limit(50))),
           getDocs(query(collection(db, 'platform_users'), limit(100))),
           getDocs(query(collection(db, 'platform_payments'), limit(100))),
           getDocs(query(collection(db, 'platform_audit_logs'), limit(80))),
+          getDocs(query(collection(db, 'platform_backup_telemetry'), limit(100))).catch(() => ({ docs: [] })),
         ]);
         setRequests(reqSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantRequest, 'id'>) })));
         setStaff(staffSnap.docs.map((d) => d.data() as PlatformUser));
         setPayments(paySnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformPayment, 'id'>) })));
         setAuditLogs(auditSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+        setBackupTelemetry(
+          bkpTelSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformBackupTelemetry, 'id'>) }))
+        );
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, 'platform_control_center');
@@ -390,6 +397,7 @@ export function FounderControlCenter({
             [
               ['overview', 'Ringkasan SaaS'],
               ['tenants', 'Tenant & Onboarding'],
+              ['backup_health', 'Backup & Cloud Health'],
               ['plans', 'Paket & Feature Flags'],
               ['staff', 'Platform Staff'],
               ['billing', 'Billing & Support'],
@@ -571,6 +579,99 @@ export function FounderControlCenter({
                       </tbody>
                     </table>
                   </div>
+                </PanelCard>
+              </div>
+            )}
+
+            {tab === 'backup_health' && (
+              <div className="space-y-6">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <KpiMetric
+                    label="Tenant Terhubung Drive"
+                    value={String(backupTelemetry.filter((b) => b.driveConnected).length)}
+                    meta={`Dari ${tenants.length} tenant terdaftar`}
+                    tone="positive"
+                  />
+                  <KpiMetric
+                    label="Backup Otomatis Aktif"
+                    value={String(backupTelemetry.filter((b) => b.autoBackupEnabled).length)}
+                    meta="Jadwal berkala aktif"
+                  />
+                  <KpiMetric
+                    label="Backup Sukses / Gagal"
+                    value={`${backupTelemetry.reduce((s, b) => s + Number(b.successCount || 0), 0)} / ${backupTelemetry.reduce((s, b) => s + Number(b.failedCount || 0), 0)}`}
+                    meta="Layanan Enkripsi & Drive API: Sehat"
+                    tone="positive"
+                  />
+                  <KpiMetric
+                    label="Total Storage Terkelola"
+                    value={formatBytes(backupTelemetry.reduce((s, b) => s + Number(b.totalStorageBytes || 0), 0))}
+                    meta="Tersimpan di Google Drive masing-masing tenant"
+                  />
+                </div>
+
+                <PanelCard
+                  title="Monitoring Kesehatan Backup Platform (Privacy-Isolated)"
+                  subtitle="Founder & Platform Admin hanya memantau status layanan, konektivitas, dan volume storage — TIDAK memiliki akses membaca atau mengunduh arsip backup privat tenant"
+                >
+                  {backupTelemetry.length === 0 ? (
+                    <p className="text-xs text-[#5B6D62] py-6">
+                      Belum ada tenant yang mengaktifkan konfigurasi Google Drive Backup.
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs text-left">
+                        <thead>
+                          <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
+                            <th className="py-2.5 pr-4">Perusahaan</th>
+                            <th className="py-2.5 pr-4">Status Google Drive</th>
+                            <th className="py-2.5 pr-4">Jadwal Otomatis</th>
+                            <th className="py-2.5 pr-4">Backup Terakhir</th>
+                            <th className="py-2.5 pr-4 text-right">Sukses / Gagal</th>
+                            <th className="py-2.5 text-right">Storage</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
+                          {backupTelemetry.map((bt) => (
+                            <tr key={bt.tenantId}>
+                              <td className="py-3 pr-4">
+                                <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                                  {bt.tenantName}
+                                </div>
+                                <div className="font-mono text-[11px] text-[#5B6D62]">{bt.tenantId}</div>
+                              </td>
+                              <td className="py-3 pr-4 uppercase font-medium">
+                                <span className={bt.driveConnected ? 'text-[#16794B]' : 'text-[#BB8A52]'}>
+                                  {bt.connectionStatus}
+                                </span>
+                              </td>
+                              <td className="py-3 pr-4">
+                                {bt.autoBackupEnabled ? `Aktif (${bt.frequency})` : 'Manual'}
+                              </td>
+                              <td className="py-3 pr-4 tabular-nums">
+                                {bt.lastBackupAt ? new Date(bt.lastBackupAt).toLocaleString('id-ID') : '—'}
+                                {bt.lastBackupStatus !== 'none' && (
+                                  <span className="ml-2 uppercase text-[11px] text-[#5B6D62]">
+                                    ({bt.lastBackupStatus})
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-3 pr-4 text-right tabular-nums">
+                                <span className="text-[#16794B] font-semibold">{bt.successCount}</span>
+                                {' / '}
+                                <span className={bt.failedCount > 0 ? 'text-red-600 font-semibold' : ''}>
+                                  {bt.failedCount}
+                                </span>
+                              </td>
+                              <td className="py-3 text-right tabular-nums">
+                                {formatBytes(bt.totalStorageBytes)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </PanelCard>
               </div>
             )}

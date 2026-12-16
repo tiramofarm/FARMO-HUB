@@ -613,7 +613,7 @@ export async function exportInvoicePng(
     ctx.fillStyle = '#E9F1EB';
     ctx.fillRect(72, 72, 108, 108);
     ctx.fillStyle = '#0C3B2E';
-    ctx.font = '700 40px "Plus Jakarta Sans", sans-serif';
+    ctx.font = '700 40px "Inter", "Geist", system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(getTenantInitials(tenant.name), 126, 126);
@@ -623,39 +623,39 @@ export async function exportInvoicePng(
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#0C3B2E';
-  ctx.font = '800 36px "Plus Jakarta Sans", sans-serif';
+  ctx.font = '700 36px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText(tenant.name, headerTextX, 114);
 
   ctx.fillStyle = '#5B6D62';
-  ctx.font = '500 20px "DM Sans", sans-serif';
+  ctx.font = '500 20px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText(tenant.address || 'Indonesia', headerTextX, 148);
   ctx.fillText(tenant.phone || tenant.email, headerTextX, 178);
 
   // Right-side INVOICE title
   ctx.textAlign = 'right';
   ctx.fillStyle = '#0C3B2E';
-  ctx.font = '800 42px "Plus Jakarta Sans", sans-serif';
+  ctx.font = '700 42px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText('INVOICE', width - 72, 116);
   ctx.fillStyle = '#5B6D62';
-  ctx.font = '600 22px "JetBrains Mono", monospace';
+  ctx.font = '600 22px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText(sale.invoiceNumber, width - 72, 152);
   ctx.fillText(`Tanggal: ${sale.date}`, width - 72, 184);
 
   // Customer & Status metadata
   ctx.textAlign = 'left';
   ctx.fillStyle = '#5B6D62';
-  ctx.font = '600 18px "DM Sans", sans-serif';
+  ctx.font = '600 18px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText('DITAGIHKAN KEPADA', 72, 290);
   ctx.fillStyle = '#111C17';
-  ctx.font = '700 28px "Plus Jakarta Sans", sans-serif';
+  ctx.font = '700 28px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText(sale.customerName, 72, 330);
 
   ctx.textAlign = 'right';
   ctx.fillStyle = '#5B6D62';
-  ctx.font = '600 18px "DM Sans", sans-serif';
+  ctx.font = '600 18px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText('STATUS PEMBAYARAN', width - 72, 290);
   ctx.fillStyle = sale.paymentStatus === 'paid' ? '#16794B' : '#BB8A52';
-  ctx.font = '700 26px "JetBrains Mono", monospace';
+  ctx.font = '700 26px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText(sale.paymentStatus.toUpperCase(), width - 72, 330);
 
   // Line item table header
@@ -663,7 +663,7 @@ export async function exportInvoicePng(
   ctx.fillStyle = '#0C3B2E';
   ctx.fillRect(72, 410, width - 144, 62);
   ctx.fillStyle = '#FFFFFF';
-  ctx.font = '700 20px "Plus Jakarta Sans", sans-serif';
+  ctx.font = '700 20px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText('Produk', 96, 448);
   ctx.textAlign = 'right';
   ctx.fillText('Qty (kg)', 650, 448);
@@ -679,15 +679,15 @@ export async function exportInvoicePng(
 
   ctx.textAlign = 'left';
   ctx.fillStyle = '#111C17';
-  ctx.font = '600 22px "DM Sans", sans-serif';
+  ctx.font = '600 22px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText(sale.product.slice(0, 36), 96, 523);
 
   ctx.textAlign = 'right';
-  ctx.font = '500 21px "JetBrains Mono", monospace';
+  ctx.font = '500 21px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText(formatKg(sale.qtyKg), 650, 523);
   ctx.fillText(formatIdr(sale.unitPrice), 860, 523);
   ctx.fillText(formatIdr(sale.discount), 1005, 523);
-  ctx.font = '700 22px "JetBrains Mono", monospace';
+  ctx.font = '700 22px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText(formatIdr(sale.total), width - 96, 523);
 
   // Total summary card
@@ -695,17 +695,17 @@ export async function exportInvoicePng(
   ctx.fillRect(width - 520, 620, 448, 130);
   ctx.textAlign = 'left';
   ctx.fillStyle = '#CDE0D3';
-  ctx.font = '600 18px "DM Sans", sans-serif';
+  ctx.font = '600 18px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText('TOTAL TAGIHAN', width - 488, 665);
   ctx.fillStyle = '#FFFFFF';
-  ctx.font = '800 38px "JetBrains Mono", monospace';
+  ctx.font = '700 38px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText(formatIdr(sale.total), width - 488, 720);
 
   // Footer
   ctx.fillStyle = '#E2E8E3';
   ctx.fillRect(72, 1010, width - 144, 2);
   ctx.fillStyle = '#5B6D62';
-  ctx.font = '500 18px "DM Sans", sans-serif';
+  ctx.font = '500 18px "Inter", "Geist", system-ui, sans-serif';
   ctx.fillText(`Dokumen resmi diterbitkan oleh ${tenant.name}`, 72, 1054);
   ctx.textAlign = 'right';
   ctx.fillText(`Kanal: ${sale.channel}`, width - 72, 1054);

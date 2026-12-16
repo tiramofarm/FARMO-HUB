@@ -299,6 +299,26 @@
     "/tenants/{tenantId}/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/TenantBusinessRecord" },
       "description": "Immutable tenant-scoped audit trail"
+    },
+    "/tenants/{tenantId}/backup_connections/{connectionId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Google Drive backup connection metadata per tenant (zero OAuth tokens stored)"
+    },
+    "/tenants/{tenantId}/backup_schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Tenant automated backup frequency and retention policy configuration"
+    },
+    "/tenants/{tenantId}/backup_history/{backupId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Verified backup history, checksums, sizes, and Google Drive references"
+    },
+    "/tenants/{tenantId}/restore_jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Tenant data restore execution logs and rollback references"
+    },
+    "/platform_backup_telemetry/{tenantId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Non-sensitive platform-level backup health telemetry for Founder monitoring"
     }
   }
 }

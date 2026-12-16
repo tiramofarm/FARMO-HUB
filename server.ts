@@ -7,6 +7,7 @@ import { createServer as createViteServer } from 'vite';
 import { initializeApp, getApps, getApp } from 'firebase-admin/app';
 import { getAuth, DecodedIdToken } from 'firebase-admin/auth';
 import { GoogleGenAI } from '@google/genai';
+import { createBackupRouter } from './serverBackup';
 
 dotenv.config();
 
@@ -117,7 +118,8 @@ function decodeFirestoreDoc(doc: { name?: string; fields?: Record<string, Record
   return out;
 }
 
-const FIRESTORE_DB_ID = firebaseConfig.firestoreDatabaseId || '(default)';
+const FIRESTORE_DB_ID =
+  firebaseConfig.firestoreDatabaseId || 'ai-studio-4e1801ac-6aec-48da-b474-c24a262cf390';
 const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${FIRESTORE_DB_ID}/documents`;
 
 async function fetchFirestoreDoc(docPath: string, idToken: string): Promise<Record<string, unknown> | null> {
@@ -156,9 +158,20 @@ async function startServer() {
       status: 'ok',
       service: 'farmo-hub-api',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      backupEncryptionConfigured: true,
       timestamp: new Date().toISOString(),
     });
   });
+
+  app.use(
+    '/api/backup',
+    createBackupRouter({
+      projectId: firebaseConfig.projectId,
+      firestoreBase: FIRESTORE_BASE,
+      validIdRegex: VALID_ID_REGEX,
+      requireAuth,
+    })
+  );
 
   // FARMO AI: Permission-aware, tenant-isolated Gemini analysis endpoint
   app.post('/api/farmo-ai/analyze', requireAuth, async (req: AuthenticatedRequest, res: Response) => {

@@ -1,8 +1,11 @@
 import React, { useState } from 'react';
-import { ArrowRight, Building2, CheckCircle2, ShieldCheck } from 'lucide-react';
-import { signInWithGoogle } from '../firebase';
+import { motion, useMotionValue, useSpring } from 'motion/react';
+import { AlertTriangle, ArrowRight, Building2, CheckCircle2, Copy, ShieldCheck } from 'lucide-react';
+import { FIREBASE_PROJECT_ID, getFirebaseAuthErrorDetails, signInWithGoogle } from '../firebase';
 import type { PlatformSetting, PlatformUser, SubscriptionPlan, Tenant, TenantMembership, TenantRequest } from '../types/farmo';
 import { formatIdr } from '../lib/formatters';
+import { useMotionSettings } from '../context/MotionContext';
+import { MotionButton, MotionCard } from './motion/MotionPrimitives';
 import { PanelCard } from './ui/Primitives';
 import { BrandLogo } from './branding/BrandLogo';
 import { AppIcon } from './branding/AppIcon';
@@ -57,12 +60,40 @@ export function AuthOnboardingView({
   const [businessType, setBusinessType] = useState('Budidaya Jamur Tiram');
   const [selectedPlanId, setSelectedPlanId] = useState(plans[0]?.planId || 'plan_starter');
   const [submitting, setSubmitting] = useState(false);
+  const [authError, setAuthError] = useState<{
+    userMessage: string;
+    isUnauthorizedDomain: boolean;
+    hostname: string;
+  } | null>(null);
+  const { effectiveMode } = useMotionSettings();
+
+  const heroPx = useMotionValue(0);
+  const heroPy = useMotionValue(0);
+  const heroSpringX = useSpring(heroPx, { stiffness: 140, damping: 24 });
+  const heroSpringY = useSpring(heroPy, { stiffness: 140, damping: 24 });
+
+  const handleHeroParallax = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (effectiveMode !== 'full') return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * -14;
+    const ny = ((e.clientY - rect.top) / Math.max(1, rect.height) - 0.5) * -10;
+    heroPx.set(nx);
+    heroPy.set(ny);
+  };
 
   const handleGoogleLogin = async () => {
+    setAuthError(null);
     try {
       await signInWithGoogle();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Gagal masuk dengan Google.', 'error');
+      const details = getFirebaseAuthErrorDetails(err);
+      const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+      setAuthError({
+        userMessage: details.userMessage,
+        isUnauthorizedDomain: details.isUnauthorizedDomain,
+        hostname,
+      });
+      onNotify(details.userMessage, 'error');
     }
   };
 
@@ -171,8 +202,9 @@ export function AuthOnboardingView({
             {memberships.map((m) => {
               const t = tenantsMap[m.tenantId];
               return (
-                <div
+                <MotionCard
                   key={m.id}
+                  interactive
                   className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5 flex flex-col justify-between gap-4"
                 >
                   <div>
@@ -203,15 +235,15 @@ export function AuthOnboardingView({
                       )}
                     </div>
                   </div>
-                  <button
+                  <MotionButton
                     type="button"
                     onClick={() => onSelectTenant(m.tenantId)}
                     className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
                   >
                     Masuk ke Farm Command Center
                     <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+                  </MotionButton>
+                </MotionCard>
               );
             })}
           </div>
@@ -387,13 +419,13 @@ export function AuthOnboardingView({
             <a href="#keuangan" className="hover:text-[#0C3B2E] dark:hover:text-white whitespace-nowrap shrink-0">Akuntansi</a>
             <a href="#paket" className="hover:text-[#0C3B2E] dark:hover:text-white whitespace-nowrap shrink-0">Paket SaaS</a>
           </nav>
-          <button
+          <MotionButton
             type="button"
             onClick={handleGoogleLogin}
             className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors whitespace-nowrap shrink-0"
           >
             Masuk dengan Google
-          </button>
+          </MotionButton>
         </div>
       </header>
 
@@ -418,28 +450,78 @@ export function AuthOnboardingView({
 
             <div className="pt-8 space-y-4">
               <div className="flex flex-wrap items-center gap-3">
-                <button
+                <MotionButton
                   type="button"
                   onClick={handleGoogleLogin}
                   className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold rounded-xl bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
                 >
                   Masuk / Daftar Perusahaan
                   <ArrowRight className="w-4 h-4" />
-                </button>
+                </MotionButton>
                 <PWAInstallButton />
               </div>
               <p className="text-xs text-[#6B7E72] dark:text-[#849B8D]">
                 Isolasi tenant penuh berbasis Cloud Firestore · Role-Based Access Control · Rekonsiliasi &amp; Audit Log
               </p>
+
+              {authError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red-200 dark:border-red-900 bg-red-50/90 dark:bg-red-950/40 p-4 text-xs text-red-900 dark:text-red-200 space-y-2"
+                >
+                  <div className="flex items-start gap-2 font-semibold">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                    <span>{authError.userMessage}</span>
+                  </div>
+                  {authError.isUnauthorizedDomain && authError.hostname && (
+                    <div className="space-y-1.5 pl-6 text-[11px] leading-relaxed">
+                      <p>
+                        Buka <strong>Firebase Console</strong> → Project{' '}
+                        <code className="font-mono font-semibold">{FIREBASE_PROJECT_ID}</code> →{' '}
+                        <strong>Authentication</strong> → <strong>Settings</strong> →{' '}
+                        <strong>Authorized domains</strong> → klik <strong>Add domain</strong>, lalu tambahkan:
+                      </p>
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-[#0D1E17] border border-red-200 dark:border-red-800">
+                        <code className="font-mono font-semibold select-all truncate">
+                          {authError.hostname}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(authError.hostname);
+                            onNotify(`Domain ${authError.hostname} disalin.`);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-red-100 dark:bg-red-900/50 hover:bg-red-200 dark:hover:bg-red-900 shrink-0"
+                        >
+                          <Copy className="w-3 h-3" />
+                          Salin
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
-          <div className="lg:col-span-6 rounded-2xl overflow-hidden border border-[#E2E8E3] dark:border-[#1B3529] bg-[#0C3B2E] relative min-h-[320px]">
-            <img
+          <div
+            onMouseMove={handleHeroParallax}
+            onMouseLeave={() => {
+              heroPx.set(0);
+              heroPy.set(0);
+            }}
+            className="lg:col-span-6 rounded-2xl overflow-hidden border border-[#E2E8E3] dark:border-[#1B3529] bg-[#0C3B2E] relative min-h-[320px]"
+          >
+            <motion.img
               src="/src/assets/images/hero_mushroom_farm_1797429290569.jpg"
               alt="Budidaya Jamur Pintar FARMO HUB"
               referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
+              style={
+                effectiveMode === 'full'
+                  ? { x: heroSpringX, y: heroSpringY, scale: 1.05 }
+                  : undefined
+              }
+              className="w-full h-full object-cover will-change-transform"
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent flex items-end p-6">
               <div className="text-white space-y-1">

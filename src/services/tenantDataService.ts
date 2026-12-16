@@ -39,7 +39,11 @@ export type TenantSubcollection =
   | 'documents'
   | 'financial_periods'
   | 'invitations'
-  | 'audit_logs';
+  | 'audit_logs'
+  | 'backup_connections'
+  | 'backup_schedules'
+  | 'backup_history'
+  | 'restore_jobs';
 
 export async function listTenantDocs<T>(
   tenantId: string,

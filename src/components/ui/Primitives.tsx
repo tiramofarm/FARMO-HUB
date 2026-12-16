@@ -1,5 +1,11 @@
 import React from 'react';
-import { X } from 'lucide-react';
+import {
+  MotionButton,
+  MotionCard,
+  MotionModal,
+  MotionNumber,
+  MotionStatus,
+} from '../motion/MotionPrimitives';
 
 export function PanelCard({
   title,
@@ -7,15 +13,30 @@ export function PanelCard({
   action,
   children,
   className = '',
+  jiggle = false,
+  jiggleIndex = 0,
+  layoutAnimate = false,
+  interactive = false,
+  onClick,
 }: {
   title?: string;
   subtitle?: string;
   action?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
+  jiggle?: boolean;
+  jiggleIndex?: number;
+  layoutAnimate?: boolean;
+  interactive?: boolean;
+  onClick?: () => void;
 }) {
   return (
-    <section
+    <MotionCard
+      interactive={interactive}
+      jiggle={jiggle}
+      jiggleIndex={jiggleIndex}
+      layoutAnimate={layoutAnimate}
+      onClick={onClick}
       className={`bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl ${className}`}
     >
       {(title || action) && (
@@ -34,20 +55,28 @@ export function PanelCard({
         </div>
       )}
       <div className="p-5">{children}</div>
-    </section>
+    </MotionCard>
   );
 }
 
 export function KpiMetric({
   label,
   value,
+  numericValue,
+  formatter,
   meta,
   tone = 'neutral',
+  onClick,
+  layoutId,
 }: {
   label: string;
   value: string;
+  numericValue?: number;
+  formatter?: (n: number) => string;
   meta?: string;
   tone?: 'neutral' | 'positive' | 'warning' | 'danger';
+  onClick?: () => void;
+  layoutId?: string;
 }) {
   const toneClass =
     tone === 'positive'
@@ -59,15 +88,38 @@ export function KpiMetric({
           : 'text-[#111C17] dark:text-[#EDF3EF]';
 
   return (
-    <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-4">
+    <MotionCard
+      interactive={Boolean(onClick)}
+      layoutId={layoutId}
+      onClick={onClick}
+      role={onClick ? 'button' : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onClick();
+              }
+            }
+          : undefined
+      }
+      className={`bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-4 ${
+        onClick ? 'cursor-pointer hover:border-[#6D9773] dark:hover:border-[#6D9773] transition-colors text-left' : ''
+      }`}
+    >
       <div className="text-xs font-medium text-[#5B6D62] dark:text-[#96AEA0] truncate">{label}</div>
-      <div className={`mt-1.5 text-xl font-bold font-mono tabular-nums tracking-tight ${toneClass}`}>
-        {value}
+      <div className={`mt-1.5 text-xl font-bold tabular-nums tracking-[-0.025em] ${toneClass}`}>
+        {typeof numericValue === 'number' && formatter ? (
+          <MotionNumber value={numericValue} formatter={formatter} />
+        ) : (
+          value
+        )}
       </div>
       {meta && (
         <div className="mt-1 text-xs text-[#6B7E72] dark:text-[#849B8D] truncate">{meta}</div>
       )}
-    </div>
+    </MotionCard>
   );
 }
 
@@ -89,13 +141,13 @@ export function EmptyState({
         {description}
       </p>
       {actionLabel && onAction && (
-        <button
+        <MotionButton
           type="button"
           onClick={onAction}
           className="mt-4 px-4 py-2 text-xs font-medium rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors whitespace-nowrap"
         >
           {actionLabel}
-        </button>
+        </MotionButton>
       )}
     </div>
   );
@@ -108,46 +160,28 @@ export function StatusText({
   label: string;
   tone?: 'good' | 'warn' | 'bad' | 'neutral';
 }) {
-  const cls =
-    tone === 'good'
-      ? 'text-[#16794B] dark:text-[#7FD19C]'
-      : tone === 'warn'
-        ? 'text-[#A66A28] dark:text-[#E5B070]'
-        : tone === 'bad'
-          ? 'text-red-700 dark:text-red-400'
-          : 'text-[#5B6D62] dark:text-[#96AEA0]';
-  return <span className={`text-xs font-medium ${cls}`}>{label}</span>;
+  return <MotionStatus statusKey={`${tone}:${label}`} label={label} tone={tone} />;
 }
 
 export function ModalDialog({
   open,
   title,
+  subtitle,
   onClose,
+  layoutId,
   children,
 }: {
   open: boolean;
   title: string;
+  subtitle?: string;
   onClose: () => void;
+  layoutId?: string;
   children: React.ReactNode;
 }) {
-  if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-[#EBF0EC] dark:border-[#183025]">
-          <h3 className="text-base font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">{title}</h3>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Tutup modal"
-            className="p-1.5 rounded-lg text-[#5B6D62] hover:bg-[#EFF3F0] dark:hover:bg-[#183025]"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-        <div className="p-5">{children}</div>
-      </div>
-    </div>
+    <MotionModal open={open} title={title} subtitle={subtitle} onClose={onClose} layoutId={layoutId}>
+      {children}
+    </MotionModal>
   );
 }
 
@@ -163,3 +197,4 @@ export function LoadingSkeleton({ rows = 4 }: { rows?: number }) {
     </div>
   );
 }
+

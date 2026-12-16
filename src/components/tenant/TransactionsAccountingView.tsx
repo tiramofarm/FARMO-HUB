@@ -1,9 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import { Lock, Plus, RotateCcw, Search } from 'lucide-react';
+import { Eye, Lock, Plus, RotateCcw, Search } from 'lucide-react';
 import { createTenantDoc, updateTenantDoc } from '../../services/tenantDataService';
 import { logTenantAudit } from '../../services/bootstrapService';
 import { computeMonthlyDepreciation, type FinancialSummary } from '../../lib/financialEngine';
 import { formatIdr, todayIso } from '../../lib/formatters';
+import { useMotionSettings } from '../../context/MotionContext';
 import type {
   AssetRecord,
   DataClassification,
@@ -14,6 +15,7 @@ import type {
   TransactionRecord,
 } from '../../types/farmo';
 import { EmptyState, KpiMetric, PanelCard } from '../ui/Primitives';
+import { MotionButton, MotionModal } from '../motion/MotionPrimitives';
 
 interface Props {
   tenantId: string;
@@ -46,9 +48,13 @@ export function TransactionsAccountingView({
   onRefresh,
   onNotify,
 }: Props) {
+  const { haptic } = useMotionSettings();
   const [subTab, setSubTab] = useState<SubTab>('transactions');
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<'all' | 'income' | 'expense'>('all');
+  const [txSubmitState, setTxSubmitState] = useState<'idle' | 'loading' | 'success'>('idle');
+  const [txFormShake, setTxFormShake] = useState(false);
+  const [selectedTx, setSelectedTx] = useState<TransactionRecord | null>(null);
 
   // Transaction form
   const [txDate, setTxDate] = useState(todayIso());
@@ -95,67 +101,85 @@ export function TransactionsAccountingView({
   const isDateLocked = (dateStr: string) =>
     periods.some((p) => p.status === 'locked' && dateStr >= p.startDate && dateStr <= p.endDate);
 
+  const triggerFormShake = () => {
+    haptic('error');
+    setTxFormShake(false);
+    requestAnimationFrame(() => setTxFormShake(true));
+    setTimeout(() => setTxFormShake(false), 380);
+  };
+
   const handleCreateTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
     const amountNum = Number(txAmount);
     if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      triggerFormShake();
       onNotify('Nominal transaksi harus lebih dari 0.', 'error');
       return;
     }
     if (isDateLocked(txDate)) {
+      triggerFormShake();
       onNotify(`Periode tanggal ${txDate} sudah terkunci. Gunakan jurnal penyesuaian.`, 'error');
       return;
     }
 
-    const txId = await createTenantDoc(tenantId, 'transactions', uid, 'tx', {
-      date: txDate,
-      type: txType,
-      category: txCategory.trim(),
-      subcategory: txSubcategory.trim(),
-      amount: amountNum,
-      paymentMethod: txMethod,
-      cashAccount: txAccount,
-      description: txDesc.trim() || `${txCategory} (${txType})`,
-      invoiceRef: '',
-      relatedParty: '',
-      classification: txClass,
-      cycle: txDate.slice(0, 7),
-      status: 'posted',
-    });
+    setTxSubmitState('loading');
+    try {
+      const txId = await createTenantDoc(tenantId, 'transactions', uid, 'tx', {
+        date: txDate,
+        type: txType,
+        category: txCategory.trim(),
+        subcategory: txSubcategory.trim(),
+        amount: amountNum,
+        paymentMethod: txMethod,
+        cashAccount: txAccount,
+        description: txDesc.trim() || `${txCategory} (${txType})`,
+        invoiceRef: '',
+        relatedParty: '',
+        classification: txClass,
+        cycle: txDate.slice(0, 7),
+        status: 'posted',
+      });
 
-    // Single-input auto double-entry journal
-    const debitAcc = txType === 'income' ? `1101 - ${txAccount}` : `5100 - ${txCategory}`;
-    const creditAcc = txType === 'income' ? `4100 - ${txCategory}` : `1101 - ${txAccount}`;
-    await createTenantDoc(tenantId, 'journal_entries', uid, 'jrn', {
-      date: txDate,
-      reference: `AUTO-${txId.slice(-6).toUpperCase()}`,
-      description: txDesc.trim() || `${txCategory} (${txType})`,
-      entryType: 'auto',
-      status: 'posted',
-      debitTotal: amountNum,
-      creditTotal: amountNum,
-      lines: [
-        { accountCode: debitAcc.split(' - ')[0], accountName: debitAcc, debit: amountNum, credit: 0 },
-        { accountCode: creditAcc.split(' - ')[0], accountName: creditAcc, debit: 0, credit: amountNum },
-      ],
-    });
+      // Single-input auto double-entry journal
+      const debitAcc = txType === 'income' ? `1101 - ${txAccount}` : `5100 - ${txCategory}`;
+      const creditAcc = txType === 'income' ? `4100 - ${txCategory}` : `1101 - ${txAccount}`;
+      await createTenantDoc(tenantId, 'journal_entries', uid, 'jrn', {
+        date: txDate,
+        reference: `AUTO-${txId.slice(-6).toUpperCase()}`,
+        description: txDesc.trim() || `${txCategory} (${txType})`,
+        entryType: 'auto',
+        status: 'posted',
+        debitTotal: amountNum,
+        creditTotal: amountNum,
+        lines: [
+          { accountCode: debitAcc.split(' - ')[0], accountName: debitAcc, debit: amountNum, credit: 0 },
+          { accountCode: creditAcc.split(' - ')[0], accountName: creditAcc, debit: 0, credit: amountNum },
+        ],
+      });
 
-    await logTenantAudit({
-      tenantId,
-      actorUid: uid,
-      actorEmail: userEmail,
-      role,
-      module: 'Transactions',
-      action: 'CREATE_TX_AND_AUTO_JOURNAL',
-      beforeValue: '-',
-      afterValue: `${txType} ${txCategory} ${formatIdr(amountNum)}`,
-      reason: 'Single-input ledger entry',
-    });
+      await logTenantAudit({
+        tenantId,
+        actorUid: uid,
+        actorEmail: userEmail,
+        role,
+        module: 'Transactions',
+        action: 'CREATE_TX_AND_AUTO_JOURNAL',
+        beforeValue: '-',
+        afterValue: `${txType} ${txCategory} ${formatIdr(amountNum)}`,
+        reason: 'Single-input ledger entry',
+      });
 
-    setTxAmount('');
-    setTxDesc('');
-    onNotify('Transaksi dan jurnal otomatis berhasil dicatat.');
-    await onRefresh();
+      setTxAmount('');
+      setTxDesc('');
+      setTxSubmitState('success');
+      onNotify('Transaksi dan jurnal otomatis berhasil dicatat.');
+      await onRefresh();
+      setTimeout(() => setTxSubmitState('idle'), 1400);
+    } catch (err) {
+      setTxSubmitState('idle');
+      triggerFormShake();
+      onNotify(err instanceof Error ? err.message : 'Gagal mencatat transaksi.', 'error');
+    }
   };
 
   const handleReverseTransaction = async (tx: TransactionRecord) => {
@@ -339,15 +363,18 @@ export function TransactionsAccountingView({
       {subTab === 'transactions' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <PanelCard title="Catat Transaksi" subtitle="Satu input otomatis menghasilkan jurnal akuntansi">
-            <form onSubmit={handleCreateTransaction} className="space-y-3 text-xs">
+            <form
+              onSubmit={handleCreateTransaction}
+              className={`space-y-3 text-xs ${txFormShake ? 'farmo-shake' : ''}`}
+            >
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-medium mb-1">Tanggal</label>
-                  <input type="date" required value={txDate} onChange={(e) => setTxDate(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+                  <input type="date" required value={txDate} onChange={(e) => setTxDate(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent farmo-input-focus" />
                 </div>
                 <div>
                   <label className="block font-medium mb-1">Jenis</label>
-                  <select value={txType} onChange={(e) => setTxType(e.target.value as 'income' | 'expense')} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
+                  <select value={txType} onChange={(e) => setTxType(e.target.value as 'income' | 'expense')} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] farmo-input-focus">
                     <option value="expense">Pengeluaran</option>
                     <option value="income">Pemasukan</option>
                   </select>
@@ -355,7 +382,7 @@ export function TransactionsAccountingView({
               </div>
               <div>
                 <label className="block font-medium mb-1">Kategori</label>
-                <select value={txCategory} onChange={(e) => setTxCategory(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
+                <select value={txCategory} onChange={(e) => setTxCategory(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] farmo-input-focus">
                   <option value="Operasional Kumbung">Operasional Kumbung (OPEX)</option>
                   <option value="Pembelian Baglog">Pembelian Baglog</option>
                   <option value="Upah Tenaga Kerja">Upah Tenaga Kerja</option>
@@ -367,19 +394,19 @@ export function TransactionsAccountingView({
               </div>
               <div>
                 <label className="block font-medium mb-1">Nominal (IDR) *</label>
-                <input type="number" required min="1" value={txAmount} onChange={(e) => setTxAmount(e.target.value)} placeholder="1500000" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+                <input type="number" required min="1" value={txAmount} onChange={(e) => setTxAmount(e.target.value)} placeholder="1500000" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono farmo-input-focus" />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-medium mb-1">Akun Kas/Bank</label>
-                  <select value={txAccount} onChange={(e) => setTxAccount(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
+                  <select value={txAccount} onChange={(e) => setTxAccount(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] farmo-input-focus">
                     <option value="Kas Operasional">Kas Operasional</option>
                     <option value="Bank Usaha">Bank Usaha</option>
                   </select>
                 </div>
                 <div>
                   <label className="block font-medium mb-1">Klasifikasi Data</label>
-                  <select value={txClass} onChange={(e) => setTxClass(e.target.value as DataClassification)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
+                  <select value={txClass} onChange={(e) => setTxClass(e.target.value as DataClassification)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] farmo-input-focus">
                     <option value="actual">Actual</option>
                     <option value="estimate">Estimate</option>
                     <option value="adjustment">Adjustment</option>
@@ -389,24 +416,32 @@ export function TransactionsAccountingView({
               </div>
               <div>
                 <label className="block font-medium mb-1">Keterangan</label>
-                <input value={txDesc} onChange={(e) => setTxDesc(e.target.value)} placeholder="Catatan transaksi..." className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+                <input value={txDesc} onChange={(e) => setTxDesc(e.target.value)} placeholder="Catatan transaksi..." className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent farmo-input-focus" />
               </div>
-              <button type="submit" disabled={!canWriteFinance} className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
+              <MotionButton
+                type="submit"
+                disabled={!canWriteFinance}
+                motionState={txSubmitState}
+                loadingLabel="Menyimpan..."
+                successLabel="Tercatat"
+                fluidLayout
+                className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-50"
+              >
                 <Plus className="w-3.5 h-3.5" />
                 Simpan Transaksi
-              </button>
+              </MotionButton>
             </form>
           </PanelCard>
 
           <PanelCard
             title="Buku Transaksi Terintegrasi"
-            subtitle="Menghindari pencatatan ganda & menjaga jejak audit"
+            subtitle="Klik baris transaksi untuk pratinjau cepat (Contextual Preview) & audit"
             className="lg:col-span-2"
             action={
               <div className="flex items-center gap-2">
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 absolute left-2.5 top-2 text-[#5B6D62]" />
-                  <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Cari..." className="pl-8 pr-3 py-1.5 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent w-36" />
+                  <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Cari..." className="pl-8 pr-3 py-1.5 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent w-36 farmo-input-focus" />
                 </div>
                 <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as 'all' | 'income' | 'expense')} className="px-2.5 py-1.5 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
                   <option value="all">Semua</option>
@@ -419,7 +454,7 @@ export function TransactionsAccountingView({
             {filteredTx.length === 0 ? (
               <EmptyState title="Belum Ada Transaksi" description="Catat pemasukan atau pengeluaran pertama untuk mulai membangun buku kas dan jurnal." />
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto farmo-momentum-scroll">
                 <table className="w-full text-xs text-left">
                   <thead>
                     <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
@@ -427,12 +462,19 @@ export function TransactionsAccountingView({
                       <th className="py-2 pr-3">Kategori</th>
                       <th className="py-2 pr-3">Keterangan</th>
                       <th className="py-2 pr-3 text-right">Nominal</th>
-                      <th className="py-2 text-right">Status</th>
+                      <th className="py-2 text-right">Aksi / Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
                     {filteredTx.map((t) => (
-                      <tr key={t.id}>
+                      <tr
+                        key={t.id}
+                        onClick={() => {
+                          haptic('tap');
+                          setSelectedTx(t);
+                        }}
+                        className="cursor-pointer hover:bg-[#F4F7F5] dark:hover:bg-[#12261D] transition-colors"
+                      >
                         <td className="py-2.5 pr-3 font-mono">{t.date}</td>
                         <td className="py-2.5 pr-3">
                           <div className="font-medium">{t.category}</div>
@@ -442,20 +484,31 @@ export function TransactionsAccountingView({
                         <td className={`py-2.5 pr-3 text-right font-mono font-semibold ${t.type === 'income' ? 'text-[#16794B] dark:text-[#7FD19C]' : 'text-[#A66A28] dark:text-[#E5B070]'}`}>
                           {t.type === 'income' ? '+' : '-'}{formatIdr(t.amount)}
                         </td>
-                        <td className="py-2.5 text-right">
-                          {t.status === 'posted' && canWriteFinance ? (
+                        <td className="py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
+                          <div className="inline-flex items-center justify-end gap-2">
                             <button
                               type="button"
-                              onClick={() => handleReverseTransaction(t)}
-                              title="Buat jurnal koreksi (reversal)"
-                              className="inline-flex items-center gap-1 text-xs text-[#5B6D62] hover:text-red-700"
+                              onClick={() => setSelectedTx(t)}
+                              title="Pratinjau Detail Transaksi"
+                              className="inline-flex items-center gap-1 text-xs text-[#0C3B2E] dark:text-[#86C390] hover:underline"
                             >
-                              <RotateCcw className="w-3 h-3" />
-                              Koreksi
+                              <Eye className="w-3 h-3" />
+                              Detail
                             </button>
-                          ) : (
-                            <span className="uppercase text-[#5B6D62]">{t.status}</span>
-                          )}
+                            {t.status === 'posted' && canWriteFinance ? (
+                              <button
+                                type="button"
+                                onClick={() => handleReverseTransaction(t)}
+                                title="Buat jurnal koreksi (reversal)"
+                                className="inline-flex items-center gap-1 text-xs text-[#5B6D62] hover:text-red-700"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Koreksi
+                              </button>
+                            ) : (
+                              <span className="uppercase text-[#5B6D62]">{t.status}</span>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -721,6 +774,63 @@ export function TransactionsAccountingView({
           </PanelCard>
         </div>
       )}
+      {/* Contextual Zoom Transaction Detail Modal */}
+      <MotionModal
+        open={Boolean(selectedTx)}
+        onClose={() => setSelectedTx(null)}
+        title={selectedTx ? `Pratinjau Transaksi · ${selectedTx.category}` : ''}
+        subtitle={selectedTx ? `${selectedTx.date} · Siklus ${selectedTx.cycle}` : undefined}
+        maxWidthClass="max-w-lg"
+      >
+        {selectedTx && (
+          <div className="space-y-4 text-xs">
+            <div className="p-4 rounded-xl bg-[#F6F8F6] dark:bg-[#11241B] border border-[#E2E8E3] dark:border-[#1B3529] flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[#5B6D62] dark:text-[#96AEA0]">Nominal ({selectedTx.type === 'income' ? 'Pemasukan' : 'Pengeluaran'})</div>
+                <div className={`text-xl font-bold font-mono mt-1 ${selectedTx.type === 'income' ? 'text-[#16794B] dark:text-[#7FD19C]' : 'text-[#A66A28] dark:text-[#E5B070]'}`}>
+                  {selectedTx.type === 'income' ? '+' : '-'}{formatIdr(selectedTx.amount)}
+                </div>
+              </div>
+              <span className="font-mono uppercase font-semibold text-[#0C3B2E] dark:text-[#86C390]">
+                {selectedTx.status}
+              </span>
+            </div>
+
+            <div className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
+              <div className="py-2 flex justify-between gap-4">
+                <span className="text-[#5B6D62]">Akun Kas / Bank</span>
+                <span className="font-medium">{selectedTx.cashAccount}</span>
+              </div>
+              <div className="py-2 flex justify-between gap-4">
+                <span className="text-[#5B6D62]">Klasifikasi Data</span>
+                <span className="font-mono uppercase">{selectedTx.classification}</span>
+              </div>
+              <div className="py-2 flex justify-between gap-4">
+                <span className="text-[#5B6D62]">Keterangan</span>
+                <span className="text-right font-medium">{selectedTx.description}</span>
+              </div>
+            </div>
+
+            {selectedTx.status === 'posted' && canWriteFinance && (
+              <div className="flex justify-end gap-2 pt-2">
+                <MotionButton
+                  type="button"
+                  onClick={async () => {
+                    const target = selectedTx;
+                    setSelectedTx(null);
+                    await handleReverseTransaction(target);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-red-300 text-red-700 dark:border-red-800 dark:text-red-300 font-semibold"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Buat Jurnal Koreksi (Reversal)
+                </MotionButton>
+              </div>
+            )}
+          </div>
+        )}
+      </MotionModal>
     </div>
   );
 }
+
