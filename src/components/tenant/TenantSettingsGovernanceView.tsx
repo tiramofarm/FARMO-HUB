@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { collection, doc, getDocs, limit, query, serverTimestamp, setDoc, Timestamp, where } from 'firebase/firestore';
 import { CheckCircle2, CreditCard, Download, FileSpreadsheet, ImagePlus, LifeBuoy, RotateCcw, ShieldCheck, Sparkles, Trash2, Upload } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../firebase';
@@ -33,6 +33,8 @@ interface Props {
   uid: string;
   userEmail: string;
   role: TenantRole;
+  initialSubTab?: SubTab;
+  onSubTabChange?: (sub: SubTab) => void;
   plans: SubscriptionPlan[];
   transactions: TransactionRecord[];
   production: ProductionRecord[];
@@ -65,6 +67,8 @@ export function TenantSettingsGovernanceView({
   uid,
   userEmail,
   role,
+  initialSubTab,
+  onSubTabChange,
   plans,
   transactions,
   production,
@@ -77,8 +81,14 @@ export function TenantSettingsGovernanceView({
   onNotify,
 }: Props) {
   const { preference: motionPref, effectiveMode, prefersDeviceReduced, setPreference: setMotionPref, haptic } = useMotionSettings();
-  const [subTab, setSubTab] = useState<SubTab>('import_export');
+  const [subTab, setSubTab] = useState<SubTab>(initialSubTab || 'import_export');
   const [savingLogo, setSavingLogo] = useState(false);
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
   const isSuperAdmin = role === 'tenant_super_admin';
   const isTenantAdmin = role === 'tenant_super_admin' || role === 'admin';
 
@@ -408,6 +418,7 @@ export function TenantSettingsGovernanceView({
             type="button"
             onClick={() => {
               setSubTab(id);
+              onSubTabChange?.(id);
               if (id === 'team' && !membersLoaded) void loadMembers();
             }}
             className={`px-3.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${

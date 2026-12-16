@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Line, LineChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Thermometer } from 'lucide-react';
 import { auth } from '../../firebase';
@@ -19,6 +19,8 @@ interface Props {
   tenantId: string;
   uid: string;
   role: TenantRole;
+  initialSubTab?: SubTab;
+  onSubTabChange?: (sub: SubTab) => void;
   production: ProductionRecord[];
   baglogs: BaglogBatch[];
   climate: ClimateRecord[];
@@ -34,6 +36,8 @@ export function ProductionSmartFarmView({
   tenantId,
   uid,
   role,
+  initialSubTab,
+  onSubTabChange,
   production,
   baglogs,
   climate,
@@ -42,7 +46,11 @@ export function ProductionSmartFarmView({
   onRefresh,
   onNotify,
 }: Props) {
-  const [subTab, setSubTab] = useState<SubTab>('production');
+  const [subTab, setSubTab] = useState<SubTab>(initialSubTab || 'production');
+
+  useEffect(() => {
+    if (initialSubTab) setSubTab(initialSubTab);
+  }, [initialSubTab]);
 
   // Production + QC form
   const [pDate, setPDate] = useState(todayIso());
@@ -258,7 +266,10 @@ export function ProductionSmartFarmView({
           <button
             key={id}
             type="button"
-            onClick={() => setSubTab(id)}
+            onClick={() => {
+              setSubTab(id);
+              onSubTabChange?.(id);
+            }}
             className={`px-3.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
               subTab === id
                 ? 'bg-white dark:bg-[#0D1E17] text-[#0C3B2E] dark:text-[#EAF3ED] shadow-sm'

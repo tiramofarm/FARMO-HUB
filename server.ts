@@ -8,6 +8,7 @@ import { initializeApp, getApps, getApp } from 'firebase-admin/app';
 import { getAuth, DecodedIdToken } from 'firebase-admin/auth';
 import { GoogleGenAI } from '@google/genai';
 import { createBackupRouter } from './serverBackup';
+import { createAccountingRouter } from './serverAccounting';
 
 dotenv.config();
 
@@ -166,6 +167,16 @@ async function startServer() {
   app.use(
     '/api/backup',
     createBackupRouter({
+      projectId: firebaseConfig.projectId,
+      firestoreBase: FIRESTORE_BASE,
+      validIdRegex: VALID_ID_REGEX,
+      requireAuth,
+    })
+  );
+
+  app.use(
+    '/api/accounting',
+    createAccountingRouter({
       projectId: firebaseConfig.projectId,
       firestoreBase: FIRESTORE_BASE,
       validIdRegex: VALID_ID_REGEX,

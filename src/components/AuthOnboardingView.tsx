@@ -240,7 +240,7 @@ export function AuthOnboardingView({
                     onClick={() => onSelectTenant(m.tenantId)}
                     className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
                   >
-                    Masuk ke Farm Command Center
+                    Masuk ke Dashboard
                     <ArrowRight className="w-3.5 h-3.5" />
                   </MotionButton>
                 </MotionCard>

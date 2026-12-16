@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Eye, FileDown, Image as ImageIcon, PackageCheck, ShoppingCart } from 'lucide-react';
 import { createTenantDoc, updateTenantDoc } from '../../services/tenantDataService';
 import { exportInvoicePdf, exportInvoicePng } from '../../services/reportExportService';
@@ -27,6 +27,8 @@ interface Props {
   uid: string;
   userEmail: string;
   role: TenantRole;
+  initialSubTab?: SubTab;
+  onSubTabChange?: (sub: SubTab) => void;
   customers: CustomerRecord[];
   sales: SaleRecord[];
   suppliers: SupplierRecord[];
@@ -48,6 +50,8 @@ export function SalesInventoryOpsView({
   uid,
   userEmail,
   role,
+  initialSubTab,
+  onSubTabChange,
   customers,
   sales,
   suppliers,
@@ -61,7 +65,11 @@ export function SalesInventoryOpsView({
   onNotify,
 }: Props) {
   const { haptic } = useMotionSettings();
-  const [subTab, setSubTab] = useState<SubTab>('sales');
+  const [subTab, setSubTab] = useState<SubTab>(initialSubTab || 'sales');
+
+  useEffect(() => {
+    if (initialSubTab) setSubTab(initialSubTab);
+  }, [initialSubTab]);
   const [previewSale, setPreviewSale] = useState<SaleRecord | null>(null);
   const canEdit = ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'anggota'].includes(role);
   const canApprove = ['tenant_super_admin', 'admin', 'finance'].includes(role);
@@ -312,7 +320,10 @@ export function SalesInventoryOpsView({
           <button
             key={id}
             type="button"
-            onClick={() => setSubTab(id)}
+            onClick={() => {
+              setSubTab(id);
+              onSubTabChange?.(id);
+            }}
             className={`px-3.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
               subTab === id
                 ? 'bg-white dark:bg-[#0D1E17] text-[#0C3B2E] dark:text-[#EAF3ED] shadow-sm'

@@ -182,7 +182,15 @@ export interface MasterItem {
   id: string;
   tenantId: string;
   createdBy: string;
-  itemType: 'account' | 'kumbung' | 'product' | 'category';
+  itemType:
+    | 'account'
+    | 'kumbung'
+    | 'product'
+    | 'category'
+    | 'unit'
+    | 'climate_target'
+    | 'chart_config'
+    | 'accounting_config';
   code: string;
   name: string;
   subType: string;
@@ -190,6 +198,38 @@ export interface MasterItem {
   active: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export type TransactionKind =
+  | 'income'
+  | 'expense'
+  | 'sale'
+  | 'purchase'
+  | 'capital_in'
+  | 'capital_return'
+  | 'transfer'
+  | 'adjustment';
+
+export type TransactionPaymentStatus = 'unpaid' | 'partial' | 'paid' | 'overdue';
+
+export interface TransactionLineItem {
+  itemId?: string;
+  productName: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+  lineTotal: number;
+  isCustom?: boolean;
+}
+
+export interface TransactionPaymentEntry {
+  paymentId: string;
+  date: string;
+  amount: number;
+  method: string;
+  cashAccount: string;
+  notes: string;
+  recordedBy: string;
 }
 
 export interface TransactionRecord {
@@ -208,7 +248,29 @@ export interface TransactionRecord {
   relatedParty: string;
   classification: DataClassification;
   cycle: string;
-  status: 'posted' | 'pending_approval' | 'reversed';
+  status: 'posted' | 'pending_approval' | 'reversed' | 'draft';
+  // Enhanced 13-field & multi-item structured transaction fields (optional for legacy compatibility)
+  txNumber?: string;
+  txKind?: TransactionKind;
+  ownerUid?: string;
+  ownerName?: string;
+  partyType?: 'customer' | 'vendor' | 'investor' | 'internal' | 'other';
+  partyId?: string;
+  partyName?: string;
+  items?: TransactionLineItem[];
+  subtotal?: number;
+  discount?: number;
+  tax?: number;
+  additionalFee?: number;
+  paymentStatus?: TransactionPaymentStatus;
+  paidAmount?: number;
+  remainingAmount?: number;
+  dueDate?: string;
+  payments?: TransactionPaymentEntry[];
+  idempotencyKey?: string;
+  linkedJournalId?: string;
+  reversalOfTxId?: string;
+  migratedFromLegacy?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -232,8 +294,86 @@ export interface JournalEntry {
   debitTotal: number;
   creditTotal: number;
   lines: JournalLine[];
+  linkedTxId?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export type PeriodPreset = 'day' | 'week' | 'month' | 'year' | 'cycle' | 'custom';
+
+export interface PeriodFilterState {
+  preset: PeriodPreset;
+  anchorDate: string; // YYYY-MM-DD
+  customStart: string;
+  customEnd: string;
+  cycleKey: string; // e.g. baglog batch code or YYYY-MM cycle
+  weekStartsOn: 0 | 1; // 1 = Monday, 0 = Sunday
+}
+
+export interface ClimateTargetConfig {
+  id: string;
+  location: string;
+  species: string;
+  tempMin: number;
+  tempMax: number;
+  rhMin: number;
+  rhMax: number;
+}
+
+export type CustomChartType =
+  | 'line'
+  | 'bar'
+  | 'stacked_bar'
+  | 'area'
+  | 'pie'
+  | 'donut'
+  | 'scatter'
+  | 'histogram'
+  | 'heatmap'
+  | 'combo';
+
+export type CustomChartSource =
+  | 'sales'
+  | 'transactions'
+  | 'production'
+  | 'climate'
+  | 'payroll'
+  | 'baglogs'
+  | 'finance_monthly';
+
+export interface SavedChartConfig {
+  id: string;
+  title: string;
+  source: CustomChartSource;
+  chartType: CustomChartType;
+  metricKey: string;
+  secondaryMetricKey?: string;
+  groupBy: 'day' | 'month' | 'category' | 'location' | 'product' | 'customer';
+  unit: string;
+  categoryFilter?: string;
+  expanded?: boolean;
+}
+
+export interface AccountingTransactionTypeConfig {
+  kind: TransactionKind;
+  label: string;
+  ledgerDirection: 'income' | 'expense' | 'neutral';
+  debitAccountCode: string;
+  debitAccountName: string;
+  creditAccountCode: string;
+  creditAccountName: string;
+  requiresDescription: boolean;
+  requiresParty: boolean;
+  active: boolean;
+}
+
+export interface AccountingSettingsConfig {
+  txTypes: AccountingTransactionTypeConfig[];
+  categories: Array<{ name: string; applicableKinds: TransactionKind[]; active: boolean }>;
+  units: string[];
+  cashAccounts: string[];
+  currency: string;
+  requireApprovalAbove: number;
 }
 
 export interface OpexBudget {

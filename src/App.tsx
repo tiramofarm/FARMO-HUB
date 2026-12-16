@@ -2,24 +2,11 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { collection, doc, getDoc, getDocs, limit, query, where } from 'firebase/firestore';
 import {
-  ArrowLeftRight,
-  BarChart3,
   Bell,
-  Bot,
-  Boxes,
-  Building2,
-  Coins,
-  LayoutDashboard,
-  LogOut,
   Menu,
   Monitor,
   Moon,
-  Settings,
-  Shield,
-  Sprout,
   Sun,
-  Users,
-  X,
 } from 'lucide-react';
 import { auth, db, getDriveTokenInfo, logOut } from './firebase';
 import {
@@ -29,6 +16,15 @@ import {
 } from './services/bootstrapService';
 import { listTenantDocs } from './services/tenantDataService';
 import { computeFinancialSummary } from './lib/financialEngine';
+import { createDefaultPeriodFilter } from './lib/periodFilterEngine';
+import {
+  filterNavigationByRole,
+  mapLegacyTabToRoute,
+  resolveRouteBreadcrumb,
+  type AkuntansiSubId,
+  type StatistikSubId,
+  type TenantRoute,
+} from './config/navigation';
 import { exportTenantPdfReport, exportTenantWorkbookXlsx } from './services/reportExportService';
 import {
   loadTenantBackupState,
@@ -53,8 +49,10 @@ import type {
   InventoryMovement,
   InvestorRecord,
   JournalEntry,
+  MasterItem,
   OpexBudget,
   PayrollRecord,
+  PeriodFilterState,
   PlatformAnnouncement,
   PlatformSetting,
   PlatformUser,
@@ -74,7 +72,9 @@ import type {
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthOnboardingView } from './components/AuthOnboardingView';
 import { FounderControlCenter } from './components/FounderControlCenter';
-import { FarmCommandCenter } from './components/tenant/FarmCommandCenter';
+import { NestedSidebar } from './components/navigation/NestedSidebar';
+import { DashboardView } from './components/tenant/DashboardView';
+import { StatistikView } from './components/tenant/StatistikView';
 import { TransactionsAccountingView } from './components/tenant/TransactionsAccountingView';
 import { ProductionSmartFarmView } from './components/tenant/ProductionSmartFarmView';
 import { SalesInventoryOpsView } from './components/tenant/SalesInventoryOpsView';
@@ -83,35 +83,22 @@ import { BusinessIntelligenceView } from './components/tenant/BusinessIntelligen
 import { FarmoAiView } from './components/tenant/FarmoAiView';
 import { TenantSettingsGovernanceView } from './components/tenant/TenantSettingsGovernanceView';
 import { LoadingSkeleton } from './components/ui/Primitives';
-import { BrandLogo } from './components/branding/BrandLogo';
 import { TenantLogo } from './components/branding/TenantLogo';
 import { SplashScreen } from './components/branding/SplashScreen';
 import { LoadingIndicator } from './components/branding/LoadingIndicator';
 import { OfflineIndicator, PWAInstallButton } from './components/branding/PWAInstallButton';
 import { fetchTenantLogoUrl } from './services/tenantBrandingService';
-import { motion } from 'motion/react';
 import { MotionProvider, useMotionSettings } from './context/MotionContext';
 import {
   MotionButton,
-  MotionDrawer,
   MotionDropdown,
   MotionIcon,
   MotionPage,
   MotionToast,
 } from './components/motion/MotionPrimitives';
-import { MOTION_SPRINGS } from './config/motion';
 
 type ThemeMode = 'light' | 'dark' | 'system';
 type ViewMode = 'auth' | 'founder_center' | 'tenant_workspace';
-type TenantNavTab =
-  | 'dashboard'
-  | 'finance'
-  | 'production'
-  | 'sales_inventory'
-  | 'investors'
-  | 'bi'
-  | 'ai'
-  | 'settings';
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -129,7 +116,7 @@ function AppWorkspace({
   user: User | null;
   setUser: React.Dispatch<React.SetStateAction<User | null>>;
 }) {
-  const { effectiveMode, haptic } = useMotionSettings();
+  const { haptic } = useMotionSettings();
   const [authReady, setAuthReady] = useState(false);
   const [bootstrapDone, setBootstrapDone] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
@@ -146,7 +133,8 @@ function AppWorkspace({
 
   const [viewMode, setViewMode] = useState<ViewMode>('auth');
   const [activeTenantId, setActiveTenantId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<TenantNavTab>('dashboard');
+  const [activeRoute, setActiveRoute] = useState<TenantRoute>({ main: 'dashboard' });
+  const [periodFilter, setPeriodFilter] = useState<PeriodFilterState>(() => createDefaultPeriodFilter());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
 
@@ -204,6 +192,7 @@ function AppWorkspace({
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [periods, setPeriods] = useState<FinancialPeriod[]>([]);
+  const [masterItems, setMasterItems] = useState<MasterItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
   const [backupConnection, setBackupConnection] = useState<BackupConnectionRecord | null>(null);
   const [backupSchedule, setBackupSchedule] = useState<BackupScheduleRecord | null>(null);
@@ -314,7 +303,7 @@ function AppWorkspace({
         ]);
         setInvestors(invDocs);
         setProfitSharing(psDocs);
-        setActiveTab('investors');
+        setActiveRoute({ main: 'investors' });
         return;
       }
 
@@ -341,6 +330,7 @@ function AppWorkspace({
         aprs,
         docs,
         pers,
+        mItems,
       ] = await Promise.all([
         listTenantDocs<TransactionRecord>(activeTenantId, 'transactions'),
         listTenantDocs<JournalEntry>(activeTenantId, 'journal_entries'),
@@ -364,6 +354,7 @@ function AppWorkspace({
         listTenantDocs<ApprovalRecord>(activeTenantId, 'approvals'),
         listTenantDocs<DocumentRecord>(activeTenantId, 'documents'),
         listTenantDocs<FinancialPeriod>(activeTenantId, 'financial_periods'),
+        listTenantDocs<MasterItem>(activeTenantId, 'master_items'),
       ]);
 
       setTransactions(txs);
@@ -388,6 +379,7 @@ function AppWorkspace({
       setApprovals(aprs);
       setDocuments(docs);
       setPeriods(pers);
+      setMasterItems(mItems);
 
       if (activeMembership.role === 'tenant_super_admin' || activeMembership.role === 'admin') {
         const [logs, bState] = await Promise.all([
@@ -594,22 +586,15 @@ function AppWorkspace({
     notify('Laporan PDF berhasil diunduh.');
   };
 
-  const navItems: Array<{ id: TenantNavTab; label: string; icon: React.ComponentType<{ className?: string }> }> =
-    activeMembership?.role === 'investor'
-      ? [
-          { id: 'investors', label: 'Portal Investor', icon: Users },
-          { id: 'ai', label: 'FARMO AI', icon: Bot },
-        ]
-      : [
-          { id: 'dashboard', label: 'Farm Command Center', icon: LayoutDashboard },
-          { id: 'finance', label: 'Transaksi & Akuntansi', icon: Coins },
-          { id: 'production', label: 'Produksi, Baglog & IoT', icon: Sprout },
-          { id: 'sales_inventory', label: 'Penjualan, Gudang & Ops', icon: Boxes },
-          { id: 'investors', label: 'Investor & Profit Sharing', icon: Users },
-          { id: 'bi', label: 'BI, Health & Simulasi', icon: BarChart3 },
-          { id: 'ai', label: 'FARMO AI', icon: Bot },
-          { id: 'settings', label: 'Impor/Ekspor & Tata Kelola', icon: Settings },
-        ];
+  const navItems = useMemo(
+    () => (activeMembership ? filterNavigationByRole(activeMembership.role) : []),
+    [activeMembership]
+  );
+
+  const breadcrumbs = useMemo(
+    () => resolveRouteBreadcrumb(activeRoute, navItems),
+    [activeRoute, navItems]
+  );
 
   return (
     <ErrorBoundary>
@@ -649,7 +634,7 @@ function AppWorkspace({
           onSelectTenant={(tid) => {
             setActiveTenantId(tid);
             setViewMode('tenant_workspace');
-            setActiveTab('dashboard');
+            setActiveRoute({ main: 'dashboard' });
           }}
           onEnterFounderCenter={() => setViewMode('founder_center')}
           onRegisterTenant={async (data) => {
@@ -680,136 +665,20 @@ function AppWorkspace({
         />
       ) : activeTenant && activeMembership ? (
         <div className="min-h-screen flex bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF]">
-          {/* Sidebar Desktop */}
-          <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 border-r border-[#E2E8E3] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17]">
-            <div className="px-4 py-4 border-b border-[#EBF0EC] dark:border-[#183025] space-y-3">
-              <BrandLogo variant="lockup" size="sm" />
-              <div className="flex items-center gap-2.5 px-2.5 py-2 rounded-lg bg-[#F6F8F6] dark:bg-[#13281F] border border-[#E2E8E3] dark:border-[#1B3529]">
-                <TenantLogo
-                  tenantName={activeTenant.name}
-                  logoUrl={activeTenantLogoUrl}
-                  size="sm"
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[#0C3B2E] dark:text-[#EAF3ED] truncate">
-                    {activeTenant.name}
-                  </div>
-                  <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0] truncate font-mono">
-                    {activeMembership.role}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <nav className="flex-1 p-3 space-y-1 overflow-y-auto farmo-momentum-scroll">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const active = activeTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      haptic('selection');
-                      setActiveTab(item.id);
-                    }}
-                    className={`relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors ${
-                      active
-                        ? 'text-white'
-                        : 'text-[#44544A] dark:text-[#96AEA0] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]'
-                    }`}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId={effectiveMode === 'full' ? 'farmo-sidebar-active' : undefined}
-                        transition={MOTION_SPRINGS.micro}
-                        className="absolute inset-0 rounded-lg bg-[#0C3B2E] -z-0"
-                      />
-                    )}
-                    <MotionIcon active={active} className="relative z-10 shrink-0">
-                      <Icon className="w-4 h-4" />
-                    </MotionIcon>
-                    <span className="relative z-10 truncate">{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-
-            <div className="p-3 border-t border-[#EBF0EC] dark:border-[#183025] space-y-1.5 text-xs">
-              {platformUser && ['founder', 'platform_admin', 'support_admin'].includes(platformUser.platformRole) && (
-                <button
-                  type="button"
-                  onClick={() => setViewMode('founder_center')}
-                  className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-[#BB8A52] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] font-medium"
-                >
-                  <Shield className="w-3.5 h-3.5" />
-                  Control Center SaaS
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setViewMode('auth')}
-                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-[#5B6D62] dark:text-[#96AEA0] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
-              >
-                <ArrowLeftRight className="w-3.5 h-3.5" />
-                Ganti Workspace
-              </button>
-              <button
-                type="button"
-                onClick={() => void logOut()}
-                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                Keluar
-              </button>
-            </div>
-          </aside>
-
-          {/* Mobile Spring Drawer */}
-          <MotionDrawer open={mobileMenuOpen} onClose={() => setMobileMenuOpen(false)}>
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-4">
-                <BrandLogo variant="lockup" size="sm" />
-                <button type="button" onClick={() => setMobileMenuOpen(false)} aria-label="Tutup menu" className="shrink-0 p-1">
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="space-y-1">
-                {navItems.map((item) => {
-                  const Icon = item.icon;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        haptic('selection');
-                        setActiveTab(item.id);
-                        setMobileMenuOpen(false);
-                      }}
-                      className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors ${
-                        activeTab === item.id
-                          ? 'bg-[#0C3B2E] text-white'
-                          : 'text-[#44544A] dark:text-[#96AEA0] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]'
-                      }`}
-                    >
-                      <Icon className="w-4 h-4" />
-                      {item.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <MotionButton
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                setViewMode('auth');
-              }}
-              className="w-full py-2 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435]"
-            >
-              Ganti Workspace
-            </MotionButton>
-          </MotionDrawer>
+          <NestedSidebar
+            navItems={navItems}
+            activeRoute={activeRoute}
+            onSelectRoute={setActiveRoute}
+            activeTenant={activeTenant}
+            activeMembership={activeMembership}
+            activeTenantLogoUrl={activeTenantLogoUrl}
+            platformUser={platformUser}
+            onEnterFounderCenter={() => setViewMode('founder_center')}
+            onSwitchWorkspace={() => setViewMode('auth')}
+            onSignOut={() => void logOut()}
+            mobileOpen={mobileMenuOpen}
+            onCloseMobile={() => setMobileMenuOpen(false)}
+          />
 
           {/* Main Workspace Area */}
           <div className="flex-1 min-w-0 flex flex-col">
@@ -829,12 +698,18 @@ function AppWorkspace({
                   size="sm"
                   className="hidden sm:inline-flex"
                 />
-                <div className="flex items-center gap-2 text-xs text-[#5B6D62] dark:text-[#96AEA0] truncate">
+                <div className="flex items-center gap-1.5 text-xs text-[#5B6D62] dark:text-[#96AEA0] truncate">
                   <span className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED] truncate">
                     {activeTenant.name}
                   </span>
-                  <span aria-hidden="true">/</span>
-                  <span className="truncate">{navItems.find((n) => n.id === activeTab)?.label}</span>
+                  {breadcrumbs.map((crumb, idx) => (
+                    <React.Fragment key={`${crumb}-${idx}`}>
+                      <span aria-hidden="true">/</span>
+                      <span className={idx === breadcrumbs.length - 1 ? 'truncate font-medium text-[#0C3B2E] dark:text-[#EAF3ED]' : 'truncate'}>
+                        {crumb}
+                      </span>
+                    </React.Fragment>
+                  ))}
                   <span aria-hidden="true">·</span>
                   <span className="font-mono">{activeMembership.role}</span>
                 </div>
@@ -913,11 +788,14 @@ function AppWorkspace({
                   <LoadingSkeleton rows={6} />
                 </div>
               ) : (
-                <MotionPage pageKey={`${activeTenant.tenantId}:${activeTab}`} transitionType="fadeSlide">
-                  {activeTab === 'dashboard' && (
-                    <FarmCommandCenter
+                <MotionPage pageKey={`${activeTenant.tenantId}:${activeRoute.main}:${activeRoute.sub || ''}`} transitionType="fadeSlide">
+                  {activeRoute.main === 'dashboard' && (
+                    <DashboardView
                       tenant={activeTenant}
                       uid={user.uid}
+                      role={activeMembership.role}
+                      periodFilter={periodFilter}
+                      onPeriodChange={setPeriodFilter}
                       summary={financialSummary}
                       transactions={transactions}
                       sales={sales}
@@ -925,32 +803,84 @@ function AppWorkspace({
                       baglogs={baglogs}
                       climate={climate}
                       inventory={inventory}
-                      onNavigate={(t) => setActiveTab(t as TenantNavTab)}
+                      payroll={payroll}
+                      assets={assets}
+                      budgets={budgets}
+                      investors={investors}
+                      profitSharing={profitSharing}
+                      onNavigate={(t) => setActiveRoute(mapLegacyTabToRoute(t))}
                       onExportExcel={handleExportExcel}
                       onExportPdf={handleExportPdf}
                     />
                   )}
-                  {activeTab === 'finance' && (
+                  {activeRoute.main === 'statistik' && (
+                    <StatistikView
+                      tenant={activeTenant}
+                      uid={user.uid}
+                      role={activeMembership.role}
+                      activeSubTab={(activeRoute.sub as StatistikSubId) || 'ringkasan'}
+                      onSubTabChange={(sub) => setActiveRoute({ main: 'statistik', sub })}
+                      periodFilter={periodFilter}
+                      onPeriodChange={setPeriodFilter}
+                      masterItems={masterItems}
+                      transactions={transactions}
+                      sales={sales}
+                      production={production}
+                      baglogs={baglogs}
+                      climate={climate}
+                      payroll={payroll}
+                      assets={assets}
+                      budgets={budgets}
+                      investors={investors}
+                      profitSharing={profitSharing}
+                      onRefresh={refreshTenantData}
+                      onNotify={notify}
+                    />
+                  )}
+                  {activeRoute.main === 'akuntansi' && (
                     <TransactionsAccountingView
                       tenantId={activeTenant.tenantId}
+                      tenantName={activeTenant.name}
                       uid={user.uid}
                       userEmail={user.email ?? ''}
+                      userDisplayName={
+                        activeMembership.displayName ||
+                        platformUser?.displayName ||
+                        user.displayName ||
+                        user.email ||
+                        'Pengguna'
+                      }
                       role={activeMembership.role}
+                      activeSubTab={(activeRoute.sub as AkuntansiSubId) || 'ringkasan'}
+                      onSubTabChange={(sub) => setActiveRoute({ main: 'akuntansi', sub })}
                       summary={financialSummary}
                       transactions={transactions}
                       journals={journals}
                       budgets={budgets}
                       assets={assets}
                       periods={periods}
+                      masterItems={masterItems}
+                      inventory={inventory}
+                      employees={employees}
+                      customers={customers}
+                      suppliers={suppliers}
+                      investors={investors}
+                      sales={sales}
+                      payroll={payroll}
                       onRefresh={refreshTenantData}
                       onNotify={notify}
                     />
                   )}
-                  {activeTab === 'production' && (
+                  {activeRoute.main === 'production' && (
                     <ProductionSmartFarmView
                       tenantId={activeTenant.tenantId}
                       uid={user.uid}
                       role={activeMembership.role}
+                      initialSubTab={
+                        (activeRoute.sub as 'production' | 'baglogs' | 'climate' | 'payroll' | undefined) ||
+                        'production'
+                      }
+                      onSubTabChange={(sub) => setActiveRoute({ main: 'production', sub })}
                       production={production}
                       baglogs={baglogs}
                       climate={climate}
@@ -960,13 +890,18 @@ function AppWorkspace({
                       onNotify={notify}
                     />
                   )}
-                  {activeTab === 'sales_inventory' && (
+                  {activeRoute.main === 'sales_inventory' && (
                     <SalesInventoryOpsView
                       tenant={activeTenant}
                       tenantLogoUrl={activeTenantLogoUrl}
                       uid={user.uid}
                       userEmail={user.email ?? ''}
                       role={activeMembership.role}
+                      initialSubTab={
+                        (activeRoute.sub as 'sales' | 'crm' | 'inventory' | 'procurement' | 'ops' | undefined) ||
+                        'sales'
+                      }
+                      onSubTabChange={(sub) => setActiveRoute({ main: 'sales_inventory', sub })}
                       customers={customers}
                       sales={sales}
                       suppliers={suppliers}
@@ -980,7 +915,7 @@ function AppWorkspace({
                       onNotify={notify}
                     />
                   )}
-                  {activeTab === 'investors' && (
+                  {activeRoute.main === 'investors' && (
                     <InvestorProfitSharingView
                       tenant={activeTenant}
                       uid={user.uid}
@@ -994,7 +929,7 @@ function AppWorkspace({
                       onNotify={notify}
                     />
                   )}
-                  {activeTab === 'bi' && (
+                  {activeRoute.main === 'bi' && (
                     <BusinessIntelligenceView
                       tenantId={activeTenant.tenantId}
                       uid={user.uid}
@@ -1005,20 +940,33 @@ function AppWorkspace({
                       onNotify={notify}
                     />
                   )}
-                  {activeTab === 'ai' && (
+                  {activeRoute.main === 'ai' && (
                     <FarmoAiView
                       tenant={activeTenant}
                       role={activeMembership.role}
                       onNotify={notify}
                     />
                   )}
-                  {activeTab === 'settings' && (
+                  {activeRoute.main === 'settings' && (
                     <TenantSettingsGovernanceView
                       tenant={activeTenant}
                       tenantLogoUrl={activeTenantLogoUrl}
                       uid={user.uid}
                       userEmail={user.email ?? ''}
                       role={activeMembership.role}
+                      initialSubTab={
+                        (activeRoute.sub as
+                          | 'import_export'
+                          | 'backup_restore'
+                          | 'branding'
+                          | 'motion_prefs'
+                          | 'team'
+                          | 'subscription'
+                          | 'support'
+                          | 'audit_reset'
+                          | undefined) || 'import_export'
+                      }
+                      onSubTabChange={(sub) => setActiveRoute({ main: 'settings', sub })}
                       plans={plans}
                       transactions={transactions}
                       production={production}

@@ -9,8 +9,9 @@ Smart Farm Management, Business Intelligence & Commercial Multi-Tenant SaaS Plat
 
 ## Modul Utama
 1. **FARMO HUB Control Center (Founder)**: Statistik agregat SaaS (MRR, ARR, tenant aktif/trial), persetujuan registrasi tenant, konfigurasi dinamis paket langganan & feature flags, manajemen staf platform, pengumuman, dan audit platform.
-2. **Farm Command Center**: KPI Omzet, OPEX, Laba Kotor/Bersih, Kas, Piutang, Utang, Panen, Baglog Aktif, Cost/KG, BEP, dan Smart Insight.
-3. **Transaksi & Akuntansi Double-Entry**: Input tunggal dengan posting jurnal otomatis (`Debit = Kredit`), reversal/koreksi, OPEX vs Anggaran, CAPEX & penyusutan garis lurus, rekonsiliasi, dan financial period locking.
+2. **Dashboard**: Filter periode fleksibel (Hari, Minggu, Bulan, Tahun, Siklus, Periode Kustom), 10 Expandable Cards interaktif, grafik terpisah vs gabungan dual-axis, Smart Insight, dan peringatan operasional.
+3. **Statistik (9 Submenu Analitik)**: Ringkasan Data, Statistik Deskriptif, Analisis Penjualan, Tren Bulanan, Analisis Produksi, Iklim Kumbung dengan target suhu/RH kustom, Korelasi & Tren (Pearson & Spearman), Keuangan & Produktivitas, serta Chart Studio 10 tipe grafik.
+4. **Akuntansi Terpadu & Double-Entry**: Input Transaksi 13-field multi-item dengan Draft, Pratinjau Jurnal, dan commit idempoten (`Debit = Kredit`), Jurnal Umum, Buku Besar, Neraca Saldo, Laba Rugi, Neraca, Arus Kas, Piutang/Utang, OPEX vs Anggaran, CAPEX & penyusutan garis lurus, rekonsiliasi, financial period locking, serta migrasi non-destruktif transaksi lama.
 4. **Produksi, Siklus Baglog, Iklim ESP32 & Payroll**: Pencatatan panen per grade A/B/C, pelacakan batch baglog, estimasi panen terpisah dari data aktual, endpoint IoT `POST /api/iot/climate-ingest`, serta absensi & upah pekerja.
 5. **Penjualan, CRM, Inventory & Pengadaan**: Pemisahan omzet usaha, konsinyasi, dan non-omzet, cetak Invoice PDF, CRM segmentasi pelanggan, kartu stok & mutasi, PR/PO dengan workflow approval, dan tautan dokumen Google Drive.
 6. **Investor Management, Portal Privat & Profit Sharing**: Data investor dinamis (termasuk bootstrap awal Tiramo Farm: Wa Hendra, Nazah, Anjar, Syeikar), portal privat khusus investor, serta kalkulator Profit Sharing transparan (penyusutan, pengembalian CAPEX, Zakat 2,5%, dan laba ditahan).

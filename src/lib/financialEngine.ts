@@ -386,3 +386,776 @@ export function computeProductionForecast(params: {
     declineRisk: climateFactor < 0.85 ? 'Tinggi (Cek Suhu/RH)' : activeCount === 0 ? 'Tidak ada baglog produktif' : 'Normal',
   };
 }
+
+// ---------------------------------------------------------------------------
+// Period-Aware Dashboard Metrics (10 Expandable Cards + Financial Statements)
+// ---------------------------------------------------------------------------
+
+import type { JournalEntry, ProfitSharingCycle } from '../types/farmo';
+import { inferTransactionKind, isTransactionPosted } from './accountingConfig';
+import { isDateInRange, type ResolvedPeriodRange } from './periodFilterEngine';
+
+export interface DashboardCardMetric {
+  id:
+    | 'total_omzet'
+    | 'total_pengeluaran'
+    | 'capex'
+    | 'total_modal'
+    | 'keuntungan_rugi'
+    | 'saldo_kas'
+    | 'upah_pekerja'
+    | 'total_produksi'
+    | 'total_penjualan'
+    | 'total_opex';
+  title: string;
+  value: number;
+  previousValue: number;
+  deltaPct: number | null;
+  unit: 'IDR' | 'KG';
+  tone: 'positive' | 'warning' | 'danger' | 'neutral';
+  dataSource: string;
+  subtitle: string;
+  sparkline: number[];
+  details: Array<{ label: string; value: string; note?: string }>;
+  drilldownTab: string;
+  drilldownLabel: string;
+  restrictedForInvestor?: boolean;
+}
+
+export interface DashboardMetricsResult {
+  cards: DashboardCardMetric[];
+  timeSeries: Array<{
+    date: string;
+    omzet: number;
+    pengeluaran: number;
+    capex: number;
+    opex: number;
+    profit: number;
+    kasNet: number;
+    upah: number;
+    produksiKg: number;
+    penjualanKg: number;
+    modalNet: number;
+  }>;
+  lastUpdatedLabel: string;
+}
+
+function pctChange(curr: number, prev: number): number | null {
+  if (prev === 0) return curr === 0 ? 0 : null;
+  return ((curr - prev) / Math.abs(prev)) * 100;
+}
+
+function fmtIdrInline(n: number): string {
+  return `Rp ${Math.round(n).toLocaleString('id-ID')}`;
+}
+
+function fmtKgInline(n: number): string {
+  return `${Number(n || 0).toLocaleString('id-ID', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg`;
+}
+
+function isCapexCategory(category: string): boolean {
+  const c = (category || '').toLowerCase();
+  return c.includes('capex') || c.includes('aset') || c.includes('infrastruktur');
+}
+
+function isPayrollCategory(category: string): boolean {
+  const c = (category || '').toLowerCase();
+  return c.includes('upah') || c.includes('gaji');
+}
+
+export function computeDashboardMetrics(params: {
+  period: ResolvedPeriodRange;
+  transactions: TransactionRecord[];
+  sales: SaleRecord[];
+  production: ProductionRecord[];
+  payroll: PayrollRecord[];
+  assets: AssetRecord[];
+  baglogs: BaglogBatch[];
+  budgets: OpexBudget[];
+  investors: InvestorRecord[];
+  profitSharing: ProfitSharingCycle[];
+}): DashboardMetricsResult {
+  const {
+    period,
+    transactions,
+    sales,
+    production,
+    payroll,
+    assets,
+    budgets,
+    investors,
+    profitSharing,
+  } = params;
+
+  const postedTx = transactions.filter(isTransactionPosted);
+
+  const sliceWindow = (startIso: string, endIso: string) => {
+    const winTx = postedTx.filter((t) => isDateInRange(t.date, startIso, endIso));
+    const winSales = sales.filter((s) => isDateInRange(s.date, startIso, endIso));
+    const winProd = production.filter((p) => isDateInRange(p.date, startIso, endIso));
+    const winPayroll = payroll.filter((p) => isDateInRange(p.date, startIso, endIso));
+    const winAssets = assets.filter((a) => isDateInRange(a.acquisitionDate, startIso, endIso));
+
+    const validSales = winSales.filter((s) => s.channel === 'tiramo_revenue' && s.paymentStatus !== 'returned');
+    const salesRevenue = validSales.reduce((sum, s) => sum + Number(s.total || 0), 0);
+    const salesKg = validSales.reduce((sum, s) => sum + Number(s.qtyKg || 0), 0);
+    const consignmentVal = winSales
+      .filter((s) => s.channel === 'consignment' && s.paymentStatus !== 'returned')
+      .reduce((sum, s) => sum + Number(s.total || 0), 0);
+    const returnedSalesVal = winSales
+      .filter((s) => s.paymentStatus === 'returned')
+      .reduce((sum, s) => sum + Number(s.total || 0), 0);
+
+    const txSaleAndIncome = winTx.filter((t) => {
+      const k = inferTransactionKind(t);
+      return (k === 'income' || k === 'sale') && !t.migratedFromLegacy;
+    });
+    const txRevenue = txSaleAndIncome
+      .filter((t) => t.category !== 'Penjualan Jamur' || inferTransactionKind(t) === 'sale')
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+
+    const totalOmzet = salesRevenue + txRevenue;
+
+    const outTxs = winTx.filter((t) => {
+      const k = inferTransactionKind(t);
+      return k === 'expense' || k === 'purchase';
+    });
+
+    const capexFromTx = outTxs
+      .filter((t) => isCapexCategory(t.category))
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+    const capexFromAssets = winAssets.reduce((sum, a) => sum + Number(a.acquisitionCost || 0), 0);
+    const periodCapex = Math.max(capexFromTx, capexFromAssets);
+
+    const periodOpex = outTxs
+      .filter((t) => !isCapexCategory(t.category))
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+
+    const periodPayrollTotal = winPayroll.reduce((sum, p) => sum + Number(p.netPay || 0), 0);
+    const payrollInTx = outTxs
+      .filter((t) => isPayrollCategory(t.category))
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+    const unbookedPayroll = Math.max(0, periodPayrollTotal - payrollInTx);
+
+    const totalPengeluaran = periodOpex + periodCapex + unbookedPayroll;
+
+    const monthsFactor = Math.max(1 / 30, period.daysCount / 30);
+    const periodDepreciation = computeMonthlyDepreciation(assets) * monthsFactor;
+
+    const cogsFromTx = outTxs
+      .filter((t) => {
+        const c = (t.category || '').toLowerCase();
+        return c.includes('baglog') || c.includes('bahan baku') || c.includes('kemasan');
+      })
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+    const grossProfit = totalOmzet - (cogsFromTx + unbookedPayroll);
+    const netProfit = totalOmzet - (periodOpex + unbookedPayroll) - periodDepreciation;
+
+    const cashInSales = validSales
+      .filter((s) => s.paymentStatus === 'paid')
+      .reduce((sum, s) => sum + Number(s.total || 0), 0);
+    const cashInTx = winTx
+      .filter((t) => {
+        const k = inferTransactionKind(t);
+        return k === 'income' || k === 'sale' || k === 'capital_in';
+      })
+      .reduce((sum, t) => {
+        if (typeof t.paidAmount === 'number') return sum + t.paidAmount;
+        if (t.paymentStatus === 'unpaid' || t.paymentStatus === 'overdue') return sum;
+        return sum + Number(t.amount || 0);
+      }, 0);
+    const cashOutTx = outTxs.reduce((sum, t) => {
+      if (typeof t.paidAmount === 'number') return sum + t.paidAmount;
+      if (t.paymentStatus === 'unpaid' || t.paymentStatus === 'overdue') return sum;
+      return sum + Number(t.amount || 0);
+    }, 0);
+    const capitalReturnOut = winTx
+      .filter((t) => inferTransactionKind(t) === 'capital_return')
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+    const paidPayroll = winPayroll
+      .filter((p) => p.status === 'paid')
+      .reduce((sum, p) => sum + Number(p.netPay || 0), 0);
+    const unbookedPaidPayroll = Math.max(0, paidPayroll - payrollInTx);
+    const cashIn = cashInSales + cashInTx;
+    const cashOut = cashOutTx + capitalReturnOut + unbookedPaidPayroll;
+    const netCashFlow = cashIn - cashOut;
+
+    const capIn = winTx
+      .filter((t) => inferTransactionKind(t) === 'capital_in')
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+
+    const totalHarvestKg = winProd.reduce((sum, p) => sum + Number(p.harvestKg || 0), 0);
+    const sellableKg = winProd.reduce(
+      (sum, p) => sum + Number(p.gradeAKg || 0) + Number(p.gradeBKg || 0) + Number(p.gradeCKg || 0),
+      0,
+    );
+
+    return {
+      winTx,
+      winSales,
+      winProd,
+      winPayroll,
+      winAssets,
+      validSales,
+      salesRevenue,
+      salesKg,
+      consignmentVal,
+      returnedSalesVal,
+      totalOmzet,
+      totalPengeluaran,
+      periodCapex,
+      periodOpex,
+      periodPayrollTotal,
+      unbookedPayroll,
+      cogsFromTx,
+      grossProfit,
+      netProfit,
+      periodDepreciation,
+      cashIn,
+      cashOut,
+      netCashFlow,
+      capIn,
+      capitalReturnOut,
+      totalHarvestKg,
+      sellableKg,
+      payrollInTx,
+    };
+  };
+
+  const curr = sliceWindow(period.startDate, period.endDate);
+  const prev = sliceWindow(period.prevStartDate, period.prevEndDate);
+
+  // Cumulative balances prior to startDate & total CAPEX / Modal
+  const priorWin = sliceWindow('1970-01-01', period.startDate > '1970-01-01'
+    ? new Date(new Date(period.startDate).getTime() - 86400_000).toISOString().slice(0, 10)
+    : '1970-01-01');
+  const openingCash = period.startDate > '1970-01-01' ? priorWin.netCashFlow : 0;
+  const endingCash = openingCash + curr.netCashFlow;
+  const prevEndingCash = priorWin.netCashFlow;
+
+  // CAPEX accumulated metrics across asset register
+  const totalAssetCost = assets.reduce((s, a) => s + Number(a.acquisitionCost || 0), 0);
+  const monthlyDepAll = computeMonthlyDepreciation(assets);
+  const accumulatedDep = assets.reduce((sum, a) => {
+    const acq = new Date(a.acquisitionDate || period.endDate).getTime();
+    const endMs = new Date(period.endDate).getTime();
+    if (!Number.isFinite(acq) || endMs < acq) return sum;
+    const monthsElapsed = Math.min(
+      Math.max(1, a.usefulLifeMonths || 1),
+      Math.max(0, (endMs - acq) / (30 * 86400_000)),
+    );
+    const depPerMonth = Math.max(0, a.acquisitionCost - (a.residualValue || 0)) / Math.max(1, a.usefulLifeMonths || 1);
+    return sum + depPerMonth * monthsElapsed;
+  }, 0);
+  const netBookValue = Math.max(0, totalAssetCost - accumulatedDep);
+  const capexByCat = new Map<string, number>();
+  for (const a of assets) {
+    capexByCat.set(a.category || 'Lainnya', (capexByCat.get(a.category || 'Lainnya') || 0) + Number(a.acquisitionCost || 0));
+  }
+  const capexRecoveryTotal = profitSharing
+    .filter((p) => p.status === 'approved' || p.status === 'distributed')
+    .reduce((s, p) => s + Number(p.capexRecovery || 0), 0);
+
+  // Modal & Investors (never mixed with revenue)
+  const baseInvestorCapital = investors
+    .filter((i) => i.status === 'active')
+    .reduce((s, i) => s + Number(i.capitalInvested || 0), 0);
+  const allCapIn = postedTx
+    .filter((t) => inferTransactionKind(t) === 'capital_in')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+  const allCapOut = postedTx
+    .filter((t) => inferTransactionKind(t) === 'capital_return')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+  const activeCapital = Math.max(baseInvestorCapital, allCapIn) - allCapOut;
+
+  // Cash flow breakdown: Operating, Investing, Financing
+  const operatingCash =
+    curr.salesRevenue -
+    curr.winSales.filter((s) => s.channel === 'tiramo_revenue' && s.paymentStatus === 'receivable').reduce((x, s) => x + Number(s.total || 0), 0) +
+    curr.winTx
+      .filter((t) => inferTransactionKind(t) === 'income' || inferTransactionKind(t) === 'sale')
+      .reduce((x, t) => x + (typeof t.paidAmount === 'number' ? t.paidAmount : t.paymentStatus === 'unpaid' ? 0 : Number(t.amount || 0)), 0) -
+    curr.periodOpex -
+    Math.max(0, curr.winPayroll.filter((p) => p.status === 'paid').reduce((x, p) => x + Number(p.netPay || 0), 0) - curr.payrollInTx);
+  const investingCash = -curr.periodCapex;
+  const financingCash = curr.capIn - curr.capitalReturnOut;
+
+  // Cash balance per account
+  const cashAccountMap = new Map<string, number>();
+  for (const t of postedTx) {
+    if (!isDateInRange(t.date, '1970-01-01', period.endDate)) continue;
+    const acc = t.cashAccount || 'Kas Operasional';
+    const k = inferTransactionKind(t);
+    const paid = typeof t.paidAmount === 'number' ? t.paidAmount : t.paymentStatus === 'unpaid' ? 0 : Number(t.amount || 0);
+    if (k === 'income' || k === 'sale' || k === 'capital_in') {
+      cashAccountMap.set(acc, (cashAccountMap.get(acc) || 0) + paid);
+    } else if (k === 'expense' || k === 'purchase' || k === 'capital_return') {
+      cashAccountMap.set(acc, (cashAccountMap.get(acc) || 0) - paid);
+    }
+  }
+
+  // Daily/grouped time series inside period for charts & sparklines
+  const seriesMap = new Map<
+    string,
+    {
+      date: string;
+      omzet: number;
+      pengeluaran: number;
+      capex: number;
+      opex: number;
+      profit: number;
+      kasNet: number;
+      upah: number;
+      produksiKg: number;
+      penjualanKg: number;
+      modalNet: number;
+    }
+  >();
+
+  const ensureDay = (d: string) => {
+    const k = d.slice(0, 10);
+    if (!seriesMap.has(k)) {
+      seriesMap.set(k, {
+        date: k,
+        omzet: 0,
+        pengeluaran: 0,
+        capex: 0,
+        opex: 0,
+        profit: 0,
+        kasNet: 0,
+        upah: 0,
+        produksiKg: 0,
+        penjualanKg: 0,
+        modalNet: 0,
+      });
+    }
+    return seriesMap.get(k)!;
+  };
+
+  for (const s of curr.validSales) {
+    const row = ensureDay(s.date);
+    row.omzet += Number(s.total || 0);
+    row.penjualanKg += Number(s.qtyKg || 0);
+    if (s.paymentStatus === 'paid') row.kasNet += Number(s.total || 0);
+  }
+  for (const t of curr.winTx) {
+    const row = ensureDay(t.date);
+    const k = inferTransactionKind(t);
+    const amt = Number(t.amount || 0);
+    const paid = typeof t.paidAmount === 'number' ? t.paidAmount : t.paymentStatus === 'unpaid' ? 0 : amt;
+    if ((k === 'income' || k === 'sale') && !t.migratedFromLegacy) {
+      if (t.category !== 'Penjualan Jamur' || k === 'sale') {
+        row.omzet += amt;
+        row.kasNet += paid;
+      }
+    } else if (k === 'expense' || k === 'purchase') {
+      row.pengeluaran += amt;
+      if (isCapexCategory(t.category)) row.capex += amt;
+      else row.opex += amt;
+      row.kasNet -= paid;
+    } else if (k === 'capital_in') {
+      row.modalNet += amt;
+      row.kasNet += paid;
+    } else if (k === 'capital_return') {
+      row.modalNet -= amt;
+      row.kasNet -= paid;
+    }
+  }
+  for (const p of curr.winProd) {
+    const row = ensureDay(p.date);
+    row.produksiKg += Number(p.harvestKg || 0);
+  }
+  for (const pay of curr.winPayroll) {
+    const row = ensureDay(pay.date);
+    row.upah += Number(pay.netPay || 0);
+    row.pengeluaran += Number(pay.netPay || 0);
+  }
+  for (const row of seriesMap.values()) {
+    row.profit = row.omzet - row.opex;
+  }
+
+  const timeSeries = Array.from(seriesMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+
+  const spark = (fn: (r: (typeof timeSeries)[number]) => number): number[] =>
+    timeSeries.map(fn);
+
+  // Budget & Payroll details
+  const totalBudget = budgets.reduce((s, b) => s + Number(b.budgetAmount || 0), 0);
+  const dailyWagesTotal = curr.winPayroll.reduce((s, p) => s + Number(p.baseWage || 0), 0);
+  const kgIncentiveTotal = curr.winPayroll.reduce((s, p) => s + Number(p.kgIncentive || 0), 0);
+  const bonusOtTotal = curr.winPayroll.reduce((s, p) => s + Number(p.overtime || 0) + Number(p.bonus || 0), 0);
+  const paidPayrollAmt = curr.winPayroll.filter((p) => p.status === 'paid').reduce((s, p) => s + Number(p.netPay || 0), 0);
+  const unpaidPayrollAmt = curr.winPayroll.filter((p) => p.status !== 'paid').reduce((s, p) => s + Number(p.netPay || 0), 0);
+  const uniqueWorkerCount = new Set(curr.winPayroll.map((p) => p.employeeId || p.employeeName)).size;
+
+  const profitMargin = curr.totalOmzet > 0 ? (curr.netProfit / curr.totalOmzet) * 100 : 0;
+
+  const kumbungYieldMap = new Map<string, number>();
+  for (const p of curr.winProd) {
+    kumbungYieldMap.set(p.kumbung || 'Umum', (kumbungYieldMap.get(p.kumbung || 'Umum') || 0) + Number(p.harvestKg || 0));
+  }
+
+  const cards: DashboardCardMetric[] = [
+    {
+      id: 'total_omzet',
+      title: 'Total Omzet',
+      value: curr.totalOmzet,
+      previousValue: prev.totalOmzet,
+      deltaPct: pctChange(curr.totalOmzet, prev.totalOmzet),
+      unit: 'IDR',
+      tone: 'positive',
+      dataSource: 'Penjualan (Tiramo Revenue) & Transaksi Pemasukan Posted',
+      subtitle: `Periode ${period.startDate} s/d ${period.endDate}`,
+      sparkline: spark((r) => r.omzet),
+      details: [
+        { label: 'Penjualan Aktual (Omzet Usaha)', value: fmtIdrInline(curr.salesRevenue) },
+        { label: 'Pemasukan Buku Kas Lainnya', value: fmtIdrInline(curr.totalOmzet - curr.salesRevenue) },
+        { label: 'Nilai Konsinyasi (Terpisah)', value: fmtIdrInline(curr.consignmentVal) },
+        { label: 'Retur Penjualan (Dikecualikan)', value: fmtIdrInline(curr.returnedSalesVal) },
+      ],
+      drilldownTab: 'statistik_penjualan',
+      drilldownLabel: 'Buka Analisis Penjualan',
+    },
+    {
+      id: 'total_pengeluaran',
+      title: 'Total Pengeluaran',
+      value: curr.totalPengeluaran,
+      previousValue: prev.totalPengeluaran,
+      deltaPct: pctChange(curr.totalPengeluaran, prev.totalPengeluaran),
+      unit: 'IDR',
+      tone: curr.totalPengeluaran > curr.totalOmzet && curr.totalOmzet > 0 ? 'warning' : 'neutral',
+      dataSource: 'Transaksi Pengeluaran/Pembelian, CAPEX & Slip Upah',
+      subtitle: 'OPEX + CAPEX + Upah belum terduplikasi',
+      sparkline: spark((r) => r.pengeluaran),
+      details: [
+        { label: 'OPEX Periode', value: fmtIdrInline(curr.periodOpex) },
+        { label: 'Belanja CAPEX Periode', value: fmtIdrInline(curr.periodCapex) },
+        { label: 'Upah Belum Dibukukan di Transaksi', value: fmtIdrInline(curr.unbookedPayroll) },
+        { label: 'Periode Sebelumnya', value: fmtIdrInline(prev.totalPengeluaran) },
+      ],
+      drilldownTab: 'finance',
+      drilldownLabel: 'Buka Daftar Transaksi',
+    },
+    {
+      id: 'capex',
+      title: 'Pengeluaran CAPEX',
+      value: curr.periodCapex,
+      previousValue: prev.periodCapex,
+      deltaPct: pctChange(curr.periodCapex, prev.periodCapex),
+      unit: 'IDR',
+      tone: 'neutral',
+      dataSource: 'Register Aset Tetap & Transaksi CAPEX',
+      subtitle: `Total Aset Terdaftar: ${fmtIdrInline(totalAssetCost)}`,
+      sparkline: spark((r) => r.capex),
+      details: [
+        { label: 'CAPEX Periode Dipilih', value: fmtIdrInline(curr.periodCapex) },
+        { label: 'Total Nilai Perolehan Aset (Kumulatif)', value: fmtIdrInline(totalAssetCost) },
+        { label: 'Akumulasi Penyusutan s/d Akhir Periode', value: fmtIdrInline(accumulatedDep) },
+        { label: 'Nilai Buku Bersih Aset (NBV)', value: fmtIdrInline(netBookValue) },
+        { label: 'Penyusutan Bulanan Berjalan', value: fmtIdrInline(monthlyDepAll) },
+        { label: 'Pemulihan CAPEX (Profit Sharing)', value: fmtIdrInline(capexRecoveryTotal) },
+        ...Array.from(capexByCat.entries()).slice(0, 3).map(([cat, val]) => ({
+          label: `Kategori: ${cat}`,
+          value: fmtIdrInline(val),
+        })),
+      ],
+      drilldownTab: 'finance_capex',
+      drilldownLabel: 'Buka Modul CAPEX & Aset',
+    },
+    {
+      id: 'total_modal',
+      title: 'Total Modal',
+      value: activeCapital,
+      previousValue: Math.max(0, activeCapital - (curr.capIn - curr.capitalReturnOut)),
+      deltaPct: pctChange(curr.capIn - curr.capitalReturnOut, Math.max(1, activeCapital)),
+      unit: 'IDR',
+      tone: 'positive',
+      dataSource: 'Investor Register & Transaksi Modal (Terpisah dari Omzet)',
+      subtitle: `${investors.filter((i) => i.status === 'active').length} investor aktif`,
+      sparkline: spark((r) => r.modalNet),
+      restrictedForInvestor: true,
+      details: [
+        { label: 'Modal Investor Terdaftar', value: fmtIdrInline(baseInvestorCapital) },
+        { label: 'Penambahan Modal Periode', value: fmtIdrInline(curr.capIn) },
+        { label: 'Pengembalian Modal Periode', value: fmtIdrInline(curr.capitalReturnOut) },
+        { label: 'Modal Aktif Saat Ini', value: fmtIdrInline(activeCapital) },
+        ...investors
+          .filter((i) => i.status === 'active')
+          .slice(0, 5)
+          .map((inv) => ({
+            label: `${inv.name} (${inv.ownershipPct}%)`,
+            value: fmtIdrInline(inv.capitalInvested),
+          })),
+      ],
+      drilldownTab: 'investors',
+      drilldownLabel: 'Buka Manajemen Investor',
+    },
+    {
+      id: 'keuntungan_rugi',
+      title: 'Keuntungan / Kerugian',
+      value: curr.netProfit,
+      previousValue: prev.netProfit,
+      deltaPct: pctChange(curr.netProfit, prev.netProfit),
+      unit: 'IDR',
+      tone: curr.netProfit >= 0 ? 'positive' : 'danger',
+      dataSource: 'Laporan Laba Rugi Periode (Omzet - HPP/OPEX - Penyusutan)',
+      subtitle: `Margin Bersih: ${profitMargin.toFixed(1)}%`,
+      sparkline: spark((r) => r.profit),
+      details: [
+        { label: 'Pendapatan Periode', value: fmtIdrInline(curr.totalOmzet) },
+        { label: 'Biaya Produksi / HPP Langsung', value: fmtIdrInline(curr.cogsFromTx + curr.unbookedPayroll) },
+        { label: 'Laba Kotor (Gross Profit)', value: fmtIdrInline(curr.grossProfit) },
+        { label: 'OPEX & Beban Operasional', value: fmtIdrInline(curr.periodOpex) },
+        { label: 'Estimasi Penyusutan Periode', value: fmtIdrInline(curr.periodDepreciation) },
+        { label: 'Laba / Rugi Bersih', value: fmtIdrInline(curr.netProfit) },
+      ],
+      drilldownTab: 'akuntansi_laba_rugi',
+      drilldownLabel: 'Buka Laporan Laba Rugi',
+    },
+    {
+      id: 'saldo_kas',
+      title: 'Saldo Kas',
+      value: endingCash,
+      previousValue: prevEndingCash,
+      deltaPct: pctChange(endingCash, prevEndingCash),
+      unit: 'IDR',
+      tone: endingCash >= 0 ? 'positive' : 'danger',
+      dataSource: 'Arus Kas Riil Tervalidasi (Bukan Laba Akuntansi)',
+      subtitle: `Kas Masuk: ${fmtIdrInline(curr.cashIn)}`,
+      sparkline: spark((r) => r.kasNet),
+      details: [
+        { label: 'Saldo Awal Periode', value: fmtIdrInline(openingCash) },
+        { label: 'Arus Kas Operasi (Bersih)', value: fmtIdrInline(operatingCash) },
+        { label: 'Arus Kas Investasi (CAPEX)', value: fmtIdrInline(investingCash) },
+        { label: 'Arus Kas Pendanaan (Modal)', value: fmtIdrInline(financingCash) },
+        { label: 'Total Kas Masuk Periode', value: fmtIdrInline(curr.cashIn) },
+        { label: 'Total Kas Keluar Periode', value: fmtIdrInline(curr.cashOut) },
+        { label: 'Saldo Akhir Kas', value: fmtIdrInline(endingCash) },
+        ...Array.from(cashAccountMap.entries()).map(([acc, bal]) => ({
+          label: `Akun: ${acc}`,
+          value: fmtIdrInline(bal),
+        })),
+      ],
+      drilldownTab: 'akuntansi_arus_kas',
+      drilldownLabel: 'Buka Laporan Arus Kas',
+    },
+    {
+      id: 'upah_pekerja',
+      title: 'Total Upah Pekerja',
+      value: curr.periodPayrollTotal,
+      previousValue: prev.periodPayrollTotal,
+      deltaPct: pctChange(curr.periodPayrollTotal, prev.periodPayrollTotal),
+      unit: 'IDR',
+      tone: 'neutral',
+      dataSource: 'Absensi & Slip Upah Periode',
+      subtitle: `${uniqueWorkerCount} pekerja · ${curr.winPayroll.length} slip`,
+      sparkline: spark((r) => r.upah),
+      restrictedForInvestor: true,
+      details: [
+        { label: 'Total Upah Periode', value: fmtIdrInline(curr.periodPayrollTotal) },
+        { label: 'Upah Harian Pokok', value: fmtIdrInline(dailyWagesTotal) },
+        { label: 'Upah Berbasis Hasil (per kg)', value: fmtIdrInline(kgIncentiveTotal) },
+        { label: 'Lembur & Bonus', value: fmtIdrInline(bonusOtTotal) },
+        { label: 'Sudah Dibayarkan (Paid)', value: fmtIdrInline(paidPayrollAmt) },
+        { label: 'Belum Dibayarkan (Utang Upah)', value: fmtIdrInline(unpaidPayrollAmt) },
+      ],
+      drilldownTab: 'production_payroll',
+      drilldownLabel: 'Buka Absensi & Penggajian',
+    },
+    {
+      id: 'total_produksi',
+      title: 'Total Produksi',
+      value: curr.totalHarvestKg,
+      previousValue: prev.totalHarvestKg,
+      deltaPct: pctChange(curr.totalHarvestKg, prev.totalHarvestKg),
+      unit: 'KG',
+      tone: 'positive',
+      dataSource: 'Catatan Panen Kumbung & QC',
+      subtitle: `Layak jual: ${fmtKgInline(curr.sellableKg)}`,
+      sparkline: spark((r) => r.produksiKg),
+      details: [
+        { label: 'Total Panen Aktual', value: fmtKgInline(curr.totalHarvestKg) },
+        { label: 'Panen Layak Jual (Grade A/B/C)', value: fmtKgInline(curr.sellableKg) },
+        { label: 'Susut / Afkir / Rusak', value: fmtKgInline(Math.max(0, curr.totalHarvestKg - curr.sellableKg)) },
+        ...Array.from(kumbungYieldMap.entries()).slice(0, 4).map(([k, kg]) => ({
+          label: `Lokasi: ${k}`,
+          value: fmtKgInline(kg),
+        })),
+      ],
+      drilldownTab: 'statistik_produksi',
+      drilldownLabel: 'Buka Analisis Produksi',
+    },
+    {
+      id: 'total_penjualan',
+      title: 'Total Penjualan',
+      value: curr.salesKg,
+      previousValue: prev.salesKg,
+      deltaPct: pctChange(curr.salesKg, prev.salesKg),
+      unit: 'KG',
+      tone: 'positive',
+      dataSource: 'Data Penjualan & Invoice Aktif',
+      subtitle: `${curr.validSales.length} transaksi penjualan`,
+      sparkline: spark((r) => r.penjualanKg),
+      details: [
+        { label: 'Volume Penjualan Aktual', value: fmtKgInline(curr.salesKg) },
+        { label: 'Jumlah Invoice Valid', value: `${curr.validSales.length} invoice` },
+        { label: 'Nilai Penjualan Lunas', value: fmtIdrInline(curr.validSales.filter((s) => s.paymentStatus === 'paid').reduce((x, s) => x + s.total, 0)) },
+        { label: 'Piutang Penjualan', value: fmtIdrInline(curr.validSales.filter((s) => s.paymentStatus === 'receivable').reduce((x, s) => x + s.total, 0)) },
+      ],
+      drilldownTab: 'sales_inventory',
+      drilldownLabel: 'Buka Penjualan & Invoice',
+    },
+    {
+      id: 'total_opex',
+      title: 'Total OPEX',
+      value: curr.periodOpex,
+      previousValue: prev.periodOpex,
+      deltaPct: pctChange(curr.periodOpex, prev.periodOpex),
+      unit: 'IDR',
+      tone: totalBudget > 0 && curr.periodOpex > totalBudget ? 'danger' : 'neutral',
+      dataSource: 'Transaksi Pengeluaran Non-CAPEX & Anggaran OPEX',
+      subtitle: totalBudget > 0 ? `Anggaran: ${fmtIdrInline(totalBudget)}` : 'Tanpa anggaran aktif',
+      sparkline: spark((r) => r.opex),
+      details: [
+        { label: 'Realisasi OPEX Periode', value: fmtIdrInline(curr.periodOpex) },
+        { label: 'Total Anggaran Terdaftar', value: fmtIdrInline(totalBudget) },
+        { label: 'Sisa / Varians Anggaran', value: fmtIdrInline(totalBudget - curr.periodOpex) },
+        {
+          label: 'OPEX per KG Panen',
+          value: curr.totalHarvestKg > 0 ? fmtIdrInline(curr.periodOpex / curr.totalHarvestKg) : 'Belum ada panen',
+        },
+      ],
+      drilldownTab: 'finance_opex',
+      drilldownLabel: 'Buka OPEX & Anggaran',
+    },
+  ];
+
+  return {
+    cards,
+    timeSeries,
+    lastUpdatedLabel: new Date().toLocaleString('id-ID'),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Double-Entry Accounting Statements (Ledger, Trial Balance, P&L, Balance Sheet, Cash Flow, AR/AP)
+// ---------------------------------------------------------------------------
+
+export interface TrialBalanceRow {
+  accountCode: string;
+  accountName: string;
+  debit: number;
+  credit: number;
+  balance: number;
+}
+
+export function computeTrialBalance(journals: JournalEntry[]): TrialBalanceRow[] {
+  const map = new Map<string, TrialBalanceRow>();
+  for (const j of journals) {
+    if (j.status === 'reversed' || j.status === 'draft') continue;
+    for (const line of j.lines || []) {
+      const key = `${line.accountCode}|${line.accountName}`;
+      const existing = map.get(key) || {
+        accountCode: line.accountCode || '0000',
+        accountName: line.accountName || 'Akun Tanpa Nama',
+        debit: 0,
+        credit: 0,
+        balance: 0,
+      };
+      existing.debit += Number(line.debit || 0);
+      existing.credit += Number(line.credit || 0);
+      existing.balance = existing.debit - existing.credit;
+      map.set(key, existing);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => a.accountCode.localeCompare(b.accountCode));
+}
+
+export function computeReceivablesAndPayables(params: {
+  transactions: TransactionRecord[];
+  sales: SaleRecord[];
+  payroll: PayrollRecord[];
+}) {
+  const { transactions, sales, payroll } = params;
+  const activeTx = transactions.filter((t) => t.status === 'posted');
+
+  const txReceivables = activeTx
+    .filter((t) => {
+      const k = inferTransactionKind(t);
+      return (k === 'sale' || k === 'income') && (t.paymentStatus === 'unpaid' || t.paymentStatus === 'partial' || t.paymentStatus === 'overdue');
+    })
+    .map((t) => ({
+      id: t.id,
+      source: 'transaction' as const,
+      date: t.date,
+      dueDate: t.dueDate || '',
+      ref: t.txNumber || t.invoiceRef || t.id,
+      party: t.partyName || t.relatedParty || '-',
+      total: Number(t.amount || 0),
+      paid: Number(t.paidAmount || 0),
+      remaining: typeof t.remainingAmount === 'number' ? t.remainingAmount : Math.max(0, Number(t.amount || 0) - Number(t.paidAmount || 0)),
+      status: t.paymentStatus || 'unpaid',
+      description: t.description,
+    }));
+
+  const saleReceivables = sales
+    .filter((s) => s.channel === 'tiramo_revenue' && s.paymentStatus === 'receivable')
+    .map((s) => ({
+      id: s.id,
+      source: 'sale' as const,
+      date: s.date,
+      dueDate: '',
+      ref: s.invoiceNumber,
+      party: s.customerName,
+      total: Number(s.total || 0),
+      paid: 0,
+      remaining: Number(s.total || 0),
+      status: 'unpaid' as const,
+      description: `${s.product} (${s.qtyKg} kg)`,
+    }));
+
+  const txPayables = activeTx
+    .filter((t) => {
+      const k = inferTransactionKind(t);
+      return (k === 'purchase' || k === 'expense') && (t.paymentStatus === 'unpaid' || t.paymentStatus === 'partial' || t.paymentStatus === 'overdue');
+    })
+    .map((t) => ({
+      id: t.id,
+      source: 'transaction' as const,
+      date: t.date,
+      dueDate: t.dueDate || '',
+      ref: t.txNumber || t.invoiceRef || t.id,
+      party: t.partyName || t.relatedParty || '-',
+      total: Number(t.amount || 0),
+      paid: Number(t.paidAmount || 0),
+      remaining: typeof t.remainingAmount === 'number' ? t.remainingAmount : Math.max(0, Number(t.amount || 0) - Number(t.paidAmount || 0)),
+      status: t.paymentStatus || 'unpaid',
+      description: t.description,
+    }));
+
+  const payrollPayables = payroll
+    .filter((p) => p.status === 'pending')
+    .map((p) => ({
+      id: p.id,
+      source: 'payroll' as const,
+      date: p.date,
+      dueDate: '',
+      ref: `PAY-${p.id.slice(-5).toUpperCase()}`,
+      party: p.employeeName,
+      total: Number(p.netPay || 0),
+      paid: 0,
+      remaining: Number(p.netPay || 0),
+      status: 'unpaid' as const,
+      description: `Slip upah (${p.harvestKg} kg / ${p.hoursWorked} jam)`,
+    }));
+
+  const receivables = [...txReceivables, ...saleReceivables];
+  const payables = [...txPayables, ...payrollPayables];
+  return {
+    receivables,
+    payables,
+    totalReceivables: receivables.reduce((s, r) => s + r.remaining, 0),
+    totalPayables: payables.reduce((s, r) => s + r.remaining, 0),
+  };
+}
+
