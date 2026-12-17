@@ -21,7 +21,13 @@ import { auth } from '../../firebase';
 import {
   extractAccountingSettings,
   inferTransactionKind,
+  inferTransactionTypeCode,
+  isCashInTx,
+  isOpexTx,
+  isReceivableOriginTx,
+  isRevenueTx,
   isTransactionPosted,
+  resolveTxTypeDisplay,
 } from '../../lib/accountingConfig';
 import {
   extractMasterCycles,
@@ -247,8 +253,12 @@ export function TransactionsAccountingView({
     () => extractMasterPaymentMethods(masterItems).filter((p) => p.active),
     [masterItems],
   );
+  const allMasterTxTypes = useMemo(
+    () => extractMasterTxTypes(masterItems, { includeArchived: true }),
+    [masterItems],
+  );
   const masterTxTypes = useMemo(
-    () => extractMasterTxTypes(masterItems).filter((t) => t.active),
+    () => extractMasterTxTypes(masterItems).filter((t) => t.active && !t.archived && !t.deleted),
     [masterItems],
   );
   const masterPaymentStatuses = useMemo(
@@ -288,8 +298,11 @@ export function TransactionsAccountingView({
       }
       if (!search.trim()) return true;
       const q = search.toLowerCase();
+      const txDisp = resolveTxTypeDisplay(t, allMasterTxTypes);
       return (
         (t.txNumber || t.id).toLowerCase().includes(q) ||
+        txDisp.code.toLowerCase().includes(q) ||
+        txDisp.name.toLowerCase().includes(q) ||
         t.category.toLowerCase().includes(q) ||
         t.description.toLowerCase().includes(q) ||
         (t.partyName || t.relatedParty || '').toLowerCase().includes(q) ||
@@ -435,10 +448,11 @@ export function TransactionsAccountingView({
     ws.addRow([tenantName, 'Daftar Transaksi Terstruktur']);
     ws.addRow(['ID Transaksi', 'Tanggal', 'Jenis', 'Kategori', 'Pemilik', 'Pelanggan/Vendor', 'Deskripsi', 'Total', 'Dibayar', 'Sisa', 'Status Bayar', 'Status']);
     for (const t of filteredTx) {
+      const txDisp = resolveTxTypeDisplay(t, allMasterTxTypes);
       ws.addRow([
         t.txNumber || t.id,
         t.date,
-        inferTransactionKind(t),
+        `${txDisp.code} - ${txDisp.name}`,
         t.category,
         t.ownerName || '-',
         t.partyName || t.relatedParty || '-',
@@ -835,10 +849,7 @@ export function TransactionsAccountingView({
             { label: 'Pendapatan Lainnya', value: formatIdr(summary.otherIncome) },
             { label: 'Total Pendapatan Usaha', value: formatIdr(summary.totalRevenue), isTotal: true },
           ],
-          rows: postedTxs.filter((t) => {
-            const k = inferTransactionKind(t);
-            return k === 'income' || k === 'sale';
-          }).map(toTxRow),
+          rows: postedTxs.filter((t) => isRevenueTx(t)).map(toTxRow),
           ctaLabel: 'Buka Laporan Laba Rugi',
           onCtaClick: () => switchSub('laba_rugi'),
         });
@@ -856,10 +867,7 @@ export function TransactionsAccountingView({
             { label: 'Penyusutan Aset Bulanan', value: formatIdr(summary.monthlyDepreciation) },
             { label: 'Total Beban', value: formatIdr(summary.totalOpex + summary.monthlyDepreciation), isTotal: true },
           ],
-          rows: postedTxs.filter((t) => {
-            const k = inferTransactionKind(t);
-            return k === 'expense' || k === 'purchase';
-          }).map(toTxRow),
+          rows: postedTxs.filter((t) => isOpexTx(t)).map(toTxRow),
           ctaLabel: 'Buka Budget vs Actual OPEX',
           onCtaClick: () => switchSub('opex'),
         });
@@ -1039,7 +1047,7 @@ export function TransactionsAccountingView({
             { label: 'Total Anggaran OPEX', value: formatIdr(summary.budgetTotal) },
             { label: 'Realisasi OPEX', value: formatIdr(summary.totalOpex), isTotal: true },
           ],
-          rows: postedTxs.filter((t) => t.type === 'expense').map(toTxRow),
+          rows: postedTxs.filter((t) => isOpexTx(t)).map(toTxRow),
         });
         break;
       case 'opex_per_kg': {
@@ -1056,7 +1064,7 @@ export function TransactionsAccountingView({
             { label: 'Total Produksi Panen', value: `${summary.totalHarvestKg.toLocaleString('id-ID')} kg` },
             { label: 'OPEX per KG', value: formatIdr(opexPerKg), isTotal: true },
           ],
-          rows: postedTxs.filter((t) => t.type === 'expense').map(toTxRow),
+          rows: postedTxs.filter((t) => isOpexTx(t)).map(toTxRow),
         });
         break;
       }
@@ -1126,17 +1134,24 @@ export function TransactionsAccountingView({
                 <EmptyState title="Belum Ada Transaksi" description="Mulai catat transaksi terstruktur pada menu Input Transaksi." />
               ) : (
                 <div className="divide-y divide-[#EBF0EC] dark:divide-[#183025] text-xs">
-                  {transactions.slice(0, 6).map((t) => (
-                    <div key={t.id} className="py-2.5 flex items-center justify-between gap-3">
-                      <div>
-                        <div className="font-semibold">{t.txNumber || t.category} · {t.category}</div>
-                        <div className="text-[#5B6D62]">{t.date} · {t.description}</div>
+                  {transactions.slice(0, 6).map((t) => {
+                    const txDisp = resolveTxTypeDisplay(t, allMasterTxTypes);
+                    const cashIn = isCashInTx(t);
+                    return (
+                      <div key={t.id} className="py-2.5 flex items-center justify-between gap-3">
+                        <div>
+                          <div className="font-semibold">
+                            <span className="font-mono text-[10px] text-[#5B6D62] mr-1.5">[{txDisp.code}]</span>
+                            {t.txNumber || t.category} · {t.category}
+                          </div>
+                          <div className="text-[#5B6D62]">{t.date} · {txDisp.name} · {t.description}</div>
+                        </div>
+                        <div className={`font-mono font-semibold ${cashIn ? 'text-[#16794B]' : 'text-[#BB8A52]'}`}>
+                          {cashIn ? '+' : '-'}{formatIdr(t.amount)}
+                        </div>
                       </div>
-                      <div className={`font-mono font-semibold ${t.type === 'income' ? 'text-[#16794B]' : 'text-[#BB8A52]'}`}>
-                        {t.type === 'income' ? '+' : '-'}{formatIdr(t.amount)}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </PanelCard>
@@ -1268,7 +1283,7 @@ export function TransactionsAccountingView({
                   },
                   allLabel: 'Semua Jenis',
                   options: Array.from(
-                    new Map(masterTxTypes.map((t) => [t.kind, { value: t.kind, label: t.name }])).values(),
+                    new Map(masterTxTypes.map((t) => [t.kind, { value: t.kind, label: `${t.code} — ${t.name}` }])).values(),
                   ),
                 },
                 {
@@ -1387,7 +1402,12 @@ export function TransactionsAccountingView({
                           <div className="font-mono text-[#5B6D62]">{t.date}</div>
                         </td>
                         <td className="py-2.5 pr-3">
-                          <div className="font-medium">{t.category}</div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#EAF2EC] dark:bg-[#142B21] text-[#0C3B2E] dark:text-[#86C390]">
+                              {inferTransactionTypeCode(t)}
+                            </span>
+                            <span className="font-medium">{t.category}</span>
+                          </div>
                           <div className="text-[#5B6D62] truncate max-w-[220px]">{t.description}</div>
                         </td>
                         <td className="py-2.5 pr-3">
@@ -2103,8 +2123,13 @@ export function TransactionsAccountingView({
                   </thead>
                   <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
                     {cfgState.txTypes.map((tt, idx) => (
-                      <tr key={tt.kind}>
-                        <td className="py-2 pr-3 font-medium">{tt.label}</td>
+                      <tr key={tt.code || tt.kind}>
+                        <td className="py-2 pr-3 font-medium">
+                          <span className="font-mono text-[11px] font-bold text-[#0C3B2E] dark:text-[#86C390] mr-1.5">
+                            {tt.code}
+                          </span>
+                          {tt.label}
+                        </td>
                         <td className="py-2 pr-3 font-mono text-[#5B6D62]">{tt.debitAccountCode} - {tt.debitAccountName}</td>
                         <td className="py-2 pr-3 font-mono text-[#5B6D62]">{tt.creditAccountCode} - {tt.creditAccountName}</td>
                         <td className="py-2 text-center">
@@ -2184,7 +2209,12 @@ export function TransactionsAccountingView({
           <div className="space-y-4 text-xs">
             <div className="p-4 rounded-xl bg-[#F6F8F6] dark:bg-[#11241B] flex items-center justify-between gap-4">
               <div>
-                <div className="text-[#5B6D62]">Total Transaksi ({inferTransactionKind(selectedTx)})</div>
+                <div className="text-[#5B6D62]">
+                  Total Transaksi ({(() => {
+                    const disp = resolveTxTypeDisplay(selectedTx, allMasterTxTypes);
+                    return `${disp.code} — ${disp.name}`;
+                  })()})
+                </div>
                 <div className="text-xl font-bold font-mono text-[#0C3B2E] dark:text-[#86C390]">
                   {formatIdr(selectedTx.amount)}
                 </div>
@@ -2234,14 +2264,13 @@ export function TransactionsAccountingView({
                 <MotionButton
                   type="button"
                   onClick={() => {
-                    const k = inferTransactionKind(selectedTx);
                     setSettleTarget({
                       id: selectedTx.id,
                       source: 'transaction',
                       ref: selectedTx.txNumber || selectedTx.id,
                       party: selectedTx.partyName || '-',
                       remaining: selectedTx.remainingAmount || selectedTx.amount,
-                      kind: k === 'sale' || k === 'income' ? 'receivable' : 'payable',
+                      kind: isReceivableOriginTx(selectedTx) ? 'receivable' : 'payable',
                     });
                     setSettleAmt(String(selectedTx.remainingAmount || selectedTx.amount));
                     setSelectedTx(null);

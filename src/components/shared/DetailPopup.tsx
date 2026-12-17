@@ -35,6 +35,7 @@ export interface DetailPopupProps {
   onSaveEdit?: (e: React.FormEvent) => void | Promise<void>;
   onRequestToggleStatus?: () => void;
   onRequestDelete?: () => void;
+  deleteLabel?: string;
   editForm?: React.ReactNode;
   maxWidthClass?: string;
 }
@@ -61,6 +62,7 @@ export function DetailPopup({
   onSaveEdit,
   onRequestToggleStatus,
   onRequestDelete,
+  deleteLabel = 'Hapus',
   editForm,
   maxWidthClass = 'max-w-xl',
 }: DetailPopupProps) {
@@ -194,10 +196,10 @@ export function DetailPopup({
                 <MotionButton
                   type="button"
                   onClick={onRequestDelete}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full border border-red-200 dark:border-red-900/70 bg-red-50/80 dark:bg-red-950/30 text-red-700 dark:text-red-300 font-semibold hover:bg-red-100 dark:hover:bg-red-950/50"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-red-600 hover:bg-red-700 text-white font-semibold shadow-sm transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  Hapus Data
+                  {deleteLabel}
                 </MotionButton>
               )}
             </div>

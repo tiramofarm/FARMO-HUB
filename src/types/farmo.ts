@@ -236,11 +236,23 @@ export interface MasterChangeLogEntry {
   note?: string;
 }
 
+export type MasterTxTypeGroup =
+  | 'Pengeluaran'
+  | 'Piutang / Kasbon'
+  | 'Modal'
+  | 'Penerimaan'
+  | 'CAPEX'
+  | 'OPEX'
+  | 'Pendapatan'
+  | 'Penyesuaian'
+  | 'Transfer';
+
 export interface MasterTxTypeRecord {
   id: string;
   code: string;
   name: string;
-  group: 'Pendapatan' | 'Pengeluaran' | 'Modal' | 'Transfer' | 'Penyesuaian';
+  description?: string;
+  group: MasterTxTypeGroup;
   kind: TransactionKind;
   affectsCash: boolean;
   affectsPnl: boolean;
@@ -254,6 +266,10 @@ export interface MasterTxTypeRecord {
   requiresDescription: boolean;
   requiresParty: boolean;
   active: boolean;
+  archived?: boolean;
+  deleted?: boolean;
+  deletedAt?: string;
+  deletedBy?: string;
   systemDefault?: boolean;
   history?: MasterChangeLogEntry[];
 }
@@ -367,14 +383,20 @@ export interface MasterProfitSharingPolicyRecord {
 }
 
 export type TransactionKind =
+  | 'debt_payment'
+  | 'cash_advance'
+  | 'capital_in'
+  | 'receivable_collection'
+  | 'capex'
+  | 'opex'
+  | 'capital_return'
+  | 'sale'
+  | 'adjustment'
+  // Legacy kinds retained for backward compatibility with historical transactions
   | 'income'
   | 'expense'
-  | 'sale'
   | 'purchase'
-  | 'capital_in'
-  | 'capital_return'
-  | 'transfer'
-  | 'adjustment';
+  | 'transfer';
 
 export type TransactionPaymentStatus = 'unpaid' | 'partial' | 'paid' | 'overdue';
 
@@ -418,6 +440,8 @@ export interface TransactionRecord {
   // Enhanced 13-field & multi-item structured transaction fields (optional for legacy compatibility)
   txNumber?: string;
   txKind?: TransactionKind;
+  txTypeCode?: string;
+  txTypeId?: string;
   ownerUid?: string;
   ownerName?: string;
   partyType?: 'customer' | 'vendor' | 'investor' | 'internal' | 'other';
@@ -521,8 +545,12 @@ export interface SavedChartConfig {
 }
 
 export interface AccountingTransactionTypeConfig {
+  id?: string;
+  code: string;
   kind: TransactionKind;
   label: string;
+  description: string;
+  group: MasterTxTypeGroup;
   ledgerDirection: 'income' | 'expense' | 'neutral';
   debitAccountCode: string;
   debitAccountName: string;

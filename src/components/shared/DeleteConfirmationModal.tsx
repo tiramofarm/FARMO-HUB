@@ -6,8 +6,11 @@ import { CrudDependencyConflictError } from '../../services/crudService';
 export interface DeleteConfirmationModalProps {
   open: boolean;
   itemLabel?: string;
+  itemCode?: string;
   title?: string;
   message?: string;
+  infoNote?: string;
+  confirmLabel?: string;
   onCancel: () => void;
   onConfirmDelete: () => Promise<void>;
   onConfirmSoftDeactivate?: () => Promise<void>;
@@ -16,8 +19,11 @@ export interface DeleteConfirmationModalProps {
 export function DeleteConfirmationModal({
   open,
   itemLabel,
+  itemCode,
   title = 'Konfirmasi Hapus Data',
   message = 'Apakah Anda yakin ingin menghapus data ini?',
+  infoNote,
+  confirmLabel = 'Ya, Hapus',
   onCancel,
   onConfirmDelete,
   onConfirmSoftDeactivate,
@@ -84,14 +90,29 @@ export function DeleteConfirmationModal({
             <p className="text-[#1D3228] dark:text-[#E4EFE8] font-medium leading-relaxed">
               {message}
             </p>
-            {itemLabel && (
-              <div className="px-3 py-2 rounded-xl bg-[#F6F8F6] dark:bg-[#11241B] border border-[#E2E8E3] dark:border-[#1B3529] font-semibold text-[#0C3B2E] dark:text-[#EAF3ED] break-words">
-                {itemLabel}
+            {(itemLabel || itemCode) && (
+              <div className="px-3 py-2.5 rounded-xl bg-[#F6F8F6] dark:bg-[#11241B] border border-[#E2E8E3] dark:border-[#1B3529] space-y-0.5 break-words">
+                {itemLabel && (
+                  <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                    {itemLabel}
+                  </div>
+                )}
+                {itemCode && (
+                  <div className="text-[11px] font-mono text-[#5B6D62] dark:text-[#96AEA0]">
+                    Kode: <span className="font-bold text-[#0C3B2E] dark:text-[#86C390]">{itemCode}</span>
+                  </div>
+                )}
               </div>
             )}
-            <p className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">
-              Tindakan ini dicatat ke Log Audit Sistem. Data yang dihapus permanen tidak dapat dikembalikan.
-            </p>
+            {infoNote ? (
+              <div className="p-2.5 rounded-xl bg-amber-50/90 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/80 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
+                {infoNote}
+              </div>
+            ) : (
+              <p className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">
+                Tindakan ini dicatat ke Log Audit Sistem. Data yang dihapus permanen tidak dapat dikembalikan.
+              </p>
+            )}
           </div>
         </div>
 
@@ -137,7 +158,7 @@ export function DeleteConfirmationModal({
               onClick={() => void handleDelete()}
               className="px-4 py-2 rounded-full bg-red-600 hover:bg-red-700 text-white font-semibold"
             >
-              Ya, Hapus Data
+              {confirmLabel}
             </MotionButton>
           )}
         </div>

@@ -23,14 +23,35 @@ export interface AccountingAuthedRequest extends Request {
 }
 
 type TxKind =
+  | 'debt_payment'
+  | 'cash_advance'
+  | 'capital_in'
+  | 'receivable_collection'
+  | 'capex'
+  | 'opex'
+  | 'capital_return'
+  | 'sale'
+  | 'adjustment'
   | 'income'
   | 'expense'
-  | 'sale'
   | 'purchase'
-  | 'capital_in'
-  | 'capital_return'
-  | 'transfer'
-  | 'adjustment';
+  | 'transfer';
+
+const TX_KIND_DEFAULT_CODE: Record<TxKind, string> = {
+  debt_payment: 'UTG',
+  cash_advance: 'KSB',
+  capital_in: 'MDL',
+  receivable_collection: 'PTG',
+  capex: 'CPX',
+  opex: 'OPX',
+  capital_return: 'PMD',
+  sale: 'PJL',
+  adjustment: 'REK',
+  income: 'PJL',
+  expense: 'OPX',
+  purchase: 'OPX',
+  transfer: 'REK',
+};
 
 type PayStatus = 'unpaid' | 'partial' | 'paid' | 'overdue';
 
@@ -59,17 +80,37 @@ function buildDoubleEntryLines(params: {
   paidAmount: number;
   remainingAmount: number;
   transferTargetAccount?: string;
+  debitAccountCode?: string;
+  debitAccountName?: string;
+  creditAccountCode?: string;
+  creditAccountName?: string;
 }): Array<{ accountCode: string; accountName: string; debit: number; credit: number }> {
-  const { txKind, category, cashAccount, total, paidAmount, remainingAmount, transferTargetAccount } = params;
+  const {
+    txKind,
+    category,
+    cashAccount,
+    total,
+    paidAmount,
+    remainingAmount,
+    transferTargetAccount,
+    debitAccountCode,
+    debitAccountName,
+    creditAccountCode,
+    creditAccountName,
+  } = params;
   const cashLabel = `1101 - ${cashAccount || 'Kas Operasional'}`;
+  const modalCashCode = txKind === 'capital_in' ? (debitAccountCode || '1102') : (creditAccountCode || '1102');
+  const modalCashLabel = `${modalCashCode} - ${cashAccount || 'Bank / Kas Modal'}`;
   const arLabel = '1201 - Piutang Usaha';
   const apLabel = '2101 - Utang Usaha';
 
-  if (txKind === 'income' || txKind === 'sale') {
-    const revAcc = txKind === 'sale' ? `4101 - Penjualan (${category})` : `4201 - ${category}`;
+  // PJL (Penjualan) & legacy income
+  if (txKind === 'sale' || txKind === 'income') {
+    const revCode = creditAccountCode || (txKind === 'sale' ? '4101' : '4201');
+    const revAcc = `${revCode} - ${creditAccountName || (txKind === 'sale' ? `Penjualan (${category})` : category)}`;
     const lines: Array<{ accountCode: string; accountName: string; debit: number; credit: number }> = [];
     if (paidAmount > 0) {
-      lines.push({ accountCode: '1101', accountName: cashLabel, debit: paidAmount, credit: 0 });
+      lines.push({ accountCode: debitAccountCode || '1101', accountName: cashLabel, debit: paidAmount, credit: 0 });
     }
     if (remainingAmount > 0) {
       lines.push({ accountCode: '1201', accountName: arLabel, debit: remainingAmount, credit: 0 });
@@ -77,19 +118,50 @@ function buildDoubleEntryLines(params: {
     if (lines.length === 0) {
       lines.push({ accountCode: '1201', accountName: arLabel, debit: total, credit: 0 });
     }
-    lines.push({ accountCode: txKind === 'sale' ? '4101' : '4201', accountName: revAcc, debit: 0, credit: total });
+    lines.push({ accountCode: revCode, accountName: revAcc, debit: 0, credit: total });
     return lines;
   }
 
-  if (txKind === 'expense' || txKind === 'purchase') {
-    const isCapex = category.toLowerCase().includes('capex') || category.toLowerCase().includes('aset');
-    const expCode = isCapex ? '1501' : txKind === 'purchase' ? '5101' : '5201';
-    const expName = `${expCode} - ${category}`;
+  // PTG (Penerimaan Piutang / Pelunasan Piutang Pelanggan / Kasbon)
+  if (txKind === 'receivable_collection') {
+    const drCode = debitAccountCode || '1101';
+    const crCode = creditAccountCode || '1201';
+    const crName = `${crCode} - ${creditAccountName || 'Piutang Usaha / Kasbon'}`;
+    return [
+      { accountCode: drCode, accountName: `${drCode} - ${cashAccount || debitAccountName || 'Kas / Bank Usaha'}`, debit: total, credit: 0 },
+      { accountCode: crCode, accountName: crName, debit: 0, credit: total },
+    ];
+  }
+
+  // UTG (Pembayaran Utang Usaha / Titip Jual)
+  if (txKind === 'debt_payment') {
+    const drCode = debitAccountCode || '2101';
+    const crCode = creditAccountCode || '1101';
+    return [
+      { accountCode: drCode, accountName: `${drCode} - ${debitAccountName || 'Utang Usaha / Titip Jual'}`, debit: total, credit: 0 },
+      { accountCode: crCode, accountName: `${crCode} - ${cashAccount || creditAccountName || 'Kas / Bank Usaha'}`, debit: 0, credit: total },
+    ];
+  }
+
+  // KSB (Pemberian Kasbon / Pinjaman ke Pemilik)
+  if (txKind === 'cash_advance') {
+    const drCode = debitAccountCode || '1202';
+    const crCode = creditAccountCode || '1101';
+    return [
+      { accountCode: drCode, accountName: `${drCode} - ${debitAccountName || 'Piutang Kasbon Pemilik'}`, debit: total, credit: 0 },
+      { accountCode: crCode, accountName: `${crCode} - ${cashAccount || creditAccountName || 'Kas / Bank Usaha'}`, debit: 0, credit: total },
+    ];
+  }
+
+  // CPX (Pengeluaran CAPEX - Pembelian Aset / Investasi)
+  if (txKind === 'capex') {
+    const drCode = debitAccountCode || '1501';
+    const drName = `${drCode} - ${debitAccountName || `CAPEX (${category})`}`;
     const lines: Array<{ accountCode: string; accountName: string; debit: number; credit: number }> = [
-      { accountCode: expCode, accountName: expName, debit: total, credit: 0 },
+      { accountCode: drCode, accountName: drName, debit: total, credit: 0 },
     ];
     if (paidAmount > 0) {
-      lines.push({ accountCode: '1101', accountName: cashLabel, debit: 0, credit: paidAmount });
+      lines.push({ accountCode: creditAccountCode || '1101', accountName: cashLabel, debit: 0, credit: paidAmount });
     }
     if (remainingAmount > 0) {
       lines.push({ accountCode: '2101', accountName: apLabel, debit: 0, credit: remainingAmount });
@@ -100,17 +172,43 @@ function buildDoubleEntryLines(params: {
     return lines;
   }
 
+  // OPX (Pengeluaran OPEX) & legacy expense / purchase
+  if (txKind === 'opex' || txKind === 'expense' || txKind === 'purchase') {
+    const isCapexLegacy =
+      txKind !== 'opex' &&
+      (category.toLowerCase().includes('capex') || category.toLowerCase().includes('aset') || category.toLowerCase().includes('investasi'));
+    const expCode = isCapexLegacy ? '1501' : debitAccountCode || (txKind === 'purchase' ? '5101' : '5201');
+    const expName = `${expCode} - ${category}`;
+    const lines: Array<{ accountCode: string; accountName: string; debit: number; credit: number }> = [
+      { accountCode: expCode, accountName: expName, debit: total, credit: 0 },
+    ];
+    if (paidAmount > 0) {
+      lines.push({ accountCode: creditAccountCode || '1101', accountName: cashLabel, debit: 0, credit: paidAmount });
+    }
+    if (remainingAmount > 0) {
+      lines.push({ accountCode: '2101', accountName: apLabel, debit: 0, credit: remainingAmount });
+    }
+    if (paidAmount === 0 && remainingAmount === 0) {
+      lines.push({ accountCode: '2101', accountName: apLabel, debit: 0, credit: total });
+    }
+    return lines;
+  }
+
+  // MDL (Penerimaan Modal - Setoran Modal Pemilik)
   if (txKind === 'capital_in') {
+    const crCode = creditAccountCode || '3101';
     return [
-      { accountCode: '1102', accountName: cashLabel, debit: total, credit: 0 },
-      { accountCode: '3101', accountName: `3101 - ${category || 'Modal Disetor'}`, debit: 0, credit: total },
+      { accountCode: modalCashCode, accountName: modalCashLabel, debit: total, credit: 0 },
+      { accountCode: crCode, accountName: `${crCode} - ${creditAccountName || category || 'Modal Disetor Pemilik'}`, debit: 0, credit: total },
     ];
   }
 
+  // PMD (Pengembalian Modal - Modal Dikembalikan ke Pemilik)
   if (txKind === 'capital_return') {
+    const drCode = debitAccountCode || '3102';
     return [
-      { accountCode: '3102', accountName: `3102 - ${category || 'Pengembalian Modal'}`, debit: total, credit: 0 },
-      { accountCode: '1102', accountName: cashLabel, debit: 0, credit: total },
+      { accountCode: drCode, accountName: `${drCode} - ${debitAccountName || category || 'Pengembalian Modal Pemilik'}`, debit: total, credit: 0 },
+      { accountCode: modalCashCode, accountName: modalCashLabel, debit: 0, credit: total },
     ];
   }
 
@@ -121,9 +219,12 @@ function buildDoubleEntryLines(params: {
     ];
   }
 
+  // REK (Penyesuaian Rekonsiliasi)
+  const drCode = debitAccountCode || '5901';
+  const crCode = creditAccountCode || '1101';
   return [
-    { accountCode: '5901', accountName: `5901 - ${category || 'Penyesuaian'}`, debit: total, credit: 0 },
-    { accountCode: '1101', accountName: cashLabel, debit: 0, credit: total },
+    { accountCode: drCode, accountName: `${drCode} - ${debitAccountName || category || 'Penyesuaian Rekonsiliasi'}`, debit: total, credit: 0 },
+    { accountCode: crCode, accountName: `${crCode} - ${creditAccountName || cashAccount || 'Akun Penyeimbang / Kas'}`, debit: 0, credit: total },
   ];
 }
 
@@ -180,6 +281,8 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         txNumber?: string;
         date?: string;
         txKind?: TxKind;
+        txTypeId?: string;
+        txTypeCode?: string;
         category?: string;
         subcategory?: string;
         ownerUid?: string;
@@ -218,16 +321,21 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
       }
 
       const validKinds: TxKind[] = [
+        'debt_payment',
+        'cash_advance',
+        'capital_in',
+        'receivable_collection',
+        'capex',
+        'opex',
+        'capital_return',
+        'sale',
+        'adjustment',
         'income',
         'expense',
-        'sale',
         'purchase',
-        'capital_in',
-        'capital_return',
         'transfer',
-        'adjustment',
       ];
-      const txKind: TxKind = validKinds.includes(body.txKind as TxKind) ? (body.txKind as TxKind) : 'expense';
+      const txKind: TxKind = validKinds.includes(body.txKind as TxKind) ? (body.txKind as TxKind) : 'opex';
       const category = String(body.category || '').trim();
       if (!category) {
         res.status(400).json({ error: 'Kategori transaksi wajib dipilih.' });
@@ -332,14 +440,58 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
 
       // Map accounting direction
       const ledgerType: 'income' | 'expense' =
-        txKind === 'income' || txKind === 'sale' || txKind === 'capital_in' ? 'income' : 'expense';
+        txKind === 'income' || txKind === 'sale' || txKind === 'capital_in' || txKind === 'receivable_collection'
+          ? 'income'
+          : 'expense';
       const cashAccount = String(body.cashAccount || 'Kas Operasional').trim();
       const description =
         String(body.description || '').trim() ||
         `${txNumber} · ${category} (${computedItems.map((i) => `${i.productName} ${i.quantity} ${i.unit}`).join(', ')})`;
 
-      // Check approval threshold from accounting_config if configured
-      const masterItems = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/master_items`, ctx.idToken, 100);
+      // Check approval threshold & validate selected master tx_type is active (not archived/deleted)
+      const masterItems = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/master_items`, ctx.idToken, 250);
+      const requestedTxTypeId = String(body.txTypeId || '').trim();
+      const requestedTxTypeCode = String(body.txTypeCode || '').trim().toUpperCase();
+      const matchedTxTypeDoc = masterItems.find(
+        (m) =>
+          m.itemType === 'tx_type' &&
+          ((requestedTxTypeId && m.id === requestedTxTypeId) ||
+            (requestedTxTypeCode && String(m.code || '').trim().toUpperCase() === requestedTxTypeCode)),
+      );
+      let masterCoa: {
+        debitAccountCode?: string;
+        debitAccountName?: string;
+        creditAccountCode?: string;
+        creditAccountName?: string;
+      } = {};
+      if (matchedTxTypeDoc) {
+        let parsedTxMeta: Record<string, unknown> = {};
+        try {
+          parsedTxMeta = JSON.parse(String(matchedTxTypeDoc.meta || '{}')) as Record<string, unknown>;
+        } catch {
+          parsedTxMeta = {};
+        }
+        if (parsedTxMeta.archived || parsedTxMeta.deleted || matchedTxTypeDoc.active === false) {
+          res.status(400).json({
+            error: `Jenis transaksi "${String(matchedTxTypeDoc.name || requestedTxTypeCode || txKind)}" sudah diarsipkan atau nonaktif dan tidak dapat digunakan untuk transaksi baru.`,
+          });
+          return;
+        }
+        masterCoa = {
+          debitAccountCode: parsedTxMeta.debitAccountCode ? String(parsedTxMeta.debitAccountCode) : undefined,
+          debitAccountName: parsedTxMeta.debitAccountName ? String(parsedTxMeta.debitAccountName) : undefined,
+          creditAccountCode: parsedTxMeta.creditAccountCode ? String(parsedTxMeta.creditAccountCode) : undefined,
+          creditAccountName: parsedTxMeta.creditAccountName ? String(parsedTxMeta.creditAccountName) : undefined,
+        };
+      }
+
+      const resolvedTxTypeCode =
+        requestedTxTypeCode ||
+        (matchedTxTypeDoc ? String(matchedTxTypeDoc.code || '').trim().toUpperCase() : '') ||
+        TX_KIND_DEFAULT_CODE[txKind] ||
+        'OPX';
+      const resolvedTxTypeId = requestedTxTypeId || (matchedTxTypeDoc ? String(matchedTxTypeDoc.id) : `txtype_${resolvedTxTypeCode}`);
+
       const accCfgDoc = masterItems.find((m) => m.itemType === 'accounting_config' && m.active);
       let requireApprovalAbove = 0;
       if (accCfgDoc?.meta) {
@@ -375,6 +527,16 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
             ]
           : [];
 
+      const inferredPartyType =
+        body.partyType ||
+        (txKind === 'sale' || txKind === 'receivable_collection'
+          ? 'customer'
+          : txKind === 'capital_in' || txKind === 'capital_return' || txKind === 'cash_advance'
+            ? 'investor'
+            : txKind === 'debt_payment' || txKind === 'capex' || txKind === 'opex' || txKind === 'purchase'
+              ? 'vendor'
+              : 'other');
+
       const txPayload: Record<string, unknown> = {
         tenantId: ctx.tenantId,
         createdBy: ctx.uid,
@@ -382,11 +544,13 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         date: dateStr,
         type: ledgerType,
         txKind,
+        txTypeCode: resolvedTxTypeCode,
+        txTypeId: resolvedTxTypeId,
         category,
-        subcategory: String(body.subcategory || txKind),
+        subcategory: String(body.subcategory || resolvedTxTypeCode),
         ownerUid: String(body.ownerUid || ctx.uid),
         ownerName: String(body.ownerName || ctx.displayName),
-        partyType: body.partyType || (txKind === 'sale' ? 'customer' : txKind === 'purchase' ? 'vendor' : 'other'),
+        partyType: inferredPartyType,
         partyId: String(body.partyId || ''),
         partyName: String(body.partyName || ''),
         relatedParty: String(body.partyName || ''),
@@ -451,6 +615,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
           paidAmount,
           remainingAmount,
           transferTargetAccount: body.transferTargetAccount,
+          ...masterCoa,
         });
         const debitTotal = roundMoney(lines.reduce((s, l) => s + l.debit, 0));
         const creditTotal = roundMoney(lines.reduce((s, l) => s + l.credit, 0));
@@ -600,12 +765,14 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         recordedBy: ctx.email,
       };
 
-      const txKind = String(tx.txKind || tx.type || 'expense') as TxKind;
-      const isReceivable = txKind === 'sale' || txKind === 'income';
+      const txKind = String(tx.txKind || tx.type || 'opex') as TxKind;
+      const isReceivable = txKind === 'sale' || txKind === 'income' || txKind === 'cash_advance';
+      const arCode = txKind === 'cash_advance' ? '1202' : '1201';
+      const arName = txKind === 'cash_advance' ? '1202 - Piutang Kasbon Pemilik' : '1201 - Piutang Usaha';
       const lines = isReceivable
         ? [
             { accountCode: '1101', accountName: `1101 - ${acc}`, debit: payAmt, credit: 0 },
-            { accountCode: '1201', accountName: '1201 - Piutang Usaha', debit: 0, credit: payAmt },
+            { accountCode: arCode, accountName: arName, debit: 0, credit: payAmt },
           ]
         : [
             { accountCode: '2101', accountName: '2101 - Utang Usaha', debit: payAmt, credit: 0 },

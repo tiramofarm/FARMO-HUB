@@ -1,6 +1,12 @@
 import {
   DEFAULT_ACCOUNTING_CATEGORIES,
   DEFAULT_ACCOUNTING_TX_TYPES,
+  LEGACY_SUPERSEDED_TXTYPE_IDS,
+  inferTransactionKind,
+  inferTransactionTypeCode,
+  isOpexTx,
+  isPayableOriginTx,
+  isReceivableOriginTx,
 } from './accountingConfig';
 import type {
   AssetRecord,
@@ -214,27 +220,23 @@ function safeParseJson<T>(raw: string): Partial<T> | null {
   }
 }
 
-export function extractMasterTxTypes(masterItems: MasterItem[]): MasterTxTypeRecord[] {
+export function extractMasterTxTypes(
+  masterItems: MasterItem[],
+  options?: { includeArchived?: boolean },
+): MasterTxTypeRecord[] {
+  const includeArchived = Boolean(options?.includeArchived);
   const customDocs = masterItems.filter((m) => m.itemType === 'tx_type');
   const defaults: MasterTxTypeRecord[] = DEFAULT_ACCOUNTING_TX_TYPES.map((t) => ({
-    id: `txtype_${t.kind}`,
-    code: t.kind.toUpperCase(),
+    id: t.id || `txtype_${t.code}`,
+    code: t.code,
     name: t.label,
-    group:
-      t.kind === 'income' || t.kind === 'sale'
-        ? 'Pendapatan'
-        : t.kind === 'expense' || t.kind === 'purchase'
-          ? 'Pengeluaran'
-          : t.kind === 'capital_in' || t.kind === 'capital_return'
-            ? 'Modal'
-            : t.kind === 'transfer'
-              ? 'Transfer'
-              : 'Penyesuaian',
+    description: t.description,
+    group: t.group,
     kind: t.kind,
     affectsCash: t.kind !== 'adjustment',
-    affectsPnl: t.ledgerDirection !== 'neutral',
-    affectsAsset: t.kind === 'purchase',
-    affectsLiability: t.kind === 'purchase' || t.kind === 'expense',
+    affectsPnl: t.kind === 'sale' || t.kind === 'opex',
+    affectsAsset: t.kind === 'capex' || t.kind === 'cash_advance' || t.kind === 'receivable_collection' || t.kind === 'sale',
+    affectsLiability: t.kind === 'debt_payment' || t.kind === 'capex' || t.kind === 'opex',
     affectsEquity: t.kind === 'capital_in' || t.kind === 'capital_return',
     debitAccountCode: t.debitAccountCode,
     debitAccountName: t.debitAccountName,
@@ -243,6 +245,8 @@ export function extractMasterTxTypes(masterItems: MasterItem[]): MasterTxTypeRec
     requiresDescription: t.requiresDescription,
     requiresParty: t.requiresParty,
     active: t.active,
+    archived: false,
+    deleted: false,
     systemDefault: true,
     history: [],
   }));
@@ -251,27 +255,42 @@ export function extractMasterTxTypes(masterItems: MasterItem[]): MasterTxTypeRec
   for (const d of defaults) map.set(d.id, d);
 
   for (const m of customDocs) {
+    // Skip superseded legacy 8-type default overrides unless explicitly requesting archived/historical lookup
+    if (LEGACY_SUPERSEDED_TXTYPE_IDS.has(m.id) && !includeArchived) {
+      continue;
+    }
     const parsed = safeParseJson<MasterTxTypeRecord>(m.meta);
-    const kind = (parsed?.kind || (m.subType as TransactionKind) || 'expense') as TransactionKind;
+    const existingDef = map.get(m.id);
+    const kind = (parsed?.kind || existingDef?.kind || (m.subType as TransactionKind) || 'opex') as TransactionKind;
+    const isArchived = Boolean(parsed?.archived || parsed?.deleted);
+    if (isArchived && !includeArchived) {
+      map.delete(m.id);
+      continue;
+    }
     map.set(m.id, {
       id: m.id,
-      code: m.code || parsed?.code || m.id.toUpperCase(),
-      name: m.name || parsed?.name || m.code,
-      group: parsed?.group || 'Pengeluaran',
+      code: (m.code || parsed?.code || existingDef?.code || m.id.toUpperCase()).trim().toUpperCase(),
+      name: m.name || parsed?.name || existingDef?.name || m.code,
+      description: parsed?.description ?? existingDef?.description ?? '',
+      group: parsed?.group || existingDef?.group || 'OPEX',
       kind,
-      affectsCash: parsed?.affectsCash ?? true,
-      affectsPnl: parsed?.affectsPnl ?? (kind === 'income' || kind === 'sale' || kind === 'expense' || kind === 'purchase'),
-      affectsAsset: parsed?.affectsAsset ?? false,
-      affectsLiability: parsed?.affectsLiability ?? false,
-      affectsEquity: parsed?.affectsEquity ?? (kind === 'capital_in' || kind === 'capital_return'),
-      debitAccountCode: parsed?.debitAccountCode || '5201',
-      debitAccountName: parsed?.debitAccountName || 'Akun Debit',
-      creditAccountCode: parsed?.creditAccountCode || '1101',
-      creditAccountName: parsed?.creditAccountName || 'Akun Kredit',
-      requiresDescription: parsed?.requiresDescription ?? false,
-      requiresParty: parsed?.requiresParty ?? false,
-      active: m.active,
-      systemDefault: parsed?.systemDefault ?? false,
+      affectsCash: parsed?.affectsCash ?? existingDef?.affectsCash ?? (kind !== 'adjustment'),
+      affectsPnl: parsed?.affectsPnl ?? existingDef?.affectsPnl ?? (kind === 'sale' || kind === 'opex' || kind === 'income' || kind === 'expense'),
+      affectsAsset: parsed?.affectsAsset ?? existingDef?.affectsAsset ?? false,
+      affectsLiability: parsed?.affectsLiability ?? existingDef?.affectsLiability ?? false,
+      affectsEquity: parsed?.affectsEquity ?? existingDef?.affectsEquity ?? (kind === 'capital_in' || kind === 'capital_return'),
+      debitAccountCode: parsed?.debitAccountCode || existingDef?.debitAccountCode || '5201',
+      debitAccountName: parsed?.debitAccountName || existingDef?.debitAccountName || 'Akun Debit',
+      creditAccountCode: parsed?.creditAccountCode || existingDef?.creditAccountCode || '1101',
+      creditAccountName: parsed?.creditAccountName || existingDef?.creditAccountName || 'Akun Kredit',
+      requiresDescription: parsed?.requiresDescription ?? existingDef?.requiresDescription ?? false,
+      requiresParty: parsed?.requiresParty ?? existingDef?.requiresParty ?? false,
+      active: isArchived ? false : m.active,
+      archived: isArchived,
+      deleted: Boolean(parsed?.deleted),
+      deletedAt: parsed?.deletedAt,
+      deletedBy: parsed?.deletedBy,
+      systemDefault: existingDef ? true : (parsed?.systemDefault ?? false),
       history: parsed?.history ?? [],
     });
   }
@@ -284,21 +303,38 @@ export function extractMasterCategories(masterItems: MasterItem[]): MasterCatego
     id: `cat_def_${idx + 1}`,
     code: `CAT-${String(idx + 1).padStart(2, '0')}`,
     name: c.name,
-    parentCategory: c.applicableKinds.includes('sale') || c.applicableKinds.includes('income')
-      ? 'Pendapatan'
-      : c.name.toLowerCase().includes('capex')
-        ? 'CAPEX & Aset'
-        : c.applicableKinds.includes('capital_in') || c.applicableKinds.includes('capital_return')
-          ? 'Modal'
-          : 'Operasional',
+    parentCategory:
+      c.applicableKinds.includes('sale') || c.applicableKinds.includes('income')
+        ? 'Pendapatan'
+        : c.applicableKinds.includes('capex') || c.name.toLowerCase().includes('capex')
+          ? 'CAPEX & Aset'
+          : c.applicableKinds.includes('capital_in') || c.applicableKinds.includes('capital_return')
+            ? 'Modal'
+            : c.applicableKinds.includes('cash_advance') || c.applicableKinds.includes('receivable_collection')
+              ? 'Piutang & Kasbon'
+              : c.applicableKinds.includes('debt_payment')
+                ? 'Utang Usaha'
+                : c.applicableKinds.includes('adjustment')
+                  ? 'Rekonsiliasi'
+                  : 'Operasional',
     applicableKinds: c.applicableKinds,
     accountCode: c.applicableKinds.includes('sale')
       ? '4101'
-      : c.applicableKinds.includes('income')
-        ? '4201'
-        : c.name.toLowerCase().includes('capex')
-          ? '1501'
-          : '5201',
+      : c.applicableKinds.includes('receivable_collection')
+        ? '1201'
+        : c.applicableKinds.includes('cash_advance')
+          ? '1202'
+          : c.applicableKinds.includes('debt_payment')
+            ? '2101'
+            : c.applicableKinds.includes('capex') || c.name.toLowerCase().includes('capex')
+              ? '1501'
+              : c.applicableKinds.includes('capital_in')
+                ? '3101'
+                : c.applicableKinds.includes('capital_return')
+                  ? '3102'
+                  : c.applicableKinds.includes('adjustment')
+                    ? '5901'
+                    : '5201',
     accountName: c.name,
     active: c.active,
     history: [],
@@ -534,7 +570,7 @@ export function computeCustomerReceivableBalance(
     (t) =>
       t.status === 'posted' &&
       (t.partyId === customer.id || (t.partyName || t.relatedParty || '').trim().toLowerCase() === cName) &&
-      (t.txKind === 'sale' || t.txKind === 'income' || t.type === 'income'),
+      isReceivableOriginTx(t),
   );
   const openSalesAr = cSales
     .filter((s) => s.paymentStatus === 'receivable')
@@ -559,7 +595,7 @@ export function computeVendorPayableBalance(
     (t) =>
       t.status === 'posted' &&
       (t.partyId === supplier.id || (t.partyName || t.relatedParty || '').trim().toLowerCase() === vName) &&
-      (t.txKind === 'purchase' || t.txKind === 'expense' || t.type === 'expense'),
+      isPayableOriginTx(t),
   );
   const vPos = purchaseOrders.filter((p) => p.supplierName.trim().toLowerCase() === vName);
   const openTxAp = vTxs
@@ -592,7 +628,7 @@ export function computeCycleMetrics(
     .filter(
       (t) =>
         t.status === 'posted' &&
-        t.type === 'expense' &&
+        isOpexTx(t) &&
         (t.cycle.toLowerCase() === codeLower ||
           (cycle.startDate && t.date >= cycle.startDate && (!cycle.endDate || t.date <= cycle.endDate))),
     )
@@ -622,9 +658,17 @@ export function countMasterEntityReferences(
   },
 ): number {
   const target = nameOrCode.trim().toLowerCase();
+  const targetUpper = nameOrCode.trim().toUpperCase();
   switch (entityType) {
     case 'tx_type':
-      return datasets.transactions.filter((t) => t.txKind === id.replace('txtype_', '') || t.txKind === target).length;
+      return datasets.transactions.filter((t) => {
+        if (t.txTypeId && t.txTypeId === id) return true;
+        const txCode = inferTransactionTypeCode(t).toUpperCase();
+        if (txCode === targetUpper) return true;
+        const stripped = id.replace('txtype_', '').toLowerCase();
+        const txKind = inferTransactionKind(t);
+        return txKind === stripped || txKind === target;
+      }).length;
     case 'category':
       return datasets.transactions.filter((t) => t.category.trim().toLowerCase() === target).length;
     case 'sale_scheme':

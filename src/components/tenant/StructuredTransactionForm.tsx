@@ -100,9 +100,9 @@ export function StructuredTransactionForm({
   const [txDate, setTxDate] = useState(todayIso());
   const [txNumber, setTxNumber] = useState(() => genTxNumber(todayIso()));
   const [idempotencyKey, setIdempotencyKey] = useState(() => genIdempotencyKey());
-  const [txKind, setTxKind] = useState<TransactionKind>('expense');
-  const [selectedTxTypeId, setSelectedTxTypeId] = useState<string>('txtype_expense');
-  const [category, setCategory] = useState('Operasional Kumbung');
+  const [txKind, setTxKind] = useState<TransactionKind>('opex');
+  const [selectedTxTypeId, setSelectedTxTypeId] = useState<string>('txtype_OPX');
+  const [category, setCategory] = useState('Operasional Kumbung & Perawatan');
   const [ownerUid, setOwnerUid] = useState(uid);
   const [ownerName, setOwnerName] = useState(userDisplayName || userEmail);
   const [partyId, setPartyId] = useState('');
@@ -136,16 +136,43 @@ export function StructuredTransactionForm({
   const [submitting, setSubmitting] = useState(false);
   const [shake, setShake] = useState(false);
 
+  // Only active, non-archived transaction types are selectable for NEW transactions
+  const masterTxTypes = useMemo(() => {
+    const active = extractMasterTxTypes(masterItems).filter((t) => t.active && !t.archived && !t.deleted);
+    const enabledCodes = new Set(
+      accountingConfig.txTypes.filter((t) => t.active).map((t) => (t.code || t.kind).toUpperCase()),
+    );
+    return active.filter(
+      (t) => !t.systemDefault || enabledCodes.size === 0 || enabledCodes.has(t.code.toUpperCase()) || enabledCodes.has(t.kind.toUpperCase()),
+    );
+  }, [masterItems, accountingConfig.txTypes]);
+
+  // Keep selectedTxTypeId valid if the current default was archived or deactivated
+  useEffect(() => {
+    if (editingDraft || masterTxTypes.length === 0) return;
+    if (!masterTxTypes.some((t) => t.id === selectedTxTypeId)) {
+      const preferred = masterTxTypes.find((t) => t.code === 'OPX') || masterTxTypes[0];
+      if (preferred) {
+        setSelectedTxTypeId(preferred.id);
+        setTxKind(preferred.kind);
+      }
+    }
+  }, [masterTxTypes, selectedTxTypeId, editingDraft]);
+
   // Load draft if user clicked "Edit Draft"
   useEffect(() => {
     if (!editingDraft) return;
     setTxDate(editingDraft.date || todayIso());
     setTxNumber(editingDraft.txNumber || genTxNumber(editingDraft.date || todayIso()));
     setIdempotencyKey(genIdempotencyKey());
-    const draftKind = editingDraft.txKind || (editingDraft.type === 'income' ? 'income' : 'expense');
+    const draftKind = editingDraft.txKind || (editingDraft.type === 'income' ? 'sale' : 'opex');
     setTxKind(draftKind);
-    setSelectedTxTypeId(`txtype_${draftKind}`);
-    setCategory(editingDraft.category || 'Operasional Kumbung');
+    const matched =
+      (editingDraft.txTypeId && masterTxTypes.find((t) => t.id === editingDraft.txTypeId)) ||
+      (editingDraft.txTypeCode && masterTxTypes.find((t) => t.code === editingDraft.txTypeCode)) ||
+      masterTxTypes.find((t) => t.kind === draftKind);
+    setSelectedTxTypeId(matched?.id || editingDraft.txTypeId || `txtype_${editingDraft.txTypeCode || 'OPX'}`);
+    setCategory(editingDraft.category || 'Operasional Kumbung & Perawatan');
     setOwnerUid(editingDraft.ownerUid || uid);
     setOwnerName(editingDraft.ownerName || userDisplayName || userEmail);
     setPartyId(editingDraft.partyId || '');
@@ -166,26 +193,28 @@ export function StructuredTransactionForm({
     setCashAccount(editingDraft.cashAccount || accountingConfig.cashAccounts[0] || 'Kas Operasional');
     setPaymentMethod(editingDraft.paymentMethod || 'Transfer Bank');
     setClassification(editingDraft.classification || 'actual');
-  }, [editingDraft, uid, userDisplayName, userEmail, accountingConfig.cashAccounts]);
-
-  const masterTxTypes = useMemo(() => {
-    const active = extractMasterTxTypes(masterItems).filter((t) => t.active);
-    const enabledKinds = new Set(accountingConfig.txTypes.filter((t) => t.active).map((t) => t.kind));
-    return active.filter((t) => !t.systemDefault || enabledKinds.has(t.kind));
-  }, [masterItems, accountingConfig.txTypes]);
+  }, [editingDraft, uid, userDisplayName, userEmail, accountingConfig.cashAccounts, masterTxTypes]);
 
   const activeTxTypeCfg = useMemo(() => {
-    const foundMaster = masterTxTypes.find((t) => t.id === selectedTxTypeId || t.kind === txKind);
+    const foundMaster = masterTxTypes.find((t) => t.id === selectedTxTypeId) || masterTxTypes.find((t) => t.kind === txKind);
     if (foundMaster) {
       return {
+        id: foundMaster.id,
+        code: foundMaster.code,
         label: foundMaster.name,
+        description: foundMaster.description || '',
+        group: foundMaster.group,
         requiresDescription: foundMaster.requiresDescription,
         requiresParty: foundMaster.requiresParty,
       };
     }
     const foundAcc = accountingConfig.txTypes.find((t) => t.kind === txKind) || accountingConfig.txTypes[0];
     return {
+      id: foundAcc?.id || selectedTxTypeId,
+      code: foundAcc?.code || 'OPX',
       label: foundAcc?.label || txKind,
+      description: foundAcc?.description || '',
+      group: foundAcc?.group || 'OPEX',
       requiresDescription: foundAcc?.requiresDescription ?? false,
       requiresParty: foundAcc?.requiresParty ?? false,
     };
@@ -274,12 +303,21 @@ export function StructuredTransactionForm({
         .filter((c) => c.active !== false)
         .map((c) => ({ id: c.id, name: c.name, type: 'customer' as const }));
     }
-    if (txKind === 'capital_in' || txKind === 'capital_return') {
-      return investors
-        .filter((i) => i.status === 'active')
-        .map((i) => ({ id: i.id, name: i.name, type: 'investor' as const }));
+    if (txKind === 'receivable_collection') {
+      return [
+        ...customers.filter((c) => c.active !== false).map((c) => ({ id: c.id, name: `${c.name} (Pelanggan)`, type: 'customer' as const })),
+        ...masterOwners.map((o) => ({ id: o.id, name: `${o.fullName} (Pemilik / Kasbon)`, type: 'investor' as const })),
+      ];
     }
-    if (txKind === 'purchase' || txKind === 'expense') {
+    if (txKind === 'capital_in' || txKind === 'capital_return' || txKind === 'cash_advance') {
+      return [
+        ...masterOwners.map((o) => ({ id: o.id, name: `${o.fullName} (Pemilik)`, type: 'investor' as const })),
+        ...investors
+          .filter((i) => i.status === 'active')
+          .map((i) => ({ id: i.id, name: `${i.name} (Investor)`, type: 'investor' as const })),
+      ];
+    }
+    if (txKind === 'debt_payment' || txKind === 'capex' || txKind === 'opex' || txKind === 'purchase' || txKind === 'expense') {
       return suppliers
         .filter((s) => s.active !== false)
         .map((s) => ({ id: s.id, name: s.name, type: 'vendor' as const }));
@@ -287,8 +325,9 @@ export function StructuredTransactionForm({
     return [
       ...customers.filter((c) => c.active !== false).map((c) => ({ id: c.id, name: `${c.name} (Pelanggan)`, type: 'customer' as const })),
       ...suppliers.filter((s) => s.active !== false).map((s) => ({ id: s.id, name: `${s.name} (Vendor)`, type: 'vendor' as const })),
+      ...masterOwners.map((o) => ({ id: o.id, name: `${o.fullName} (Pemilik)`, type: 'investor' as const })),
     ];
-  }, [txKind, customers, suppliers, investors]);
+  }, [txKind, customers, suppliers, investors, masterOwners]);
 
   const saleSchemes = useMemo(
     () => extractMasterSaleSchemes(masterItems).filter((s) => s.active),
@@ -444,11 +483,21 @@ export function StructuredTransactionForm({
           txNumber,
           date: txDate,
           txKind,
+          txTypeId: activeTxTypeCfg.id,
+          txTypeCode: activeTxTypeCfg.code,
           category,
-          subcategory: activeTxTypeCfg?.label || txKind,
+          subcategory: activeTxTypeCfg.label || txKind,
           ownerUid,
           ownerName,
-          partyType: partyObj?.type || (txKind === 'sale' ? 'customer' : txKind === 'purchase' ? 'vendor' : 'other'),
+          partyType:
+            partyObj?.type ||
+            (txKind === 'sale' || txKind === 'receivable_collection'
+              ? 'customer'
+              : txKind === 'capital_in' || txKind === 'capital_return' || txKind === 'cash_advance'
+                ? 'investor'
+                : txKind === 'debt_payment' || txKind === 'capex' || txKind === 'opex' || txKind === 'purchase'
+                  ? 'vendor'
+                  : 'other'),
           partyId,
           partyName: partyName.trim(),
           description: description.trim(),
@@ -521,7 +570,7 @@ export function StructuredTransactionForm({
 
   const handleQuickAddParty = async () => {
     if (!newPartyName.trim() || !canWrite) return;
-    const isCust = txKind === 'sale' || txKind === 'income';
+    const isCust = txKind === 'sale' || txKind === 'income' || txKind === 'receivable_collection';
     const subCol = isCust ? 'customers' : 'suppliers';
     const docId = await createTenantDoc(
       tenantId,
@@ -602,14 +651,19 @@ export function StructuredTransactionForm({
               }}
               options={masterTxTypes.map((t) => ({
                 value: t.id,
-                label: t.name,
-                meta: t.code,
+                label: `${t.code} — ${t.name}`,
+                meta: t.group,
                 active: t.active,
               }))}
               placeholder="Pilih jenis transaksi..."
-              searchPlaceholder="Cari jenis transaksi..."
+              searchPlaceholder="Cari kode / jenis transaksi..."
               ariaLabel="Jenis Transaksi"
             />
+            {activeTxTypeCfg.description && (
+              <p className="text-[10.5px] text-[#5B6D62] dark:text-[#96AEA0] mt-1">
+                {activeTxTypeCfg.group} · {activeTxTypeCfg.description}
+              </p>
+            )}
           </div>
           <div>
             <div className="flex items-center justify-between mb-1">

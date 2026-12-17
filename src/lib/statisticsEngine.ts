@@ -10,7 +10,14 @@ import type {
   SaleRecord,
   TransactionRecord,
 } from '../types/farmo';
-import { inferTransactionKind, isTransactionPosted } from './accountingConfig';
+import {
+  inferTransactionKind,
+  isCapexTx,
+  isCashInTx,
+  isOpexTx,
+  isRevenueTx,
+  isTransactionPosted,
+} from './accountingConfig';
 import { isDateInRange, type ResolvedPeriodRange } from './periodFilterEngine';
 
 // ---------------------------------------------------------------------------
@@ -296,13 +303,14 @@ export function computeMonthlyTrends(params: {
     if (!row) continue;
     const k = inferTransactionKind(t);
     const amt = Number(t.amount || 0);
-    if ((k === 'income' || k === 'sale') && !t.migratedFromLegacy) {
+    if (isRevenueTx(t) && !t.migratedFromLegacy) {
       if (t.category !== 'Penjualan Jamur' || k === 'sale') row.revenue += amt;
-    } else if (k === 'expense' || k === 'purchase') {
+    } else if (isCapexTx(t)) {
       row.expenses += amt;
-      const cat = (t.category || '').toLowerCase();
-      if (cat.includes('capex') || cat.includes('aset')) row.capex += amt;
-      else row.opex += amt;
+      row.capex += amt;
+    } else if (isOpexTx(t)) {
+      row.expenses += amt;
+      row.opex += amt;
     }
   }
 
@@ -738,10 +746,9 @@ export function computeCorrelationAnalytics(params: {
     const k = inferTransactionKind(t);
     const amt = Number(t.amount || 0);
     const row = getDay(t.date);
-    if (k === 'expense' || k === 'purchase') {
-      const cat = (t.category || '').toLowerCase();
-      if (!cat.includes('capex') && !cat.includes('aset')) row.opex += amt;
-    } else if ((k === 'income' || k === 'sale') && !t.migratedFromLegacy) {
+    if (isOpexTx(t)) {
+      row.opex += amt;
+    } else if (isRevenueTx(t) && !t.migratedFromLegacy) {
       if (t.category !== 'Penjualan Jamur' || k === 'sale') row.revenue += amt;
     }
   }
@@ -919,24 +926,19 @@ export function computeFinanceProductivityAnalytics(params: {
   const revenueFromTx = postedTx
     .filter((t) => {
       const k = inferTransactionKind(t);
-      return (k === 'income' || k === 'sale') && !t.migratedFromLegacy && (t.category !== 'Penjualan Jamur' || k === 'sale');
+      return isRevenueTx(t) && !t.migratedFromLegacy && (t.category !== 'Penjualan Jamur' || k === 'sale');
     })
     .reduce((s, t) => s + Number(t.amount || 0), 0);
   const totalRevenue = revenueFromSales + revenueFromTx;
 
-  const expenseTxs = postedTx.filter((t) => {
-    const k = inferTransactionKind(t);
-    return k === 'expense' || k === 'purchase';
-  });
-  const totalCapex = expenseTxs
-    .filter((t) => (t.category || '').toLowerCase().includes('capex') || (t.category || '').toLowerCase().includes('aset'))
+  const totalCapex = postedTx
+    .filter((t) => isCapexTx(t))
     .reduce((s, t) => s + Number(t.amount || 0), 0);
-  const totalOpex = expenseTxs
-    .filter((t) => !(t.category || '').toLowerCase().includes('capex') && !(t.category || '').toLowerCase().includes('aset'))
-    .reduce((s, t) => s + Number(t.amount || 0), 0);
+  const opexTxs = postedTx.filter((t) => isOpexTx(t));
+  const totalOpex = opexTxs.reduce((s, t) => s + Number(t.amount || 0), 0);
 
   const payrollTotal = winPayroll.reduce((s, p) => s + Number(p.netPay || 0), 0);
-  const payrollInTx = expenseTxs
+  const payrollInTx = opexTxs
     .filter((t) => (t.category || '').toLowerCase().includes('upah') || (t.category || '').toLowerCase().includes('gaji'))
     .reduce((s, t) => s + Number(t.amount || 0), 0);
   const unbookedPayroll = Math.max(0, payrollTotal - payrollInTx);
@@ -1100,8 +1102,7 @@ export function buildCustomChartSeries(params: {
             : groupBy === 'customer'
               ? t.partyName || t.relatedParty || 'Umum'
               : t.date;
-      const k = inferTransactionKind(t);
-      const isIn = k === 'income' || k === 'sale' || k === 'capital_in';
+      const isIn = isCashInTx(t);
       const v1 =
         metricKey === 'income'
           ? isIn

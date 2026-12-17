@@ -74,7 +74,7 @@ import { StatistikChartStudio } from './StatistikChartStudio';
 import { KpiDrilldownModal, type KpiDrilldownData } from '../dashboard/KpiDrilldownModal';
 import { DeleteConfirmationModal } from '../shared/DeleteConfirmationModal';
 import { buildBaglogSummaryRows } from '../../services/kpiService';
-import { inferTransactionKind, isTransactionPosted } from '../../lib/accountingConfig';
+import { isCashInTx, isOpexTx, isTransactionPosted } from '../../lib/accountingConfig';
 
 interface StatistikViewProps {
   tenant: Tenant;
@@ -457,11 +457,7 @@ export function StatistikView({
             { label: 'Realisasi OPEX Periode', value: formatIdr(getCardVal('total_opex')), isTotal: true },
           ],
           rows: postedTx
-            .filter((t) => {
-              const k = inferTransactionKind(t);
-              const c = (t.category || '').toLowerCase();
-              return (k === 'expense' || k === 'purchase') && !c.includes('capex') && !c.includes('aset');
-            })
+            .filter((t) => isOpexTx(t))
             .map((t) => ({
               id: t.id,
               date: t.date,
@@ -512,8 +508,7 @@ export function StatistikView({
             { label: 'Saldo Kas Terhitung', value: formatIdr(getCardVal('saldo_kas')), isTotal: true },
           ],
           rows: postedTx.map((t) => {
-            const k = inferTransactionKind(t);
-            const isIn = k === 'income' || k === 'sale' || k === 'capital_in';
+            const isIn = isCashInTx(t);
             const paid = typeof t.paidAmount === 'number' ? t.paidAmount : t.paymentStatus === 'unpaid' ? 0 : t.amount;
             return {
               id: t.id,

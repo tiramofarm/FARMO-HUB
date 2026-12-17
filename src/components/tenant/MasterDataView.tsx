@@ -169,14 +169,26 @@ const SUB_META: Record<MasterDataSubId, SubMeta> = {
 };
 
 const ALL_TX_KINDS: Array<{ value: TransactionKind; label: string }> = [
-  { value: 'sale', label: 'Penjualan' },
-  { value: 'income', label: 'Pemasukan Lainnya' },
-  { value: 'purchase', label: 'Pembelian / Pengadaan' },
-  { value: 'expense', label: 'Pengeluaran Operasional' },
-  { value: 'capital_in', label: 'Setoran Modal' },
-  { value: 'capital_return', label: 'Pengembalian Modal / Bagi Hasil' },
-  { value: 'transfer', label: 'Transfer Antar Akun' },
-  { value: 'adjustment', label: 'Penyesuaian' },
+  { value: 'debt_payment', label: 'Pembayaran Utang (UTG)' },
+  { value: 'cash_advance', label: 'Pemberian Kasbon (KSB)' },
+  { value: 'capital_in', label: 'Penerimaan Modal (MDL)' },
+  { value: 'receivable_collection', label: 'Penerimaan Piutang (PTG)' },
+  { value: 'capex', label: 'Pengeluaran CAPEX (CPX)' },
+  { value: 'opex', label: 'Pengeluaran OPEX (OPX)' },
+  { value: 'capital_return', label: 'Pengembalian Modal (PMD)' },
+  { value: 'sale', label: 'Penjualan (PJL)' },
+  { value: 'adjustment', label: 'Penyesuaian Rekonsiliasi (REK)' },
+];
+
+const TX_TYPE_GROUP_OPTIONS = [
+  'Pengeluaran',
+  'Piutang / Kasbon',
+  'Modal',
+  'Penerimaan',
+  'CAPEX',
+  'OPEX',
+  'Pendapatan',
+  'Penyesuaian',
 ];
 
 const MASTER_SORT_OPTIONS: SortOption[] = [
@@ -314,7 +326,7 @@ export function MasterDataView({
           active: r.active,
           isSystemDefault: !masterDocIds.has(r.id),
           raw: r,
-          searchText: `${r.code} ${r.name} ${r.group} ${r.kind} ${r.debitAccountCode} ${r.creditAccountCode}`.toLowerCase(),
+          searchText: `${r.code} ${r.name} ${r.description || ''} ${r.group} ${r.kind} ${r.debitAccountCode} ${r.creditAccountCode}`.toLowerCase(),
         }));
       case 'kategori':
         return categories.map((r) => ({
@@ -543,7 +555,7 @@ export function MasterDataView({
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ tenantId: tenant.tenantId, ...body }),
     });
-    const json = (await resp.json()) as { error?: string; refCount?: number };
+    const json = (await resp.json()) as { error?: string; refCount?: number; archived?: boolean; message?: string };
     if (!resp.ok) {
       throw new Error(json.error || `Gagal memproses ${endpoint}.`);
     }
@@ -715,18 +727,19 @@ export function MasterDataView({
       init = {
         code: '',
         name: '',
-        group: 'Pengeluaran',
-        kind: 'expense',
+        description: '',
+        group: 'OPEX',
+        kind: 'opex',
         affectsCash: true,
         affectsPnl: true,
         affectsAsset: false,
         affectsLiability: false,
         affectsEquity: false,
         debitAccountCode: '5201',
-        debitAccountName: 'Beban Operasional',
+        debitAccountName: 'Beban Operasional (OPEX)',
         creditAccountCode: '1101',
-        creditAccountName: 'Kas Operasional',
-        requiresDescription: false,
+        creditAccountName: 'Kas / Bank Usaha',
+        requiresDescription: true,
         requiresParty: false,
         active: true,
       };
@@ -735,7 +748,7 @@ export function MasterDataView({
         code: '',
         name: '',
         parentCategory: 'Operasional',
-        applicableKind: 'expense',
+        applicableKind: 'opex',
         accountCode: '5201',
         accountName: '',
         active: true,
@@ -872,13 +885,16 @@ export function MasterDataView({
   const buildUpsertPayload = (targetEditingId: string | null): Record<string, unknown> => {
     if (activeSubTab === 'jenis_transaksi') {
       return {
-        code: String(formState.code || '').trim(),
+        code: String(formState.code || '').trim().toUpperCase(),
         name: String(formState.name || '').trim(),
-        subType: String(formState.kind || 'expense'),
+        subType: String(formState.kind || 'opex'),
         active: formState.active !== false,
         metaObj: {
-          group: formState.group || 'Pengeluaran',
-          kind: formState.kind || 'expense',
+          code: String(formState.code || '').trim().toUpperCase(),
+          name: String(formState.name || '').trim(),
+          description: String(formState.description || '').trim(),
+          group: formState.group || 'OPEX',
+          kind: formState.kind || 'opex',
           affectsCash: Boolean(formState.affectsCash),
           affectsPnl: Boolean(formState.affectsPnl),
           affectsAsset: Boolean(formState.affectsAsset),
@@ -1231,13 +1247,34 @@ export function MasterDataView({
 
     if (activeSubTab === 'jenis_transaksi') {
       const r = row.raw as MasterTxTypeRecord;
+      refLookup = r.code;
       fields.push(
-        { label: 'Grup Akuntansi', value: r.group },
+        { label: 'Kode Transaksi', value: r.code },
+        { label: 'Klasifikasi Fungsional', value: r.group },
+        { label: 'Penjelasan Singkat', value: r.description || '-' },
         { label: 'Kind Sistem', value: r.kind },
         { label: 'Akun Debit', value: `${r.debitAccountCode} — ${r.debitAccountName}` },
         { label: 'Akun Kredit', value: `${r.creditAccountCode} — ${r.creditAccountName}` },
-        { label: 'Dampak Kas / Laba Rugi', value: `${r.affectsCash ? 'Kas' : 'Non-Kas'} · ${r.affectsPnl ? 'Masuk L/R' : 'Neraca/Netral'}` },
+        {
+          label: 'Dampak Akuntansi',
+          value: [
+            r.affectsCash ? 'Kas' : 'Non-Kas',
+            r.affectsPnl ? 'Masuk L/R' : 'Neraca / Arus Kas',
+            r.affectsEquity ? 'Ekuitas / Modal' : null,
+            r.affectsAsset ? 'Aset / Piutang' : null,
+            r.affectsLiability ? 'Utang / Kewajiban' : null,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        },
       );
+      for (const h of r.history || []) {
+        history.push({
+          date: h.changedAt.slice(0, 10),
+          by: h.changedBy,
+          summary: `${h.oldValue} → ${h.newValue}`,
+        });
+      }
     } else if (activeSubTab === 'kategori') {
       const r = row.raw as MasterCategoryRecord;
       fields.push(
@@ -1390,16 +1427,21 @@ export function MasterDataView({
       purchaseOrders,
       profitSharing,
     });
-    if (refCount > 0) {
+    // For non-jenis_transaksi master entities, preserve strict conflict dialog before soft deactivation
+    if (activeSubTab !== 'jenis_transaksi' && refCount > 0) {
       throw new CrudDependencyConflictError(
         `"${deleteTarget.name}" masih dirujuk oleh ${refCount} catatan transaksi/operasional. Penghapusan permanen ditolak agar histori laporan keuangan tetap valid — gunakan tombol Nonaktifkan Data.`,
         canEdit && deleteTarget.row.active,
       );
     }
 
-    const toastId = showLoading(STANDARD_TOAST_MESSAGES.loading);
+    const toastId = showLoading(
+      activeSubTab === 'jenis_transaksi' && refCount > 0
+        ? 'Mengarsipkan jenis transaksi (transaksi historis tetap aman)...'
+        : STANDARD_TOAST_MESSAGES.loading,
+    );
     try {
-      await callMasterApi('delete', {
+      const result = await callMasterApi('delete', {
         entityType: activeSubTab,
         docId: deleteTarget.id,
       });
@@ -1409,13 +1451,20 @@ export function MasterDataView({
         setDetailEditMode(false);
       }
       setDeleteTarget(null);
-      resolveToast(toastId, `"${deleteTarget.name}" berhasil dihapus permanen.`, 'success');
+      resolveToast(
+        toastId,
+        result.message ||
+          (result.archived
+            ? `"${deleteTarget.name}" diarsipkan dengan aman (histori transaksi tetap terjaga).`
+            : `"${deleteTarget.name}" berhasil dihapus.`),
+        'success',
+      );
       await onRefresh();
     } catch (err) {
       haptic('error');
       const msg = err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error;
       resolveToast(toastId, msg, 'error');
-      if (msg.toLowerCase().includes('dirujuk') || msg.toLowerCase().includes('referensi')) {
+      if (activeSubTab !== 'jenis_transaksi' && (msg.toLowerCase().includes('dirujuk') || msg.toLowerCase().includes('referensi'))) {
         throw new CrudDependencyConflictError(msg, canEdit && deleteTarget.row.active);
       }
       throw err;
@@ -1473,27 +1522,31 @@ export function MasterDataView({
         <>
           <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="block font-medium mb-1">Kode *</label>
-              <input required value={String(formState.code || '')} onChange={(e) => setFormState((s) => ({ ...s, code: e.target.value.toUpperCase() }))} placeholder="Mis. OPEX-LISTRIK" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+              <label className="block font-medium mb-1">Kode Unik *</label>
+              <input required value={String(formState.code || '')} onChange={(e) => setFormState((s) => ({ ...s, code: e.target.value.toUpperCase().replace(/\s+/g, '') }))} placeholder="Mis. UTG, KSB, OPX" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
             </div>
             <div>
-              <label className="block font-medium mb-1">Nama Jenis *</label>
-              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Mis. Beban Utilitas" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+              <label className="block font-medium mb-1">Nama Jenis Transaksi *</label>
+              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Mis. Pengeluaran OPEX" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
             </div>
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Penjelasan Singkat *</label>
+            <input required value={String(formState.description || '')} onChange={(e) => setFormState((s) => ({ ...s, description: e.target.value }))} placeholder="Mis. Biaya operasional (baglog, upah, perawatan)" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
           </div>
           <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="block font-medium mb-1">Grup Akuntansi</label>
+              <label className="block font-medium mb-1">Klasifikasi Fungsional</label>
               <SearchableDropdown
-                value={String(formState.group || 'Pengeluaran')}
+                value={String(formState.group || 'OPEX')}
                 onChange={(val) => setFormState((s) => ({ ...s, group: val }))}
-                options={['Pendapatan', 'Pengeluaran', 'Modal', 'Transfer', 'Penyesuaian'].map((g) => ({ value: g, label: g }))}
+                options={TX_TYPE_GROUP_OPTIONS.map((g) => ({ value: g, label: g }))}
               />
             </div>
             <div>
               <label className="block font-medium mb-1">Jenis Posting Sistem</label>
               <SearchableDropdown
-                value={String(formState.kind || 'expense')}
+                value={String(formState.kind || 'opex')}
                 onChange={(val) => setFormState((s) => ({ ...s, kind: val }))}
                 options={ALL_TX_KINDS.map((k) => ({ value: k.value, label: k.label }))}
               />
@@ -1520,6 +1573,8 @@ export function MasterDataView({
               ['affectsCash', 'Mempengaruhi Kas'],
               ['affectsPnl', 'Masuk Laba Rugi'],
               ['affectsAsset', 'Mempengaruhi Aset'],
+              ['affectsLiability', 'Mempengaruhi Utang'],
+              ['affectsEquity', 'Mempengaruhi Modal'],
               ['requiresDescription', 'Wajib Deskripsi'],
               ['requiresParty', 'Wajib Pihak Terkait'],
               ['active', 'Status Aktif'],
@@ -2546,7 +2601,15 @@ export function MasterDataView({
                     if (activeSubTab === 'jenis_transaksi') {
                       const r = row.raw as MasterTxTypeRecord;
                       detailLine = `${r.group} · D:${r.debitAccountCode} / K:${r.creditAccountCode}`;
-                      metricText = r.affectsPnl ? 'Masuk L/R' : 'Neraca';
+                      metricText = r.affectsPnl
+                        ? 'Masuk L/R'
+                        : r.kind === 'capex'
+                          ? 'CAPEX / Aset'
+                          : r.affectsEquity
+                            ? 'Modal / Ekuitas'
+                            : r.kind === 'adjustment'
+                              ? 'Rekonsiliasi'
+                              : 'Neraca / Kas';
                     } else if (activeSubTab === 'kategori') {
                       const r = row.raw as MasterCategoryRecord;
                       detailLine = `${r.parentCategory} · COA ${r.accountCode}`;
@@ -2622,8 +2685,13 @@ export function MasterDataView({
                         <td className="py-2.5 pr-3 font-mono font-semibold text-[#0C3B2E] dark:text-[#86C390]">
                           {row.code}
                         </td>
-                        <td className="py-2.5 pr-3 font-semibold text-[#111C17] dark:text-[#EDF3EF]">
-                          {row.name}
+                        <td className="py-2.5 pr-3">
+                          <div className="font-semibold text-[#111C17] dark:text-[#EDF3EF]">{row.name}</div>
+                          {activeSubTab === 'jenis_transaksi' && (row.raw as MasterTxTypeRecord).description && (
+                            <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0] mt-0.5">
+                              {(row.raw as MasterTxTypeRecord).description}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 pr-3 text-[#5B6D62] dark:text-[#96AEA0] max-w-xs truncate">
                           {detailLine}
@@ -2716,7 +2784,8 @@ export function MasterDataView({
         editMode={detailEditMode}
         canEdit={canEdit}
         canToggle={canEdit}
-        canDelete={canDelete && Boolean(detailMeta && !detailMeta.row.isSystemDefault)}
+        canDelete={canDelete && Boolean(detailMeta && (activeSubTab === 'jenis_transaksi' || !detailMeta.row.isSystemDefault))}
+        deleteLabel="Hapus"
         hasChanges={hasUnsavedDetailEdit}
         saving={submitting}
         onEnterEdit={() => {
@@ -2737,7 +2806,8 @@ export function MasterDataView({
           setStatusToggleTarget(detailMeta.row);
         }}
         onRequestDelete={() => {
-          if (!detailMeta || !canDelete || detailMeta.row.isSystemDefault) return;
+          if (!detailMeta || !canDelete) return;
+          if (activeSubTab !== 'jenis_transaksi' && detailMeta.row.isSystemDefault) return;
           setDeleteTarget({
             id: detailMeta.row.id,
             name: detailMeta.row.name,
@@ -2874,14 +2944,39 @@ export function MasterDataView({
         }}
       />
 
-      {/* Delete Confirmation Modal with Referential Integrity Fallback */}
+      {/* Delete Confirmation Modal with Referential Integrity & Safe Archival */}
       <DeleteConfirmationModal
         open={Boolean(deleteTarget)}
-        itemLabel={deleteTarget ? `${deleteTarget.name} (${deleteTarget.row.code})` : undefined}
+        title={activeSubTab === 'jenis_transaksi' ? 'Konfirmasi Hapus Jenis Transaksi' : 'Konfirmasi Hapus Data'}
+        message={
+          activeSubTab === 'jenis_transaksi'
+            ? 'Apakah Anda yakin ingin menghapus jenis transaksi berikut?'
+            : 'Apakah Anda yakin ingin menghapus data ini?'
+        }
+        itemLabel={deleteTarget?.name}
+        itemCode={deleteTarget?.row.code}
+        confirmLabel="Ya, Hapus"
+        infoNote={
+          activeSubTab === 'jenis_transaksi' && deleteTarget
+            ? (() => {
+                const refs = countMasterEntityReferences(deleteTarget.refType, deleteTarget.id, deleteTarget.refLookup, {
+                  transactions,
+                  sales,
+                  production,
+                  payroll,
+                  purchaseOrders,
+                  profitSharing,
+                });
+                return refs > 0
+                  ? `Jenis transaksi ini telah digunakan pada ${refs} transaksi historis. Sistem akan melakukan arsip aman (Soft Delete): transaksi & jurnal lama tetap utuh, namun jenis ini tidak akan muncul lagi pada input transaksi baru. Tindakan dicatat ke Activity Log.`
+                  : 'Jenis transaksi ini belum pernah digunakan pada transaksi. Penghapusan akan menyembunyikan/menghapusnya dari daftar aktif dan dicatat ke Activity Log.';
+              })()
+            : undefined
+        }
         onCancel={() => setDeleteTarget(null)}
         onConfirmDelete={handleConfirmDelete}
         onConfirmSoftDeactivate={
-          canEdit && deleteTarget?.row.active
+          activeSubTab !== 'jenis_transaksi' && canEdit && deleteTarget?.row.active
             ? async () => {
                 if (!deleteTarget) return;
                 await handleToggleActive(deleteTarget.row);

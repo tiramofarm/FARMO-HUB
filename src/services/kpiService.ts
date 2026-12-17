@@ -9,8 +9,20 @@ import type {
   TransactionRecord,
 } from '../types/farmo';
 import type { DashboardCardMetric } from '../lib/financialEngine';
-import { inferTransactionKind, isTransactionPosted } from '../lib/accountingConfig';
-import { computeAssetDepreciationAndBookValue, extractMasterOwners } from '../lib/masterDataEngine';
+import {
+  inferTransactionKind,
+  isCapexTx,
+  isCashInTx,
+  isOpexTx,
+  isRevenueTx,
+  isTransactionPosted,
+  resolveTxTypeDisplay,
+} from '../lib/accountingConfig';
+import {
+  computeAssetDepreciationAndBookValue,
+  extractMasterOwners,
+  extractMasterTxTypes,
+} from '../lib/masterDataEngine';
 import { formatIdr, formatKg } from '../lib/formatters';
 import { isDateInRange, type ResolvedPeriodRange } from '../lib/periodFilterEngine';
 import type { KpiBreakdownRow, KpiDetailRow, KpiDrilldownData } from '../components/dashboard/KpiDrilldownModal';
@@ -48,6 +60,7 @@ export function buildDashboardCardDrilldown(params: {
   const winProd = production.filter((p) => isDateInRange(p.date, startDate, endDate));
   const winPayroll = payroll.filter((p) => isDateInRange(p.date, startDate, endDate));
   const owners = extractMasterOwners(masterItems);
+  const allTxTypes = extractMasterTxTypes(masterItems, { includeArchived: true });
 
   let formulaNote = '';
   let rows: KpiDetailRow[] = [];
@@ -72,21 +85,24 @@ export function buildDashboardCardDrilldown(params: {
         .filter((t) => {
           const k = inferTransactionKind(t);
           return (
-            (k === 'income' || k === 'sale') &&
+            isRevenueTx(t) &&
             !t.migratedFromLegacy &&
             (t.category !== 'Penjualan Jamur' || k === 'sale')
           );
         })
-        .map((t) => ({
-          id: `tx_${t.id}`,
-          date: t.date,
-          ref: t.txNumber || t.id.slice(-6),
-          title: `${t.category} · ${t.partyName || t.relatedParty || '-'}`,
-          subtitle: t.description || 'Transaksi pemasukan',
-          amount: t.amount,
-          amountLabel: formatIdr(t.amount),
-          badge: t.paymentStatus || 'paid',
-        }));
+        .map((t) => {
+          const txDisp = resolveTxTypeDisplay(t, allTxTypes);
+          return {
+            id: `tx_${t.id}`,
+            date: t.date,
+            ref: t.txNumber || t.id.slice(-6),
+            title: `[${txDisp.code}] ${t.category} · ${t.partyName || t.relatedParty || '-'}`,
+            subtitle: t.description || txDisp.name,
+            amount: t.amount,
+            amountLabel: formatIdr(t.amount),
+            badge: t.paymentStatus || 'paid',
+          };
+        });
       rows = [...saleRows, ...txRows];
       break;
     }
@@ -95,20 +111,20 @@ export function buildDashboardCardDrilldown(params: {
         'Total Pengeluaran = OPEX Periode + Belanja CAPEX Periode + Selisih Slip Upah yang belum dibukukan ke transaksi.';
       rows = [
         ...postedTx
-          .filter((t) => {
-            const k = inferTransactionKind(t);
-            return k === 'expense' || k === 'purchase';
-          })
-          .map((t) => ({
-            id: `tx_${t.id}`,
-            date: t.date,
-            ref: t.txNumber || t.id.slice(-6),
-            title: `${t.category} · ${t.partyName || t.relatedParty || '-'}`,
-            subtitle: t.description || '-',
-            amount: t.amount,
-            amountLabel: formatIdr(t.amount),
-            badge: t.paymentStatus || 'paid',
-          })),
+          .filter((t) => isOpexTx(t) || isCapexTx(t))
+          .map((t) => {
+            const txDisp = resolveTxTypeDisplay(t, allTxTypes);
+            return {
+              id: `tx_${t.id}`,
+              date: t.date,
+              ref: t.txNumber || t.id.slice(-6),
+              title: `[${txDisp.code}] ${t.category} · ${t.partyName || t.relatedParty || '-'}`,
+              subtitle: t.description || txDisp.name,
+              amount: t.amount,
+              amountLabel: formatIdr(t.amount),
+              badge: t.paymentStatus || 'paid',
+            };
+          }),
         ...winPayroll.map((p) => ({
           id: `pay_${p.id}`,
           date: p.date,
@@ -171,39 +187,40 @@ export function buildDashboardCardDrilldown(params: {
       formulaNote =
         'Laba/Rugi Bersih = Total Pendapatan - Total Beban Operasional (OPEX + Upah Belum Tercatat) - Penyusutan Aset Tetap Proporsional.';
       rows = postedTx
-        .filter((t) => {
-          const k = inferTransactionKind(t);
-          return k === 'income' || k === 'sale' || k === 'expense' || k === 'purchase';
-        })
-        .map((t) => ({
-          id: `pnl_${t.id}`,
-          date: t.date,
-          ref: t.txNumber || t.id.slice(-6),
-          title: `${t.type === 'income' ? '[+]' : '[-]'} ${t.category}`,
-          subtitle: t.description || t.partyName || '-',
-          amount: t.type === 'income' ? t.amount : -t.amount,
-          amountLabel: `${t.type === 'income' ? '+' : '-'}${formatIdr(t.amount)}`,
-          badge: t.txKind || t.type,
-        }));
+        .filter((t) => isRevenueTx(t) || isOpexTx(t))
+        .map((t) => {
+          const rev = isRevenueTx(t);
+          const txDisp = resolveTxTypeDisplay(t, allTxTypes);
+          return {
+            id: `pnl_${t.id}`,
+            date: t.date,
+            ref: t.txNumber || t.id.slice(-6),
+            title: `${rev ? '[+]' : '[-]'} [${txDisp.code}] ${t.category}`,
+            subtitle: t.description || t.partyName || '-',
+            amount: rev ? t.amount : -t.amount,
+            amountLabel: `${rev ? '+' : '-'}${formatIdr(t.amount)}`,
+            badge: txDisp.code,
+          };
+        });
       break;
     }
     case 'saldo_kas': {
       formulaNote =
         'Saldo Kas Riil = Saldo Kas Awal + Arus Kas Masuk Terbayar - Arus Kas Keluar Terbayar.';
       rows = postedTx.map((t) => {
-        const k = inferTransactionKind(t);
         const paid =
           typeof t.paidAmount === 'number'
             ? t.paidAmount
             : t.paymentStatus === 'unpaid'
               ? 0
               : t.amount;
-        const isIn = k === 'income' || k === 'sale' || k === 'capital_in';
+        const isIn = isCashInTx(t);
+        const txDisp = resolveTxTypeDisplay(t, allTxTypes);
         return {
           id: `kas_${t.id}`,
           date: t.date,
           ref: t.cashAccount || 'Kas Operasional',
-          title: `${t.txNumber || t.category} · ${t.paymentMethod}`,
+          title: `[${txDisp.code}] ${t.txNumber || t.category} · ${t.paymentMethod}`,
           subtitle: t.description || t.partyName || '-',
           amount: isIn ? paid : -paid,
           amountLabel: `${isIn ? '+' : '-'}${formatIdr(paid)}`,
@@ -259,28 +276,22 @@ export function buildDashboardCardDrilldown(params: {
     }
     case 'total_opex': {
       formulaNote =
-        'Total OPEX = Akumulasi Transaksi Pengeluaran & Pembelian Non-CAPEX dibandingkan dengan Anggaran OPEX terdaftar.';
+        'Total OPEX = Akumulasi Transaksi Pengeluaran OPEX (Non-CAPEX) dibandingkan dengan Anggaran OPEX terdaftar.';
       rows = postedTx
-        .filter((t) => {
-          const k = inferTransactionKind(t);
-          const c = (t.category || '').toLowerCase();
-          return (
-            (k === 'expense' || k === 'purchase') &&
-            !c.includes('capex') &&
-            !c.includes('aset') &&
-            !c.includes('infrastruktur')
-          );
-        })
-        .map((t) => ({
-          id: `opx_${t.id}`,
-          date: t.date,
-          ref: t.txNumber || t.id.slice(-6),
-          title: t.category,
-          subtitle: `${t.partyName || t.relatedParty || '-'} · ${t.description || '-'}`,
-          amount: t.amount,
-          amountLabel: formatIdr(t.amount),
-          badge: t.paymentStatus || 'paid',
-        }));
+        .filter((t) => isOpexTx(t))
+        .map((t) => {
+          const txDisp = resolveTxTypeDisplay(t, allTxTypes);
+          return {
+            id: `opx_${t.id}`,
+            date: t.date,
+            ref: t.txNumber || t.id.slice(-6),
+            title: `[${txDisp.code}] ${t.category}`,
+            subtitle: `${t.partyName || t.relatedParty || '-'} · ${t.description || '-'}`,
+            amount: t.amount,
+            amountLabel: formatIdr(t.amount),
+            badge: t.paymentStatus || 'paid',
+          };
+        });
       break;
     }
   }

@@ -3,13 +3,27 @@ import type {
   BaglogBatch,
   ClimateRecord,
   InvestorRecord,
+  JournalEntry,
   OpexBudget,
   PayrollRecord,
   ProductionRecord,
   ProfitSharingAllocation,
+  ProfitSharingCycle,
   SaleRecord,
   TransactionRecord,
 } from '../types/farmo';
+import {
+  inferTransactionKind,
+  isCapexTx,
+  isCashInTx,
+  isCashOutTx,
+  isOpexTx,
+  isPayableOriginTx,
+  isReceivableOriginTx,
+  isRevenueTx,
+  isTransactionPosted,
+} from './accountingConfig';
+import { isDateInRange, type ResolvedPeriodRange } from './periodFilterEngine';
 
 export interface FinancialSummary {
   salesRevenue: number;
@@ -73,20 +87,20 @@ export function computeFinancialSummary(params: {
     .filter((s) => s.channel === 'free_non_revenue')
     .reduce((sum, s) => sum + Number(s.total || 0), 0);
 
-  const otherIncome = transactions
-    .filter((t) => t.type === 'income' && t.category !== 'Penjualan Jamur' && t.status !== 'reversed')
+  const postedTxs = transactions.filter((t) => isTransactionPosted(t));
+
+  const otherIncome = postedTxs
+    .filter((t) => isRevenueTx(t) && (t.category !== 'Penjualan Jamur' || inferTransactionKind(t) === 'sale') && !t.migratedFromLegacy)
     .reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
   const totalRevenue = salesRevenue + otherIncome;
 
-  const expenseTxs = transactions.filter((t) => t.type === 'expense' && t.status !== 'reversed');
-  const totalCapexSpent = expenseTxs
-    .filter((t) => t.category.toLowerCase().includes('capex') || t.category.toLowerCase().includes('aset'))
+  const totalCapexSpent = postedTxs
+    .filter((t) => isCapexTx(t))
     .reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
-  const totalOpex = expenseTxs
-    .filter((t) => !t.category.toLowerCase().includes('capex') && !t.category.toLowerCase().includes('aset'))
-    .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+  const opexTxs = postedTxs.filter((t) => isOpexTx(t));
+  const totalOpex = opexTxs.reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
   const totalPayroll = payroll.reduce((sum, p) => sum + Number(p.netPay || 0), 0);
   const monthlyDepreciation = computeMonthlyDepreciation(assets);
@@ -97,8 +111,8 @@ export function computeFinancialSummary(params: {
     0
   );
 
-  // Avoid double counting: include payroll only if not already booked in expense transactions under Gaji/Upah
-  const payrollBookedInTx = expenseTxs
+  // Avoid double counting: include payroll only if not already booked in OPEX transactions under Gaji/Upah
+  const payrollBookedInTx = opexTxs
     .filter((t) => t.category.toLowerCase().includes('upah') || t.category.toLowerCase().includes('gaji'))
     .reduce((sum, t) => sum + Number(t.amount || 0), 0);
   const unbookedPayroll = Math.max(0, totalPayroll - payrollBookedInTx);
@@ -107,20 +121,41 @@ export function computeFinancialSummary(params: {
   const grossProfit = totalRevenue - operatingCosts;
   const netProfit = grossProfit - monthlyDepreciation;
 
+  const txPaidAmt = (t: TransactionRecord) =>
+    typeof t.paidAmount === 'number'
+      ? t.paidAmount
+      : t.paymentStatus === 'unpaid' || t.paymentStatus === 'overdue'
+        ? 0
+        : Number(t.amount || 0);
+
   const cashIn =
     sales
       .filter((s) => s.channel === 'tiramo_revenue' && s.paymentStatus === 'paid')
-      .reduce((sum, s) => sum + Number(s.total || 0), 0) + otherIncome;
-  const cashOut = totalOpex + totalCapexSpent + unbookedPayroll;
+      .reduce((sum, s) => sum + Number(s.total || 0), 0) +
+    postedTxs.filter((t) => isCashInTx(t)).reduce((sum, t) => sum + txPaidAmt(t), 0);
+  const cashOut =
+    postedTxs.filter((t) => isCashOutTx(t)).reduce((sum, t) => sum + txPaidAmt(t), 0) +
+    Math.max(
+      0,
+      payroll.filter((p) => p.status === 'paid').reduce((sum, p) => sum + Number(p.netPay || 0), 0) - payrollBookedInTx,
+    );
   const cashBalance = cashIn - cashOut;
 
-  const receivables = sales
-    .filter((s) => s.channel === 'tiramo_revenue' && s.paymentStatus === 'receivable')
-    .reduce((sum, s) => sum + Number(s.total || 0), 0);
+  const receivables =
+    sales
+      .filter((s) => s.channel === 'tiramo_revenue' && s.paymentStatus === 'receivable')
+      .reduce((sum, s) => sum + Number(s.total || 0), 0) +
+    postedTxs
+      .filter((t) => isReceivableOriginTx(t) && ['unpaid', 'partial', 'overdue'].includes(t.paymentStatus || 'paid'))
+      .reduce((sum, t) => sum + Number(t.remainingAmount ?? Math.max(0, Number(t.amount || 0) - Number(t.paidAmount || 0))), 0);
 
-  const payables = payroll
-    .filter((p) => p.status === 'pending')
-    .reduce((sum, p) => sum + Number(p.netPay || 0), 0);
+  const payables =
+    payroll
+      .filter((p) => p.status === 'pending')
+      .reduce((sum, p) => sum + Number(p.netPay || 0), 0) +
+    postedTxs
+      .filter((t) => isPayableOriginTx(t) && ['unpaid', 'partial', 'overdue'].includes(t.paymentStatus || 'paid'))
+      .reduce((sum, t) => sum + Number(t.remainingAmount ?? Math.max(0, Number(t.amount || 0) - Number(t.paidAmount || 0))), 0);
 
   const baglogCost = baglogs.reduce((sum, b) => sum + Number(b.totalCost || 0), 0);
   const costPool = operatingCosts + monthlyDepreciation + (totalOpex === 0 ? baglogCost : 0);
@@ -391,10 +426,6 @@ export function computeProductionForecast(params: {
 // Period-Aware Dashboard Metrics (10 Expandable Cards + Financial Statements)
 // ---------------------------------------------------------------------------
 
-import type { JournalEntry, ProfitSharingCycle } from '../types/farmo';
-import { inferTransactionKind, isTransactionPosted } from './accountingConfig';
-import { isDateInRange, type ResolvedPeriodRange } from './periodFilterEngine';
-
 export interface DashboardCardMetric {
   id:
     | 'total_omzet'
@@ -453,11 +484,6 @@ function fmtKgInline(n: number): string {
   return `${Number(n || 0).toLocaleString('id-ID', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg`;
 }
 
-function isCapexCategory(category: string): boolean {
-  const c = (category || '').toLowerCase();
-  return c.includes('capex') || c.includes('aset') || c.includes('infrastruktur');
-}
-
 function isPayrollCategory(category: string): boolean {
   const c = (category || '').toLowerCase();
   return c.includes('upah') || c.includes('gaji');
@@ -506,33 +532,24 @@ export function computeDashboardMetrics(params: {
       .filter((s) => s.paymentStatus === 'returned')
       .reduce((sum, s) => sum + Number(s.total || 0), 0);
 
-    const txSaleAndIncome = winTx.filter((t) => {
-      const k = inferTransactionKind(t);
-      return (k === 'income' || k === 'sale') && !t.migratedFromLegacy;
-    });
+    const txSaleAndIncome = winTx.filter((t) => isRevenueTx(t) && !t.migratedFromLegacy);
     const txRevenue = txSaleAndIncome
       .filter((t) => t.category !== 'Penjualan Jamur' || inferTransactionKind(t) === 'sale')
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
     const totalOmzet = salesRevenue + txRevenue;
 
-    const outTxs = winTx.filter((t) => {
-      const k = inferTransactionKind(t);
-      return k === 'expense' || k === 'purchase';
-    });
+    const capexTxs = winTx.filter((t) => isCapexTx(t));
+    const opexTxs = winTx.filter((t) => isOpexTx(t));
 
-    const capexFromTx = outTxs
-      .filter((t) => isCapexCategory(t.category))
-      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+    const capexFromTx = capexTxs.reduce((sum, t) => sum + Number(t.amount || 0), 0);
     const capexFromAssets = winAssets.reduce((sum, a) => sum + Number(a.acquisitionCost || 0), 0);
     const periodCapex = Math.max(capexFromTx, capexFromAssets);
 
-    const periodOpex = outTxs
-      .filter((t) => !isCapexCategory(t.category))
-      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+    const periodOpex = opexTxs.reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
     const periodPayrollTotal = winPayroll.reduce((sum, p) => sum + Number(p.netPay || 0), 0);
-    const payrollInTx = outTxs
+    const payrollInTx = opexTxs
       .filter((t) => isPayrollCategory(t.category))
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
     const unbookedPayroll = Math.max(0, periodPayrollTotal - payrollInTx);
@@ -542,7 +559,7 @@ export function computeDashboardMetrics(params: {
     const monthsFactor = Math.max(1 / 30, period.daysCount / 30);
     const periodDepreciation = computeMonthlyDepreciation(assets) * monthsFactor;
 
-    const cogsFromTx = outTxs
+    const cogsFromTx = opexTxs
       .filter((t) => {
         const c = (t.category || '').toLowerCase();
         return c.includes('baglog') || c.includes('bahan baku') || c.includes('kemasan');
@@ -555,20 +572,19 @@ export function computeDashboardMetrics(params: {
       .filter((s) => s.paymentStatus === 'paid')
       .reduce((sum, s) => sum + Number(s.total || 0), 0);
     const cashInTx = winTx
-      .filter((t) => {
-        const k = inferTransactionKind(t);
-        return k === 'income' || k === 'sale' || k === 'capital_in';
-      })
+      .filter((t) => isCashInTx(t))
       .reduce((sum, t) => {
         if (typeof t.paidAmount === 'number') return sum + t.paidAmount;
         if (t.paymentStatus === 'unpaid' || t.paymentStatus === 'overdue') return sum;
         return sum + Number(t.amount || 0);
       }, 0);
-    const cashOutTx = outTxs.reduce((sum, t) => {
-      if (typeof t.paidAmount === 'number') return sum + t.paidAmount;
-      if (t.paymentStatus === 'unpaid' || t.paymentStatus === 'overdue') return sum;
-      return sum + Number(t.amount || 0);
-    }, 0);
+    const cashOutTx = winTx
+      .filter((t) => isCashOutTx(t))
+      .reduce((sum, t) => {
+        if (typeof t.paidAmount === 'number') return sum + t.paidAmount;
+        if (t.paymentStatus === 'unpaid' || t.paymentStatus === 'overdue') return sum;
+        return sum + Number(t.amount || 0);
+      }, 0);
     const capitalReturnOut = winTx
       .filter((t) => inferTransactionKind(t) === 'capital_return')
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
@@ -577,7 +593,7 @@ export function computeDashboardMetrics(params: {
       .reduce((sum, p) => sum + Number(p.netPay || 0), 0);
     const unbookedPaidPayroll = Math.max(0, paidPayroll - payrollInTx);
     const cashIn = cashInSales + cashInTx;
-    const cashOut = cashOutTx + capitalReturnOut + unbookedPaidPayroll;
+    const cashOut = cashOutTx + unbookedPaidPayroll;
     const netCashFlow = cashIn - cashOut;
 
     const capIn = winTx
@@ -673,9 +689,12 @@ export function computeDashboardMetrics(params: {
     curr.salesRevenue -
     curr.winSales.filter((s) => s.channel === 'tiramo_revenue' && s.paymentStatus === 'receivable').reduce((x, s) => x + Number(s.total || 0), 0) +
     curr.winTx
-      .filter((t) => inferTransactionKind(t) === 'income' || inferTransactionKind(t) === 'sale')
+      .filter((t) => isRevenueTx(t) || inferTransactionKind(t) === 'receivable_collection')
       .reduce((x, t) => x + (typeof t.paidAmount === 'number' ? t.paidAmount : t.paymentStatus === 'unpaid' ? 0 : Number(t.amount || 0)), 0) -
     curr.periodOpex -
+    curr.winTx
+      .filter((t) => inferTransactionKind(t) === 'debt_payment' || inferTransactionKind(t) === 'cash_advance')
+      .reduce((x, t) => x + Number(t.paidAmount ?? t.amount ?? 0), 0) -
     Math.max(0, curr.winPayroll.filter((p) => p.status === 'paid').reduce((x, p) => x + Number(p.netPay || 0), 0) - curr.payrollInTx);
   const investingCash = -curr.periodCapex;
   const financingCash = curr.capIn - curr.capitalReturnOut;
@@ -685,11 +704,10 @@ export function computeDashboardMetrics(params: {
   for (const t of postedTx) {
     if (!isDateInRange(t.date, '1970-01-01', period.endDate)) continue;
     const acc = t.cashAccount || 'Kas Operasional';
-    const k = inferTransactionKind(t);
     const paid = typeof t.paidAmount === 'number' ? t.paidAmount : t.paymentStatus === 'unpaid' ? 0 : Number(t.amount || 0);
-    if (k === 'income' || k === 'sale' || k === 'capital_in') {
+    if (isCashInTx(t)) {
       cashAccountMap.set(acc, (cashAccountMap.get(acc) || 0) + paid);
-    } else if (k === 'expense' || k === 'purchase' || k === 'capital_return') {
+    } else if (isCashOutTx(t)) {
       cashAccountMap.set(acc, (cashAccountMap.get(acc) || 0) - paid);
     }
   }
@@ -743,15 +761,22 @@ export function computeDashboardMetrics(params: {
     const k = inferTransactionKind(t);
     const amt = Number(t.amount || 0);
     const paid = typeof t.paidAmount === 'number' ? t.paidAmount : t.paymentStatus === 'unpaid' ? 0 : amt;
-    if ((k === 'income' || k === 'sale') && !t.migratedFromLegacy) {
+    if (isRevenueTx(t) && !t.migratedFromLegacy) {
       if (t.category !== 'Penjualan Jamur' || k === 'sale') {
         row.omzet += amt;
         row.kasNet += paid;
       }
-    } else if (k === 'expense' || k === 'purchase') {
+    } else if (k === 'receivable_collection') {
+      row.kasNet += paid;
+    } else if (isCapexTx(t)) {
       row.pengeluaran += amt;
-      if (isCapexCategory(t.category)) row.capex += amt;
-      else row.opex += amt;
+      row.capex += amt;
+      row.kasNet -= paid;
+    } else if (isOpexTx(t)) {
+      row.pengeluaran += amt;
+      row.opex += amt;
+      row.kasNet -= paid;
+    } else if (k === 'debt_payment' || k === 'cash_advance') {
       row.kasNet -= paid;
     } else if (k === 'capital_in') {
       row.modalNet += amt;
@@ -1081,8 +1106,7 @@ export function computeReceivablesAndPayables(params: {
 
   const txReceivables = activeTx
     .filter((t) => {
-      const k = inferTransactionKind(t);
-      return (k === 'sale' || k === 'income') && (t.paymentStatus === 'unpaid' || t.paymentStatus === 'partial' || t.paymentStatus === 'overdue');
+      return isReceivableOriginTx(t) && (t.paymentStatus === 'unpaid' || t.paymentStatus === 'partial' || t.paymentStatus === 'overdue');
     })
     .map((t) => ({
       id: t.id,
@@ -1116,8 +1140,7 @@ export function computeReceivablesAndPayables(params: {
 
   const txPayables = activeTx
     .filter((t) => {
-      const k = inferTransactionKind(t);
-      return (k === 'purchase' || k === 'expense') && (t.paymentStatus === 'unpaid' || t.paymentStatus === 'partial' || t.paymentStatus === 'overdue');
+      return isPayableOriginTx(t) && (t.paymentStatus === 'unpaid' || t.paymentStatus === 'partial' || t.paymentStatus === 'overdue');
     })
     .map((t) => ({
       id: t.id,
