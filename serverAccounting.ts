@@ -8,7 +8,8 @@ import {
   FirestoreWrite,
   isTenantOperationalDoc,
   toFields,
-} from './serverFirestoreRest';
+} from './serverFirestoreRest.js';
+import { sendErrorResponse } from './serverErrorHandler.js';
 
 export interface AccountingRouterDeps {
   projectId: string;
@@ -703,7 +704,15 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         paymentStatus,
       });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal memproses transaksi.' });
+      sendErrorResponse(req, res, {
+        module: 'accounting:transactions',
+        operation: 'commit',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal menyimpan transaksi dan jurnal akuntansi.',
+      });
     }
   });
 
@@ -839,7 +848,15 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
 
       res.json({ ok: true, paidAmount: nextPaid, remainingAmount: nextRemaining, paymentStatus: nextPayStatus });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal mencatat pembayaran.' });
+      sendErrorResponse(req, res, {
+        module: 'accounting:transactions',
+        operation: 'payment',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal mencatat pembayaran transaksi.',
+      });
     }
   });
 
@@ -924,7 +941,15 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
 
       res.json({ ok: true, txId, revJournalId: revJrnId });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membatalkan transaksi.' });
+      sendErrorResponse(req, res, {
+        module: 'accounting:transactions',
+        operation: 'reverse',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal membatalkan (reversal) transaksi.',
+      });
     }
   });
 
@@ -1030,7 +1055,15 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         sampleIds: toMigrate.slice(0, 5).map((m) => m.id),
       });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menjalankan migrasi data.' });
+      sendErrorResponse(req, res, {
+        module: 'accounting:migration',
+        operation: 'migrate_legacy',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal menjalankan migrasi data transaksi.',
+      });
     }
   });
 

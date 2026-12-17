@@ -8,7 +8,8 @@ import {
   FirestoreWrite,
   runFirestoreQuery,
   toFields,
-} from './serverFirestoreRest';
+} from './serverFirestoreRest.js';
+import { sendErrorResponse } from './serverErrorHandler.js';
 
 export interface GovernanceRouterDeps {
   projectId: string;
@@ -264,7 +265,12 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         pendingCompanyName: result.pendingCompanyName || null,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memeriksa kelayakan registrasi tenant.' });
+      sendErrorResponse(req, res, {
+        module: 'governance:onboarding',
+        operation: 'registration_eligibility',
+        err,
+        fallbackMessage: 'Gagal memeriksa kelayakan registrasi tenant.',
+      });
     }
   });
 
@@ -497,7 +503,12 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         });
         return;
       }
-      res.status(500).json({ error: msg });
+      sendErrorResponse(req, res, {
+        module: 'governance:onboarding',
+        operation: 'register_tenant',
+        err,
+        fallbackMessage: 'Gagal mendaftarkan tenant baru.',
+      });
     }
   });
 
@@ -706,7 +717,12 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         },
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menyetujui permohonan tenant.' });
+      sendErrorResponse(req, res, {
+        module: 'governance:onboarding',
+        operation: 'approve_request',
+        err,
+        fallbackMessage: 'Gagal menyetujui permohonan tenant.',
+      });
     }
   });
 
@@ -777,7 +793,12 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
       await commitFirestoreWrites(deps.firestoreBase, admin.idToken, writes);
       res.json({ ok: true, requestId, status: 'rejected' });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menolak permohonan tenant.' });
+      sendErrorResponse(req, res, {
+        module: 'governance:onboarding',
+        operation: 'reject_request',
+        err,
+        fallbackMessage: 'Gagal menolak permohonan tenant.',
+      });
     }
   });
 
@@ -887,7 +908,15 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         },
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memperbarui data tenant.' });
+      sendErrorResponse(req, res, {
+        module: 'governance:tenants',
+        operation: 'update',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal memperbarui data tenant.',
+      });
     }
   });
 
@@ -985,7 +1014,15 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         },
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal mengubah status tenant.' });
+      sendErrorResponse(req, res, {
+        module: 'governance:tenants',
+        operation: (req.body as { action?: string })?.action === 'activate' ? 'activate' : 'deactivate',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal mengubah status tenant.',
+      });
     }
   });
 
@@ -1047,7 +1084,13 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         blockingReasons,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memeriksa dependensi tenant.' });
+      sendErrorResponse(req, res, {
+        module: 'governance:tenants',
+        operation: 'check_dependencies',
+        tenantId: req.params.tenantId || null,
+        err,
+        fallbackMessage: 'Gagal memeriksa dependensi tenant.',
+      });
     }
   });
 
@@ -1209,7 +1252,15 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         suspendedMemberships: suspendedCount,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menghapus tenant (soft delete).' });
+      sendErrorResponse(req, res, {
+        module: 'governance:tenants',
+        operation: 'delete',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal menghapus tenant (soft delete).',
+      });
     }
   });
 
@@ -1303,7 +1354,12 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         },
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menambahkan staf platform.' });
+      sendErrorResponse(req, res, {
+        module: 'governance:platform_users',
+        operation: 'create',
+        err,
+        fallbackMessage: 'Gagal menambahkan staf platform.',
+      });
     }
   });
 
@@ -1450,7 +1506,12 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         },
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memperbarui pengguna platform.' });
+      sendErrorResponse(req, res, {
+        module: 'governance:platform_users',
+        operation: 'update',
+        err,
+        fallbackMessage: 'Gagal memperbarui pengguna platform.',
+      });
     }
   });
 
@@ -1561,7 +1622,12 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         },
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal mengubah status pengguna platform.' });
+      sendErrorResponse(req, res, {
+        module: 'governance:platform_users',
+        operation: (req.body as { action?: string })?.action === 'activate' ? 'activate' : 'deactivate',
+        err,
+        fallbackMessage: 'Gagal mengubah status pengguna platform.',
+      });
     }
   });
 
@@ -1661,7 +1727,12 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         },
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menghapus pengguna platform.' });
+      sendErrorResponse(req, res, {
+        module: 'governance:platform_users',
+        operation: 'delete',
+        err,
+        fallbackMessage: 'Gagal menghapus pengguna platform.',
+      });
     }
   });
 

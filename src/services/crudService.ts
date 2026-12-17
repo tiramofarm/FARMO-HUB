@@ -1,4 +1,4 @@
-import { auth } from '../firebase';
+import { apiRequest, ApiRequestError } from './apiClient';
 
 export type CrudCollectionName =
   | 'production_records'
@@ -26,19 +26,14 @@ export type CrudCollectionName =
 
 export class CrudDependencyConflictError extends Error {
   canSoftDeactivate: boolean;
-  constructor(message: string, canSoftDeactivate: boolean) {
+  code = 'HAS_DEPENDENCIES';
+  requestId?: string;
+  constructor(message: string, canSoftDeactivate: boolean, requestId?: string) {
     super(message);
     this.name = 'CrudDependencyConflictError';
     this.canSoftDeactivate = canSoftDeactivate;
+    this.requestId = requestId;
   }
-}
-
-async function getBearerToken(): Promise<string> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('Sesi autentikasi tidak ditemukan. Silakan login kembali.');
-  }
-  return user.getIdToken();
 }
 
 export async function saveCrudRecord(params: {
@@ -48,37 +43,64 @@ export async function saveCrudRecord(params: {
   payload: Record<string, unknown>;
   idempotencyKey?: string;
 }): Promise<{ success: boolean; docId: string; mode: 'create' | 'edit' }> {
-  const token = await getBearerToken();
-  const res = await fetch('/api/crud/save', {
+  const data = await apiRequest<{
+    success?: boolean;
+    docId?: string;
+    mode?: 'create' | 'edit';
+  }>('/api/crud/save', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({
+    body: {
       tenantId: params.tenantId,
       collection: params.collection,
       docId: params.docId,
       payload: params.payload,
       idempotencyKey: params.idempotencyKey,
-    }),
+    },
+    fallbackErrorMessage: params.docId
+      ? 'Gagal memperbarui data di database.'
+      : 'Gagal menyimpan data baru ke database.',
   });
-
-  const data = (await res.json().catch(() => ({}))) as {
-    error?: string;
-    success?: boolean;
-    docId?: string;
-    mode?: 'create' | 'edit';
-  };
-
-  if (!res.ok) {
-    throw new Error(data.error || 'Terjadi kesalahan. Data tidak dapat diproses.');
-  }
 
   return {
     success: Boolean(data.success),
     docId: String(data.docId || params.docId || ''),
     mode: data.mode || (params.docId ? 'edit' : 'create'),
+  };
+}
+
+export async function toggleCrudRecordStatus(params: {
+  tenantId: string;
+  collection: CrudCollectionName;
+  docId: string;
+  active: boolean;
+  status?: string;
+  reason?: string;
+}): Promise<{ success: boolean; docId: string; active: boolean; status: string }> {
+  const data = await apiRequest<{
+    success?: boolean;
+    docId?: string;
+    active?: boolean;
+    status?: string;
+  }>('/api/crud/toggle-status', {
+    method: 'POST',
+    body: {
+      tenantId: params.tenantId,
+      collection: params.collection,
+      docId: params.docId,
+      active: params.active,
+      status: params.status,
+      reason: params.reason,
+    },
+    fallbackErrorMessage: params.active
+      ? 'Gagal mengaktifkan data di database.'
+      : 'Gagal menonaktifkan data di database.',
+  });
+
+  return {
+    success: Boolean(data.success),
+    docId: String(data.docId || params.docId),
+    active: typeof data.active === 'boolean' ? data.active : params.active,
+    status: String(data.status || (params.active ? 'active' : 'inactive')),
   };
 }
 
@@ -89,44 +111,39 @@ export async function deleteCrudRecord(params: {
   mode?: 'hard' | 'soft';
   reason?: string;
 }): Promise<{ success: boolean; docId: string; mode: 'hard' | 'soft' }> {
-  const token = await getBearerToken();
-  const res = await fetch('/api/crud/delete', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({
-      tenantId: params.tenantId,
-      collection: params.collection,
-      docId: params.docId,
-      mode: params.mode || 'hard',
-      reason: params.reason,
-    }),
-  });
+  try {
+    const data = await apiRequest<{
+      success?: boolean;
+      docId?: string;
+      mode?: 'hard' | 'soft';
+    }>('/api/crud/delete', {
+      method: 'POST',
+      body: {
+        tenantId: params.tenantId,
+        collection: params.collection,
+        docId: params.docId,
+        mode: params.mode || 'hard',
+        reason: params.reason,
+      },
+      fallbackErrorMessage:
+        params.mode === 'soft'
+          ? 'Gagal menonaktifkan data di database.'
+          : 'Gagal menghapus data dari database.',
+    });
 
-  const data = (await res.json().catch(() => ({}))) as {
-    error?: string;
-    code?: string;
-    canSoftDeactivate?: boolean;
-    success?: boolean;
-    docId?: string;
-    mode?: 'hard' | 'soft';
-  };
-
-  if (!res.ok) {
-    if (res.status === 409 && data.code === 'HAS_DEPENDENCIES') {
+    return {
+      success: Boolean(data.success),
+      docId: String(data.docId || params.docId),
+      mode: data.mode || params.mode || 'hard',
+    };
+  } catch (err) {
+    if (err instanceof ApiRequestError && err.status === 409 && err.code === 'HAS_DEPENDENCIES') {
       throw new CrudDependencyConflictError(
-        data.error || 'Data masih digunakan oleh catatan lain.',
-        Boolean(data.canSoftDeactivate),
+        err.message,
+        Boolean(err.details?.canSoftDeactivate),
+        err.requestId,
       );
     }
-    throw new Error(data.error || 'Terjadi kesalahan. Data tidak dapat dihapus.');
+    throw err;
   }
-
-  return {
-    success: Boolean(data.success),
-    docId: String(data.docId || params.docId),
-    mode: data.mode || params.mode || 'hard',
-  };
 }

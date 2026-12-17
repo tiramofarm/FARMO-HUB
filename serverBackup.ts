@@ -8,7 +8,8 @@ import {
   fetchFirestoreDoc,
   isTenantOperationalDoc,
   toFirestoreValue,
-} from './serverFirestoreRest';
+} from './serverFirestoreRest.js';
+import { getRequestId, logServerError, sanitizeErrorMessage } from './serverErrorHandler.js';
 
 export interface BackupRouterDeps {
   projectId: string;
@@ -18,6 +19,7 @@ export interface BackupRouterDeps {
 }
 
 export interface BackupAuthedRequest extends Request {
+  requestId?: string;
   authUser?: DecodedIdToken;
   idToken?: string;
 }
@@ -741,12 +743,27 @@ export function createBackupRouter(deps: BackupRouterDeps) {
     return token;
   }
 
-  function sendDriveError(res: Response, err: unknown, fallbackMsg: string) {
-    const e = err as Error & { statusCode?: number; code?: string };
-    const status = e.statusCode || 500;
+  function sendDriveError(res: Response, err: unknown, fallbackMsg: string, req?: BackupAuthedRequest) {
+    const e = err as Error & { statusCode?: number; httpStatus?: number; code?: string };
+    const status = e.statusCode || e.httpStatus || 500;
+    const requestId = req ? getRequestId(req) : `req_${Date.now().toString(36)}`;
+    const code = e.code || 'BACKUP_ERROR';
+    const safeMsg = sanitizeErrorMessage(e.message || fallbackMsg, 350);
+    logServerError({
+      module: 'backup:google_drive',
+      operation: req ? `${req.method} ${req.path}` : 'backup_operation',
+      userId: req?.authUser?.uid || null,
+      tenantId: typeof req?.body?.tenantId === 'string' ? String(req.body.tenantId) : null,
+      requestId,
+      httpStatus: status,
+      errorCode: code,
+      message: safeMsg,
+    });
     res.status(status).json({
-      code: e.code || 'BACKUP_ERROR',
-      error: e.message || fallbackMsg,
+      code,
+      httpStatus: status,
+      requestId,
+      error: safeMsg || fallbackMsg,
     });
   }
 

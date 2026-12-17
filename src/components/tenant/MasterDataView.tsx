@@ -8,7 +8,7 @@ import {
   Settings2,
 } from 'lucide-react';
 import type { MasterDataSubId } from '../../config/navigation';
-import { auth } from '../../firebase';
+import { callMasterDataEndpoint } from '../../services/masterDataService';
 import { useMotionSettings } from '../../context/MotionContext';
 import { formatIdr, formatKg, formatPct, todayIso } from '../../lib/formatters';
 import { safeNumber, sanitizeFirestorePayload } from '../../lib/firestoreSanitize';
@@ -547,19 +547,11 @@ export function MasterDataView({
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
   const pagedRows = filteredRows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
-  const callMasterApi = async (endpoint: 'upsert' | 'toggle-status' | 'delete' | 'profit-sharing-policy', body: Record<string, unknown>) => {
-    const token = await auth.currentUser?.getIdToken();
-    if (!token) throw new Error('Sesi autentikasi berakhir. Silakan muat ulang.');
-    const resp = await fetch(`/api/master-data/${endpoint}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ tenantId: tenant.tenantId, ...body }),
-    });
-    const json = (await resp.json()) as { error?: string; refCount?: number; archived?: boolean; message?: string };
-    if (!resp.ok) {
-      throw new Error(json.error || `Gagal memproses ${endpoint}.`);
-    }
-    return json;
+  const callMasterApi = async (
+    endpoint: 'upsert' | 'toggle-status' | 'delete' | 'profit-sharing-policy',
+    body: Record<string, unknown>,
+  ) => {
+    return callMasterDataEndpoint(tenant.tenantId, endpoint, body);
   };
 
   const buildEditFormState = (row: NormalizedRow): Record<string, unknown> => {

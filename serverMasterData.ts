@@ -8,7 +8,8 @@ import {
   FirestoreWrite,
   isTenantOperationalDoc,
   toFields,
-} from './serverFirestoreRest';
+} from './serverFirestoreRest.js';
+import { sendErrorResponse } from './serverErrorHandler.js';
 
 export interface MasterDataRouterDeps {
   projectId: string;
@@ -667,7 +668,15 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
       await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, writes);
       res.json({ success: true, docId, entityType, subCol: target.subCol });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan master data.' });
+      sendErrorResponse(req, res, {
+        module: `master_data:${String((req.body as { entityType?: string })?.entityType || 'unknown')}`,
+        operation: (req.body as { docId?: string })?.docId ? 'update' : 'create',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal menyimpan master data ke database.',
+      });
     }
   });
 
@@ -769,7 +778,15 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
 
       res.json({ success: true, active: nextActive });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memperbarui status master data.' });
+      sendErrorResponse(req, res, {
+        module: `master_data:${String((req.body as { entityType?: string })?.entityType || 'unknown')}`,
+        operation: (req.body as { active?: boolean })?.active ? 'activate' : 'deactivate',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal memperbarui status master data.',
+      });
     }
   });
 
@@ -1001,7 +1018,15 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
 
       res.json({ success: true });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menghapus master data.' });
+      sendErrorResponse(req, res, {
+        module: `master_data:${String((req.body as { entityType?: string })?.entityType || 'unknown')}`,
+        operation: 'delete',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal menghapus master data.',
+      });
     }
   });
 
@@ -1089,7 +1114,15 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
 
       res.json({ success: true });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan kebijakan profit sharing.' });
+      sendErrorResponse(req, res, {
+        module: 'master_data:profit_sharing_policy',
+        operation: 'update',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal menyimpan kebijakan profit sharing.',
+      });
     }
   });
 

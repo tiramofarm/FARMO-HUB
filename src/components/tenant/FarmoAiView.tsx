@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { motion } from 'motion/react';
 import { doc, increment, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { Bot, RefreshCw, Send, ShieldAlert } from 'lucide-react';
-import { auth, db } from '../../firebase';
+import { db } from '../../firebase';
+import { apiRequest } from '../../services/apiClient';
 import { getTransitionForMode } from '../../config/motion';
 import { useMotionSettings } from '../../context/MotionContext';
 import type { Tenant, TenantRole } from '../../types/farmo';
@@ -87,11 +88,6 @@ export function FarmoAiView({ tenant, role, onNotify }: Props) {
 
   const handleAnalyze = async (resetSession = false) => {
     if (!prompt.trim()) return;
-    const token = await auth.currentUser?.getIdToken();
-    if (!token) {
-      onNotify('Sesi login tidak ditemukan.', 'error');
-      return;
-    }
 
     const userMsg: AiMessage = {
       id: `u_${Date.now()}`,
@@ -106,27 +102,19 @@ export function FarmoAiView({ tenant, role, onNotify }: Props) {
     haptic('tap');
 
     try {
-      const resp = await fetch('/api/farmo-ai/analyze', {
+      const data = await apiRequest<{
+        answer?: string;
+        estimatedTokens?: number;
+      }>('/api/farmo-ai/analyze', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
+        body: {
           tenantId: tenant.tenantId,
           mode,
           prompt: prompt.trim(),
           resetSession,
-        }),
+        },
+        fallbackErrorMessage: 'Gagal menjalankan analisis FARMO AI.',
       });
-      const data = (await resp.json()) as {
-        answer?: string;
-        estimatedTokens?: number;
-        error?: string;
-      };
-      if (!resp.ok) {
-        throw new Error(data.error || 'Gagal menjalankan FARMO AI.');
-      }
 
       const aiMsg: AiMessage = {
         id: `a_${Date.now()}`,

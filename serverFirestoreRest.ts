@@ -106,6 +106,41 @@ export function toFields(obj: Record<string, unknown>): Record<string, Record<st
   return fields;
 }
 
+export class FirestoreRestError extends Error {
+  httpStatus: number;
+  firestoreStatus: string;
+  operation: string;
+  resourcePath: string;
+
+  constructor(params: {
+    operation: string;
+    resourcePath: string;
+    httpStatus: number;
+    rawBody: string;
+  }) {
+    let firestoreStatus = '';
+    let detailMessage = params.rawBody;
+    try {
+      const parsed = JSON.parse(params.rawBody) as {
+        error?: { status?: string; message?: string };
+      };
+      if (parsed?.error?.status) firestoreStatus = String(parsed.error.status);
+      if (parsed?.error?.message) detailMessage = String(parsed.error.message);
+    } catch {
+      // Raw non-JSON response
+    }
+    const cleanDetail = String(detailMessage || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+    super(
+      `Firestore ${params.operation} ${params.resourcePath} failed (${params.httpStatus}${firestoreStatus ? ` ${firestoreStatus}` : ''}): ${cleanDetail}`,
+    );
+    this.name = 'FirestoreRestError';
+    this.httpStatus = params.httpStatus;
+    this.firestoreStatus = firestoreStatus;
+    this.operation = params.operation;
+    this.resourcePath = params.resourcePath;
+  }
+}
+
 export async function fetchFirestoreDoc(
   firestoreBase: string,
   docPath: string,
@@ -117,7 +152,12 @@ export async function fetchFirestoreDoc(
   if (resp.status === 404) return null;
   if (!resp.ok) {
     const txt = await resp.text();
-    throw new Error(`Firestore GET ${docPath} (${resp.status}): ${txt}`);
+    throw new FirestoreRestError({
+      operation: 'GET',
+      resourcePath: docPath,
+      httpStatus: resp.status,
+      rawBody: txt,
+    });
   }
   return decodeFirestoreDoc(
     (await resp.json()) as { name?: string; fields?: Record<string, Record<string, unknown>> },
@@ -136,7 +176,12 @@ export async function fetchFirestoreCollection(
   if (resp.status === 403 || resp.status === 404) return [];
   if (!resp.ok) {
     const txt = await resp.text();
-    throw new Error(`Firestore LIST ${colPath} (${resp.status}): ${txt}`);
+    throw new FirestoreRestError({
+      operation: 'LIST',
+      resourcePath: colPath,
+      httpStatus: resp.status,
+      rawBody: txt,
+    });
   }
   const json = (await resp.json()) as {
     documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }>;
@@ -160,7 +205,12 @@ export async function fetchFirestoreCollectionAll(
     if (resp.status === 403 || resp.status === 404) break;
     if (!resp.ok) {
       const text = await resp.text();
-      throw new Error(`Firestore LIST ${colPath} failed (${resp.status}): ${text}`);
+      throw new FirestoreRestError({
+        operation: 'LIST',
+        resourcePath: colPath,
+        httpStatus: resp.status,
+        rawBody: text,
+      });
     }
     const json = (await resp.json()) as {
       documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }>;
@@ -226,7 +276,12 @@ export async function commitFirestoreWrites(
         break;
       }
       const errText = await resp.text();
-      lastError = new Error(`Firestore commit failed (${resp.status}): ${errText}`);
+      lastError = new FirestoreRestError({
+        operation: 'COMMIT',
+        resourcePath: 'documents:commit',
+        httpStatus: resp.status,
+        rawBody: errText,
+      });
       if (resp.status >= 400 && resp.status < 500 && resp.status !== 429) {
         break;
       }
@@ -287,7 +342,12 @@ export async function runFirestoreQuery(
   if (resp.status === 403 || resp.status === 404) return [];
   if (!resp.ok) {
     const errText = await resp.text();
-    throw new Error(`Firestore runQuery ${collectionId} (${resp.status}): ${errText}`);
+    throw new FirestoreRestError({
+      operation: 'RUN_QUERY',
+      resourcePath: collectionId,
+      httpStatus: resp.status,
+      rawBody: errText,
+    });
   }
   const rows = (await resp.json()) as Array<{
     document?: { name?: string; fields?: Record<string, Record<string, unknown>> };

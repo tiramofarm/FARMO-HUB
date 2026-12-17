@@ -17,7 +17,6 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { AkuntansiSubId } from '../../config/navigation';
-import { auth } from '../../firebase';
 import {
   extractAccountingSettings,
   inferTransactionKind,
@@ -44,6 +43,7 @@ import {
 import { formatIdr, todayIso } from '../../lib/formatters';
 import { useMotionSettings } from '../../context/MotionContext';
 import { STANDARD_TOAST_MESSAGES, useToast } from '../../context/ToastContext';
+import { apiRequest } from '../../services/apiClient';
 import { deleteCrudRecord, saveCrudRecord } from '../../services/crudService';
 import { createTenantDoc, updateTenantDoc } from '../../services/tenantDataService';
 import type { CrudFieldRule } from '../../services/validationService';
@@ -377,17 +377,13 @@ export function TransactionsAccountingView({
 
   const handleReverseTx = async (tx: TransactionRecord) => {
     if (!canControlFinance || tx.status === 'reversed') return;
-    const token = await auth.currentUser?.getIdToken();
-    if (!token) return;
     const toastId = showLoading('Membuat jurnal koreksi (reversal)...');
     try {
-      const resp = await fetch('/api/accounting/transactions/reverse', {
+      await apiRequest('/api/accounting/transactions/reverse', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ tenantId, txId: tx.id, reason: 'Koreksi / Reversal Akuntansi' }),
+        body: { tenantId, txId: tx.id, reason: 'Koreksi / Reversal Akuntansi' },
+        fallbackErrorMessage: 'Gagal melakukan reversal transaksi.',
       });
-      const json = (await resp.json()) as { error?: string };
-      if (!resp.ok) throw new Error(json.error || 'Gagal reversal');
       setSelectedTx(null);
       resolveToast(toastId, 'Transaksi dibatalkan dengan jurnal koreksi.', 'success');
       await onRefresh();
@@ -408,12 +404,9 @@ export function TransactionsAccountingView({
     const toastId = showLoading('Mencatat pembayaran tagihan...');
     try {
       if (settleTarget.source === 'transaction') {
-        const token = await auth.currentUser?.getIdToken();
-        if (!token) throw new Error('Token auth tidak tersedia.');
-        const resp = await fetch('/api/accounting/transactions/payment', {
+        await apiRequest('/api/accounting/transactions/payment', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({
+          body: {
             tenantId,
             txId: settleTarget.id,
             amount: amt,
@@ -421,10 +414,9 @@ export function TransactionsAccountingView({
             method: settleMethod,
             cashAccount: settleAcc,
             notes: settleNotes || 'Pelunasan tagihan',
-          }),
+          },
+          fallbackErrorMessage: 'Gagal mencatat pelunasan tagihan.',
         });
-        const json = (await resp.json()) as { error?: string };
-        if (!resp.ok) throw new Error(json.error || 'Gagal mencatat pelunasan');
       } else if (settleTarget.source === 'sale') {
         await updateTenantDoc(tenantId, 'sales', settleTarget.id, { paymentStatus: 'paid' });
       } else if (settleTarget.source === 'payroll') {
@@ -519,24 +511,19 @@ export function TransactionsAccountingView({
 
   const handleLegacyMigration = async (dryRun: boolean) => {
     if (!canControlFinance) return;
-    const token = await auth.currentUser?.getIdToken();
-    if (!token) return;
     setMigrating(true);
     const toastId = showLoading(dryRun ? 'Menjalankan simulasi audit...' : 'Menjalankan migrasi aman...');
     try {
-      const resp = await fetch('/api/accounting/migrate-legacy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ tenantId, dryRun }),
-      });
-      const json = (await resp.json()) as {
-        error?: string;
+      const json = await apiRequest<{
         totalScanned: number;
         alreadyStructured: number;
         migratedCount: number;
         dryRun: boolean;
-      };
-      if (!resp.ok) throw new Error(json.error || 'Gagal menjalankan migrasi.');
+      }>('/api/accounting/migrate-legacy', {
+        method: 'POST',
+        body: { tenantId, dryRun },
+        fallbackErrorMessage: 'Gagal menjalankan migrasi data.',
+      });
       setMigrationPreview(json);
       if (!dryRun) {
         await onRefresh();

@@ -11,7 +11,6 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
-  auth,
   connectGoogleDrive,
   db,
   disconnectGoogleDriveSession,
@@ -21,6 +20,7 @@ import {
   OperationType,
 } from '../firebase';
 import { logTenantAudit } from './bootstrapService';
+import { apiRequest } from './apiClient';
 import { safeNumber, sanitizeFirestorePayload } from '../lib/firestoreSanitize';
 import type {
   BackupConnectionRecord,
@@ -195,39 +195,20 @@ async function callBackupApi<T>(
   body: Record<string, unknown>,
   options?: { expectBlob?: boolean }
 ): Promise<T> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Sesi login Firebase tidak aktif.');
-  const idToken = await user.getIdToken();
   const driveToken = getDriveAccessToken();
   if (!driveToken) {
     throw new Error('Sesi Google Drive belum aktif atau token habis masa berlakunya. Klik Hubungkan / Reconnect Google Drive.');
   }
 
-  const resp = await fetch(`/api/backup${path}`, {
+  return apiRequest<T>(`/api/backup${path}`, {
     method,
     headers: {
-      Authorization: `Bearer ${idToken}`,
       'X-Google-Drive-Token': driveToken,
-      'Content-Type': 'application/json',
     },
-    body: JSON.stringify(body),
+    body,
+    expectBlob: options?.expectBlob,
+    fallbackErrorMessage: 'Permintaan backup ke Google Drive gagal.',
   });
-
-  if (!resp.ok) {
-    let msg = `Permintaan backup gagal (${resp.status})`;
-    try {
-      const errJson = (await resp.json()) as { error?: string; code?: string };
-      if (errJson.error) msg = errJson.error;
-    } catch {
-      // Ignore parse error
-    }
-    throw new Error(msg);
-  }
-
-  if (options?.expectBlob) {
-    return (await resp.blob()) as unknown as T;
-  }
-  return (await resp.json()) as T;
 }
 
 export async function loadTenantBackupState(tenantId: string): Promise<{

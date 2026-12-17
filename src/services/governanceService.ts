@@ -1,5 +1,5 @@
-import { auth } from '../firebase';
 import type { PlatformRole, PlatformUser, Tenant } from '../types/farmo';
+import { apiRequest } from './apiClient';
 
 export interface RegistrationEligibilityResult {
   eligible: boolean;
@@ -22,38 +22,19 @@ export interface TenantDependenciesResult {
   blockingReasons: string[];
 }
 
-async function getAuthHeaders(): Promise<Record<string, string>> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('Sesi login tidak ditemukan. Silakan masuk kembali.');
-  }
-  const token = await user.getIdToken();
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`,
-  };
-}
-
 async function governanceRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers = await getAuthHeaders();
-  const resp = await fetch(`/api/governance${path}`, {
-    ...options,
-    headers: {
-      ...headers,
-      ...(options.headers || {}),
-    },
+  const method = (options.method || 'GET').toUpperCase() as 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  const extraHeaders =
+    options.headers && !Array.isArray(options.headers) && !(options.headers instanceof Headers)
+      ? (options.headers as Record<string, string>)
+      : undefined;
+
+  return apiRequest<T>(`/api/governance${path}`, {
+    method,
+    headers: extraHeaders,
+    body: options.body,
+    fallbackErrorMessage: 'Gagal memproses permintaan tata kelola platform.',
   });
-  const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!resp.ok) {
-    const err = new Error(String(data.error || `Permintaan gagal (${resp.status})`)) as Error & {
-      code?: string;
-      status?: number;
-    };
-    if (data.code) err.code = String(data.code);
-    err.status = resp.status;
-    throw err;
-  }
-  return data as T;
 }
 
 export async function fetchRegistrationEligibility(): Promise<RegistrationEligibilityResult> {

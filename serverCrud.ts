@@ -8,7 +8,8 @@ import {
   FirestoreWrite,
   isTenantOperationalDoc,
   toFields,
-} from './serverFirestoreRest';
+} from './serverFirestoreRest.js';
+import { sendErrorResponse } from './serverErrorHandler.js';
 
 export interface CrudRouterDeps {
   projectId: string;
@@ -18,6 +19,7 @@ export interface CrudRouterDeps {
 }
 
 export interface CrudAuthedRequest extends Request {
+  requestId?: string;
   authUser?: DecodedIdToken;
   idToken?: string;
 }
@@ -656,6 +658,41 @@ function validateAndNormalizePayload(
       };
     }
 
+    case 'employees': {
+      const name = str(clean.name, 150);
+      if (!name) return { ok: false, error: 'Nama pekerja/karyawan wajib diisi.' };
+      return {
+        ok: true,
+        data: {
+          ...clean,
+          name,
+          roleTitle: str(clean.roleTitle, 100) || 'Pekerja Lapangan',
+          phone: str(clean.phone, 40),
+          wageScheme: str(clean.wageScheme, 30) || 'daily',
+          baseRate: Math.max(0, num(clean.baseRate)),
+          kgBonusRate: Math.max(0, num(clean.kgBonusRate)),
+          active: clean.active !== undefined ? Boolean(clean.active) : true,
+        },
+      };
+    }
+
+    case 'suppliers': {
+      const name = str(clean.name, 150);
+      if (!name) return { ok: false, error: 'Nama supplier/vendor wajib diisi.' };
+      return {
+        ok: true,
+        data: {
+          ...clean,
+          name,
+          category: str(clean.category, 80) || 'Bahan Baku',
+          phone: str(clean.phone, 40),
+          address: str(clean.address, 300),
+          notes: str(clean.notes, 400),
+          active: clean.active !== undefined ? Boolean(clean.active) : true,
+        },
+      };
+    }
+
     default:
       return { ok: true, data: clean };
   }
@@ -1003,7 +1040,122 @@ export function createCrudRouter(deps: CrudRouterDeps) {
       }
       res.json(responsePayload);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memproses data.' });
+      sendErrorResponse(req, res, {
+        module: `crud:${String((req.body as { collection?: string })?.collection || 'unknown')}`,
+        operation: (req.body as { docId?: string })?.docId ? 'update' : 'create',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal menyimpan data ke database.',
+      });
+    }
+  });
+
+  // POST /api/crud/toggle-status — Activate or Deactivate a record with RBAC, tenant isolation & audit log
+  router.post('/toggle-status', deps.requireAuth, async (req: CrudAuthedRequest, res: Response) => {
+    try {
+      const body = req.body as {
+        tenantId?: string;
+        collection?: CrudCollection;
+        docId?: string;
+        active?: boolean;
+        status?: string;
+        reason?: string;
+      };
+
+      const col = body.collection;
+      const docId = body.docId;
+      if (!col || !ALLOWED_COLLECTIONS.has(col)) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', error: 'Koleksi modul tidak valid.' });
+        return;
+      }
+      if (!docId || !deps.validIdRegex.test(docId)) {
+        res.status(400).json({ code: 'VALIDATION_ERROR', error: 'ID dokumen tidak valid.' });
+        return;
+      }
+
+      const ctx = await verifyTenantMember(req, res, body.tenantId, allowedRolesForAction(col, 'update'));
+      if (!ctx) return;
+
+      const existing = await fetchFirestoreDoc(
+        deps.firestoreBase,
+        `tenants/${ctx.tenantId}/${col}/${docId}`,
+        ctx.idToken,
+      );
+      if (!existing) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Data tidak ditemukan atau sudah dihapus.' });
+        return;
+      }
+
+      const usesActiveBool =
+        typeof existing.active === 'boolean' ||
+        ['customers', 'inventory_items', 'employees', 'suppliers', 'master_items'].includes(col);
+
+      const nextActive = typeof body.active === 'boolean' ? body.active : !Boolean(existing.active);
+      const nextStatus =
+        typeof body.status === 'string' && body.status.trim()
+          ? str(body.status, 30)
+          : nextActive
+            ? 'active'
+            : 'inactive';
+
+      const statusPatch: Record<string, unknown> = usesActiveBool
+        ? { active: nextActive }
+        : { status: nextStatus };
+
+      const docPath = dbDocPath(deps, ctx.tenantId, col, docId);
+      const writes: FirestoreWrite[] = [
+        {
+          update: {
+            name: docPath,
+            fields: toFields(statusPatch),
+          },
+          updateMask: { fieldPaths: Object.keys(statusPatch) },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+          currentDocument: { exists: true },
+        },
+      ];
+
+      const auditId = `aud_sts_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      writes.push({
+        update: {
+          name: dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId),
+          fields: toFields({
+            tenantId: ctx.tenantId,
+            actorUid: ctx.uid,
+            actorEmail: ctx.email,
+            role: ctx.role,
+            module: `CRUD (${col})`,
+            action: nextActive ? 'ACTIVATE_RECORD' : 'DEACTIVATE_RECORD',
+            beforeValue: `${summarizeDoc(col, existing)} (${usesActiveBool ? String(existing.active) : String(existing.status || '-')})`,
+            afterValue: `${summarizeDoc(col, existing)} (${usesActiveBool ? String(nextActive) : nextStatus})`,
+            reason:
+              str(body.reason, 280) ||
+              (nextActive ? `Aktifkan data ${col}` : `Nonaktifkan data ${col}`),
+          }),
+        },
+        updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
+      });
+
+      await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, writes);
+      res.json({
+        success: true,
+        docId,
+        collection: col,
+        active: nextActive,
+        status: nextStatus,
+      });
+    } catch (err) {
+      sendErrorResponse(req, res, {
+        module: `crud:${String((req.body as { collection?: string })?.collection || 'unknown')}`,
+        operation: (req.body as { active?: boolean })?.active ? 'activate' : 'deactivate',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal memperbarui status aktif data.',
+      });
     }
   });
 
@@ -1099,7 +1251,15 @@ export function createCrudRouter(deps: CrudRouterDeps) {
       await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, writes);
       res.json({ success: true, docId, collection: col, mode });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menghapus data.' });
+      sendErrorResponse(req, res, {
+        module: `crud:${String((req.body as { collection?: string })?.collection || 'unknown')}`,
+        operation: (req.body as { mode?: string })?.mode === 'soft' ? 'deactivate' : 'delete',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal menghapus data dari database.',
+      });
     }
   });
 

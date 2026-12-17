@@ -9,7 +9,7 @@ import {
   Save,
   Trash2,
 } from 'lucide-react';
-import { auth } from '../../firebase';
+import { apiRequest } from '../../services/apiClient';
 import { createTenantDoc } from '../../services/tenantDataService';
 import { formatIdr, todayIso } from '../../lib/formatters';
 import { useMotionSettings } from '../../context/MotionContext';
@@ -461,22 +461,17 @@ export function StructuredTransactionForm({
       return;
     }
 
-    const token = await auth.currentUser?.getIdToken();
-    if (!token) {
-      onNotify('Sesi Firebase tidak ditemukan. Silakan muat ulang atau login ulang.', 'error');
-      return;
-    }
-
     setSubmitting(true);
     try {
       const partyObj = partyOptions.find((p) => p.id === partyId);
-      const resp = await fetch('/api/accounting/transactions/commit', {
+      const json = await apiRequest<{
+        error?: string;
+        txNumber?: string;
+        status?: string;
+        deduplicated?: boolean;
+      }>('/api/accounting/transactions/commit', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
+        body: {
           tenantId,
           draftTxId: editingDraft?.id,
           idempotencyKey,
@@ -520,17 +515,9 @@ export function StructuredTransactionForm({
           classification,
           cycle: cycle || undefined,
           saveAsDraft,
-        }),
+        },
+        fallbackErrorMessage: 'Gagal menyimpan transaksi dan jurnal akuntansi.',
       });
-      const json = (await resp.json()) as {
-        error?: string;
-        txNumber?: string;
-        status?: string;
-        deduplicated?: boolean;
-      };
-      if (!resp.ok) {
-        throw new Error(json.error || 'Gagal menyimpan transaksi.');
-      }
 
       setConfirmSaveOpen(false);
       haptic('success');
