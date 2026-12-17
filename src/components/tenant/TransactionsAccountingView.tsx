@@ -7,18 +7,28 @@ import {
   CheckCircle2,
   CreditCard,
   DatabaseZap,
+  Edit2,
   Eye,
   FileSpreadsheet,
   FileText,
-  Lock,
   Plus,
   RotateCcw,
   Save,
-  Search,
+  Trash2,
 } from 'lucide-react';
 import type { AkuntansiSubId } from '../../config/navigation';
 import { auth } from '../../firebase';
-import { extractAccountingSettings, inferTransactionKind } from '../../lib/accountingConfig';
+import {
+  extractAccountingSettings,
+  inferTransactionKind,
+  isTransactionPosted,
+} from '../../lib/accountingConfig';
+import {
+  extractMasterCycles,
+  extractMasterPaymentMethods,
+  extractMasterPaymentStatuses,
+  extractMasterTxTypes,
+} from '../../lib/masterDataEngine';
 import {
   computeMonthlyDepreciation,
   computeReceivablesAndPayables,
@@ -27,11 +37,14 @@ import {
 } from '../../lib/financialEngine';
 import { formatIdr, todayIso } from '../../lib/formatters';
 import { useMotionSettings } from '../../context/MotionContext';
-import { logTenantAudit } from '../../services/bootstrapService';
+import { STANDARD_TOAST_MESSAGES, useToast } from '../../context/ToastContext';
+import { deleteCrudRecord, saveCrudRecord } from '../../services/crudService';
 import { createTenantDoc, updateTenantDoc } from '../../services/tenantDataService';
+import type { CrudFieldRule } from '../../services/validationService';
 import type {
   AccountingSettingsConfig,
   AssetRecord,
+  BaglogBatch,
   CustomerRecord,
   EmployeeRecord,
   FinancialPeriod,
@@ -44,11 +57,16 @@ import type {
   SaleRecord,
   SupplierRecord,
   TenantRole,
-  TransactionKind,
   TransactionRecord,
 } from '../../types/farmo';
-import { EmptyState, KpiMetric, PanelCard } from '../ui/Primitives';
+import { EmptyState, KpiMetric, PanelCard, StatusText } from '../ui/Primitives';
 import { MotionButton, MotionModal } from '../motion/MotionPrimitives';
+import { AdvancedTableToolbar, type SortOption } from '../common/AdvancedTableToolbar';
+import { KpiDrilldownModal, type KpiDetailRow, type KpiDrilldownData } from '../dashboard/KpiDrilldownModal';
+import { TableToolbar, DEFAULT_SORT_OPTIONS } from '../shared/TableToolbar';
+import { DataTable, type DataTableColumn } from '../shared/DataTable';
+import { UniversalFormModal } from '../shared/UniversalFormModal';
+import { DeleteConfirmationModal } from '../shared/DeleteConfirmationModal';
 import { StructuredTransactionForm } from './StructuredTransactionForm';
 
 interface Props {
@@ -67,6 +85,7 @@ interface Props {
   assets: AssetRecord[];
   periods: FinancialPeriod[];
   masterItems: MasterItem[];
+  baglogs?: BaglogBatch[];
   inventory: InventoryItem[];
   employees: EmployeeRecord[];
   customers: CustomerRecord[];
@@ -113,6 +132,7 @@ export function TransactionsAccountingView({
   assets,
   periods,
   masterItems,
+  baglogs = [],
   inventory,
   employees,
   customers,
@@ -124,6 +144,7 @@ export function TransactionsAccountingView({
   onNotify,
 }: Props) {
   const { haptic } = useMotionSettings();
+  const { showLoading, resolveToast } = useToast();
   const [subTab, setSubTab] = useState<AkuntansiSubId>(activeSubTab);
   useEffect(() => {
     setSubTab(activeSubTab);
@@ -136,7 +157,10 @@ export function TransactionsAccountingView({
 
   const canWriteFinance = ['tenant_super_admin', 'admin', 'finance', 'pengelola'].includes(role);
   const canControlFinance = ['tenant_super_admin', 'admin', 'finance'].includes(role);
+  const canDeleteRecords = ['tenant_super_admin', 'admin'].includes(role);
   const accountingConfig = useMemo(() => extractAccountingSettings(masterItems), [masterItems]);
+
+  const [drilldown, setDrilldown] = useState<KpiDrilldownData | null>(null);
 
   // Edit Draft / Detail / Settlement state
   const [editingDraft, setEditingDraft] = useState<TransactionRecord | null>(null);
@@ -157,41 +181,83 @@ export function TransactionsAccountingView({
 
   // List filters, sort, pagination
   const [search, setSearch] = useState('');
-  const [kindFilter, setKindFilter] = useState<'all' | TransactionKind>('all');
-  const [payFilter, setPayFilter] = useState<'all' | 'paid' | 'partial' | 'unpaid' | 'overdue'>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'posted' | 'draft' | 'pending_approval' | 'reversed'>('all');
-  const [sortAsc, setSortAsc] = useState(false);
+  const [kindFilter, setKindFilter] = useState<string>('all');
+  const [payFilter, setPayFilter] = useState<string>('all');
+  const [cycleFilter, setCycleFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [sortBy, setSortBy] = useState<string>('default');
   const [page, setPage] = useState(1);
   const PAGE_SIZE = 15;
 
-  // Manual Journal form
-  const [jDate, setJDate] = useState(todayIso());
-  const [jRef, setJRef] = useState('');
-  const [jDesc, setJDesc] = useState('');
-  const [jDebitAcc, setJDebitAcc] = useState('5201 - Biaya Operasional');
-  const [jCreditAcc, setJCreditAcc] = useState('1101 - Kas Operasional');
-  const [jAmount, setJAmount] = useState('');
-  const [jType, setJType] = useState<JournalEntry['entryType']>('general');
   const [ledgerAccountFilter, setLedgerAccountFilter] = useState('all');
 
-  // OPEX Budget form
-  const [bCycle, setBCycle] = useState(todayIso().slice(0, 7));
-  const [bCategory, setBCategory] = useState('Operasional Kumbung');
-  const [bAmount, setBAmount] = useState('');
+  // Toolbars for Journal, CAPEX, OPEX, Periode
+  const [journalSearch, setJournalSearch] = useState('');
+  const [journalSort, setJournalSort] = useState('newest');
+  const [journalTypeFilter, setJournalTypeFilter] = useState('all');
 
-  // CAPEX Asset form
-  const [aName, setAName] = useState('');
-  const [aCat, setACat] = useState('Bangunan Kumbung');
-  const [aDate, setADate] = useState(todayIso());
-  const [aCost, setACost] = useState('');
-  const [aLife, setALife] = useState('60');
-  const [aResidual, setAResidual] = useState('0');
-  const [aLoc, setALoc] = useState('Kumbung 1');
+  const [capexSearch, setCapexSearch] = useState('');
+  const [capexSort, setCapexSort] = useState('newest');
+  const [capexCondFilter, setCapexCondFilter] = useState('all');
 
-  // Period lock form
-  const [pName, setPName] = useState(todayIso().slice(0, 7));
-  const [pStart, setPStart] = useState(`${todayIso().slice(0, 7)}-01`);
-  const [pEnd, setPEnd] = useState(todayIso());
+  const [opexSearch, setOpexSearch] = useState('');
+  const [opexSort, setOpexSort] = useState('newest');
+
+  const [periodSearch, setPeriodSearch] = useState('');
+  const [periodSort, setPeriodSort] = useState('newest');
+  const [periodStatusFilter, setPeriodStatusFilter] = useState('all');
+
+  // Accessible Form Modal states
+  const [txModalOpen, setTxModalOpen] = useState(false);
+  const [journalFormModal, setJournalFormModal] = useState<{
+    open: boolean;
+    editing: JournalEntry | null;
+  }>({ open: false, editing: null });
+  const [capexFormModal, setCapexFormModal] = useState<{
+    open: boolean;
+    editing: AssetRecord | null;
+  }>({ open: false, editing: null });
+  const [opexFormModal, setOpexFormModal] = useState<{
+    open: boolean;
+    editing: OpexBudget | null;
+  }>({ open: false, editing: null });
+  const [periodFormModal, setPeriodFormModal] = useState<{
+    open: boolean;
+    editing: FinancialPeriod | null;
+  }>({ open: false, editing: null });
+
+  const [deleteTarget, setDeleteTarget] = useState<{
+    collection: 'transactions' | 'journal_entries' | 'assets' | 'opex_budgets' | 'financial_periods';
+    docId: string;
+    label: string;
+    allowSoftDeactivate?: boolean;
+  } | null>(null);
+
+  const assetCategories = useMemo(
+    () =>
+      masterItems
+        .filter((m) => m.itemType === 'asset_category' && m.active)
+        .map((m) => m.name),
+    [masterItems],
+  );
+  const paymentMethods = useMemo(
+    () => extractMasterPaymentMethods(masterItems).filter((p) => p.active),
+    [masterItems],
+  );
+  const masterTxTypes = useMemo(
+    () => extractMasterTxTypes(masterItems).filter((t) => t.active),
+    [masterItems],
+  );
+  const masterPaymentStatuses = useMemo(
+    () => extractMasterPaymentStatuses(masterItems),
+    [masterItems],
+  );
+  const masterCycles = useMemo(
+    () => extractMasterCycles(masterItems, baglogs),
+    [masterItems, baglogs],
+  );
 
   // Settings & Legacy Migration state
   const [cfgState, setCfgState] = useState<AccountingSettingsConfig>(accountingConfig);
@@ -206,12 +272,19 @@ export function TransactionsAccountingView({
   } | null>(null);
   const [migrating, setMigrating] = useState(false);
 
+  const dateRangeValid = !(dateFrom && dateTo && dateFrom > dateTo);
+
   const filteredTx = useMemo(() => {
     const out = transactions.filter((t) => {
       const k = inferTransactionKind(t);
       if (kindFilter !== 'all' && k !== kindFilter) return false;
       if (payFilter !== 'all' && (t.paymentStatus || 'paid') !== payFilter) return false;
+      if (cycleFilter !== 'all' && (t.cycle || '').toLowerCase() !== cycleFilter.toLowerCase()) return false;
       if (statusFilter !== 'all' && t.status !== statusFilter) return false;
+      if (dateRangeValid) {
+        if (dateFrom && t.date < dateFrom) return false;
+        if (dateTo && t.date > dateTo) return false;
+      }
       if (!search.trim()) return true;
       const q = search.toLowerCase();
       return (
@@ -219,12 +292,20 @@ export function TransactionsAccountingView({
         t.category.toLowerCase().includes(q) ||
         t.description.toLowerCase().includes(q) ||
         (t.partyName || t.relatedParty || '').toLowerCase().includes(q) ||
+        (t.ownerName || '').toLowerCase().includes(q) ||
+        (t.cycle || '').toLowerCase().includes(q) ||
         t.date.includes(q)
       );
     });
-    out.sort((a, b) => (sortAsc ? a.date.localeCompare(b.date) : b.date.localeCompare(a.date)));
+    if (sortBy === 'oldest') out.sort((a, b) => a.date.localeCompare(b.date));
+    else if (sortBy === 'name_asc') out.sort((a, b) => a.category.localeCompare(b.category));
+    else if (sortBy === 'name_desc') out.sort((a, b) => b.category.localeCompare(a.category));
+    else if (sortBy === 'value_desc') out.sort((a, b) => Number(b.amount) - Number(a.amount));
+    else if (sortBy === 'value_asc') out.sort((a, b) => Number(a.amount) - Number(b.amount));
+    else if (sortBy === 'status') out.sort((a, b) => (a.paymentStatus || 'paid').localeCompare(b.paymentStatus || 'paid'));
+    else out.sort((a, b) => b.date.localeCompare(a.date));
     return out;
-  }, [transactions, kindFilter, payFilter, statusFilter, search, sortAsc]);
+  }, [transactions, kindFilter, payFilter, cycleFilter, statusFilter, dateFrom, dateTo, dateRangeValid, search, sortBy]);
 
   const totalPages = Math.max(1, Math.ceil(filteredTx.length / PAGE_SIZE));
   const pagedTx = filteredTx.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
@@ -284,6 +365,7 @@ export function TransactionsAccountingView({
     if (!canControlFinance || tx.status === 'reversed') return;
     const token = await auth.currentUser?.getIdToken();
     if (!token) return;
+    const toastId = showLoading('Membuat jurnal koreksi (reversal)...');
     try {
       const resp = await fetch('/api/accounting/transactions/reverse', {
         method: 'POST',
@@ -293,10 +375,10 @@ export function TransactionsAccountingView({
       const json = (await resp.json()) as { error?: string };
       if (!resp.ok) throw new Error(json.error || 'Gagal reversal');
       setSelectedTx(null);
-      onNotify('Transaksi dibatalkan dengan jurnal koreksi.');
+      resolveToast(toastId, 'Transaksi dibatalkan dengan jurnal koreksi.', 'success');
       await onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Gagal melakukan reversal.', 'error');
+      resolveToast(toastId, err instanceof Error ? err.message : 'Gagal melakukan reversal.', 'error');
     }
   };
 
@@ -309,6 +391,7 @@ export function TransactionsAccountingView({
       return;
     }
     setSettling(true);
+    const toastId = showLoading('Mencatat pembayaran tagihan...');
     try {
       if (settleTarget.source === 'transaction') {
         const token = await auth.currentUser?.getIdToken();
@@ -336,10 +419,10 @@ export function TransactionsAccountingView({
       setSettleTarget(null);
       setSettleAmt('');
       setSettleNotes('');
-      onNotify('Pembayaran tagihan berhasil dicatat.');
+      resolveToast(toastId, 'Pembayaran tagihan berhasil dicatat.', 'success');
       await onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Gagal memproses pembayaran.', 'error');
+      resolveToast(toastId, err instanceof Error ? err.message : 'Gagal memproses pembayaran.', 'error');
     } finally {
       setSettling(false);
     }
@@ -395,23 +478,28 @@ export function TransactionsAccountingView({
 
   const handleSaveAccountingConfig = async () => {
     if (!canControlFinance) return;
-    const existingCfg = masterItems.find((m) => m.itemType === 'accounting_config' && m.active);
-    if (existingCfg) {
-      await updateTenantDoc(tenantId, 'master_items', existingCfg.id, {
-        meta: JSON.stringify(cfgState),
-      });
-    } else {
-      await createTenantDoc(tenantId, 'master_items', uid, 'acc', {
-        itemType: 'accounting_config',
-        code: 'ACC-CFG-01',
-        name: 'Konfigurasi Akuntansi Tenant',
-        subType: 'config',
-        meta: JSON.stringify(cfgState),
-        active: true,
-      });
+    const toastId = showLoading('Menyimpan pengaturan akuntansi...');
+    try {
+      const existingCfg = masterItems.find((m) => m.itemType === 'accounting_config' && m.active);
+      if (existingCfg) {
+        await updateTenantDoc(tenantId, 'master_items', existingCfg.id, {
+          meta: JSON.stringify(cfgState),
+        });
+      } else {
+        await createTenantDoc(tenantId, 'master_items', uid, 'acc', {
+          itemType: 'accounting_config',
+          code: 'ACC-CFG-01',
+          name: 'Konfigurasi Akuntansi Tenant',
+          subType: 'config',
+          meta: JSON.stringify(cfgState),
+          active: true,
+        });
+      }
+      await onRefresh();
+      resolveToast(toastId, 'Pengaturan Akuntansi disimpan ke Firestore.', 'success');
+    } catch (err) {
+      resolveToast(toastId, err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error, 'error');
     }
-    await onRefresh();
-    onNotify('Pengaturan Akuntansi disimpan ke Firestore.');
   };
 
   const handleLegacyMigration = async (dryRun: boolean) => {
@@ -419,6 +507,7 @@ export function TransactionsAccountingView({
     const token = await auth.currentUser?.getIdToken();
     if (!token) return;
     setMigrating(true);
+    const toastId = showLoading(dryRun ? 'Menjalankan simulasi audit...' : 'Menjalankan migrasi aman...');
     try {
       const resp = await fetch('/api/accounting/migrate-legacy', {
         method: 'POST',
@@ -436,12 +525,540 @@ export function TransactionsAccountingView({
       setMigrationPreview(json);
       if (!dryRun) {
         await onRefresh();
-        onNotify(`${json.migratedCount} transaksi legacy berhasil diperkaya tanpa menghapus data lama.`);
+        resolveToast(toastId, `${json.migratedCount} transaksi legacy berhasil diperkaya.`, 'success');
+      } else {
+        resolveToast(toastId, `Simulasi selesai: ${json.migratedCount} transaksi siap diperkaya.`, 'info');
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Gagal migrasi.', 'error');
+      resolveToast(toastId, err instanceof Error ? err.message : 'Gagal migrasi.', 'error');
     } finally {
       setMigrating(false);
+    }
+  };
+
+  // Filtered datasets & Field schemas for reusable CRUD tables
+  const filteredJournals = useMemo(() => {
+    const q = journalSearch.trim().toLowerCase();
+    const list = journals.filter((j) => {
+      if (journalTypeFilter !== 'all' && j.entryType !== journalTypeFilter) return false;
+      if (!q) return true;
+      return (
+        j.reference.toLowerCase().includes(q) ||
+        j.description.toLowerCase().includes(q) ||
+        (j.lines || []).some((l) => l.accountName.toLowerCase().includes(q))
+      );
+    });
+    return [...list].sort((a, b) => {
+      if (journalSort === 'oldest') return a.date.localeCompare(b.date);
+      if (journalSort === 'highest') return b.debitTotal - a.debitTotal;
+      if (journalSort === 'lowest') return a.debitTotal - b.debitTotal;
+      return b.date.localeCompare(a.date);
+    });
+  }, [journals, journalSearch, journalSort, journalTypeFilter]);
+
+  const filteredAssets = useMemo(() => {
+    const q = capexSearch.trim().toLowerCase();
+    const list = assets.filter((a) => {
+      if (capexCondFilter !== 'all' && a.condition !== capexCondFilter) return false;
+      if (!q) return true;
+      return (
+        a.name.toLowerCase().includes(q) ||
+        a.category.toLowerCase().includes(q) ||
+        a.location.toLowerCase().includes(q) ||
+        (a.assetCode || '').toLowerCase().includes(q)
+      );
+    });
+    return [...list].sort((a, b) => {
+      if (capexSort === 'oldest') return a.acquisitionDate.localeCompare(b.acquisitionDate);
+      if (capexSort === 'highest') return b.acquisitionCost - a.acquisitionCost;
+      if (capexSort === 'lowest') return a.acquisitionCost - b.acquisitionCost;
+      return b.acquisitionDate.localeCompare(a.acquisitionDate);
+    });
+  }, [assets, capexSearch, capexSort, capexCondFilter]);
+
+  const filteredBudgets = useMemo(() => {
+    const q = opexSearch.trim().toLowerCase();
+    const list = budgets.filter((b) => {
+      if (!q) return true;
+      return b.category.toLowerCase().includes(q) || b.cycle.toLowerCase().includes(q);
+    });
+    return [...list].sort((a, b) => {
+      if (opexSort === 'oldest') return a.cycle.localeCompare(b.cycle);
+      if (opexSort === 'highest') return b.budgetAmount - a.budgetAmount;
+      if (opexSort === 'lowest') return a.budgetAmount - b.budgetAmount;
+      return b.cycle.localeCompare(a.cycle);
+    });
+  }, [budgets, opexSearch, opexSort]);
+
+  const filteredPeriods = useMemo(() => {
+    const q = periodSearch.trim().toLowerCase();
+    const list = periods.filter((p) => {
+      if (periodStatusFilter !== 'all' && p.status !== periodStatusFilter) return false;
+      if (!q) return true;
+      return p.periodName.toLowerCase().includes(q) || p.lockedBy.toLowerCase().includes(q);
+    });
+    return [...list].sort((a, b) => {
+      if (periodSort === 'oldest') return a.startDate.localeCompare(b.startDate);
+      return b.startDate.localeCompare(a.startDate);
+    });
+  }, [periods, periodSearch, periodSort, periodStatusFilter]);
+
+  const journalFields: CrudFieldRule[] = useMemo(
+    () => [
+      { name: 'date', label: 'Tanggal Jurnal', type: 'date', required: true },
+      {
+        name: 'entryType',
+        label: 'Tipe Jurnal',
+        type: 'select',
+        required: true,
+        options: [
+          { value: 'general', label: 'Jurnal Umum' },
+          { value: 'adjusting', label: 'Penyesuaian' },
+          { value: 'correcting', label: 'Koreksi' },
+        ],
+      },
+      { name: 'reference', label: 'No. Referensi', type: 'text', placeholder: 'Otomatis jika kosong' },
+      { name: 'amount', label: 'Nominal Seimbang (IDR)', type: 'currency', required: true, min: 1 },
+      { name: 'debitAccount', label: 'Akun Debit', type: 'text', required: true, colSpan: 2 },
+      { name: 'creditAccount', label: 'Akun Kredit', type: 'text', required: true, colSpan: 2 },
+      { name: 'description', label: 'Uraian Jurnal', type: 'textarea', required: true, colSpan: 2 },
+    ],
+    [],
+  );
+
+  const capexFields: CrudFieldRule[] = useMemo(
+    () => [
+      { name: 'name', label: 'Nama Aset', type: 'text', required: true },
+      {
+        name: 'category',
+        label: 'Kategori Aset',
+        type: assetCategories.length > 0 ? 'select' : 'text',
+        required: true,
+        options: assetCategories.map((c) => ({ value: c, label: c })),
+      },
+      { name: 'acquisitionDate', label: 'Tanggal Perolehan', type: 'date', required: true },
+      { name: 'acquisitionCost', label: 'Nilai Perolehan (IDR)', type: 'currency', required: true, min: 1 },
+      { name: 'usefulLifeMonths', label: 'Masa Manfaat (Bulan)', type: 'number', required: true, min: 1 },
+      { name: 'residualValue', label: 'Nilai Residu (IDR)', type: 'currency', min: 0 },
+      { name: 'location', label: 'Lokasi Aset', type: 'text', required: true },
+      {
+        name: 'condition',
+        label: 'Kondisi Aset',
+        type: 'select',
+        required: true,
+        options: [
+          { value: 'good', label: 'Baik' },
+          { value: 'needs_maintenance', label: 'Perlu Perawatan' },
+          { value: 'damaged', label: 'Rusak' },
+        ],
+      },
+    ],
+    [assetCategories],
+  );
+
+  const opexFields: CrudFieldRule[] = useMemo(
+    () => [
+      { name: 'cycle', label: 'Siklus / Periode (YYYY-MM)', type: 'text', required: true },
+      {
+        name: 'category',
+        label: 'Kategori Biaya',
+        type: 'select',
+        required: true,
+        options: accountingConfig.categories.map((c) => ({ value: c.name, label: c.name })),
+      },
+      { name: 'budgetAmount', label: 'Nominal Anggaran (IDR)', type: 'currency', required: true, min: 1, colSpan: 2 },
+      { name: 'notes', label: 'Catatan Anggaran', type: 'textarea', colSpan: 2 },
+    ],
+    [accountingConfig.categories],
+  );
+
+  const periodFields: CrudFieldRule[] = useMemo(
+    () => [
+      { name: 'periodName', label: 'Nama Periode (mis. 2026-12)', type: 'text', required: true },
+      {
+        name: 'status',
+        label: 'Status Periode',
+        type: 'select',
+        required: true,
+        options: [
+          { value: 'locked', label: 'Terkunci (Locked)' },
+          { value: 'open', label: 'Terbuka (Open)' },
+        ],
+      },
+      { name: 'startDate', label: 'Tanggal Mulai', type: 'date', required: true },
+      { name: 'endDate', label: 'Tanggal Selesai', type: 'date', required: true },
+    ],
+    [],
+  );
+
+  const journalColumns: DataTableColumn<JournalEntry>[] = [
+    { key: 'date', label: 'Tanggal', render: (j) => <span className="font-mono">{j.date}</span> },
+    { key: 'ref', label: 'Referensi', render: (j) => <span className="font-mono font-semibold">{j.reference}</span> },
+    {
+      key: 'desc',
+      label: 'Uraian & Baris Akun',
+      render: (j) => (
+        <div>
+          <div className="font-medium">{j.description}</div>
+          <div className="text-[11px] text-[#5B6D62]">{j.lines?.map((l) => l.accountName).join(' → ')}</div>
+        </div>
+      ),
+    },
+    { key: 'debit', label: 'Debit', align: 'right', render: (j) => <span className="font-mono">{formatIdr(j.debitTotal)}</span> },
+    { key: 'credit', label: 'Kredit', align: 'right', render: (j) => <span className="font-mono">{formatIdr(j.creditTotal)}</span> },
+  ];
+
+  const capexColumns: DataTableColumn<AssetRecord>[] = [
+    {
+      key: 'name',
+      label: 'Nama Aset',
+      render: (a) => (
+        <div>
+          <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">{a.name}</div>
+          <div className="text-[11px] text-[#5B6D62]">{a.category} · {a.location}</div>
+        </div>
+      ),
+    },
+    { key: 'acqDate', label: 'Tgl Beli', render: (a) => <span className="font-mono">{a.acquisitionDate}</span> },
+    { key: 'cost', label: 'Perolehan', align: 'right', render: (a) => <span className="font-mono">{formatIdr(a.acquisitionCost)}</span> },
+    {
+      key: 'dep',
+      label: 'Susut / Bulan',
+      align: 'right',
+      render: (a) => {
+        const dep = (a.acquisitionCost - a.residualValue) / Math.max(1, a.usefulLifeMonths);
+        return <span className="font-mono">{formatIdr(dep)}</span>;
+      },
+    },
+    {
+      key: 'cond',
+      label: 'Kondisi',
+      align: 'right',
+      render: (a) => (
+        <StatusText
+          label={a.condition.toUpperCase()}
+          tone={a.condition === 'good' || a.condition === 'excellent' ? 'good' : a.condition === 'needs_maintenance' ? 'warn' : 'bad'}
+        />
+      ),
+    },
+  ];
+
+  const opexColumns: DataTableColumn<OpexBudget>[] = [
+    {
+      key: 'cat',
+      label: 'Kategori & Siklus',
+      render: (b) => (
+        <div>
+          <div className="font-semibold">{b.category}</div>
+          <div className="text-[11px] text-[#5B6D62]">Siklus {b.cycle}</div>
+        </div>
+      ),
+    },
+    { key: 'budget', label: 'Plafon Anggaran', align: 'right', render: (b) => <span className="font-mono">{formatIdr(b.budgetAmount)}</span> },
+    {
+      key: 'actual',
+      label: 'Realisasi',
+      align: 'right',
+      render: (b) => {
+        const actualForCat = transactions
+          .filter((t) => t.type === 'expense' && t.category === b.category && isTransactionPosted(t))
+          .reduce((s, t) => s + t.amount, 0);
+        const over = actualForCat > b.budgetAmount;
+        return (
+          <div className="font-mono">
+            <span className={over ? 'text-red-600 font-bold' : 'font-semibold'}>{formatIdr(actualForCat)}</span>
+          </div>
+        );
+      },
+    },
+    {
+      key: 'status',
+      label: 'Status',
+      align: 'right',
+      render: (b) => {
+        const actualForCat = transactions
+          .filter((t) => t.type === 'expense' && t.category === b.category && isTransactionPosted(t))
+          .reduce((s, t) => s + t.amount, 0);
+        const over = actualForCat > b.budgetAmount;
+        return <StatusText label={over ? 'OVERBUDGET' : 'AMAN'} tone={over ? 'bad' : 'good'} />;
+      },
+    },
+  ];
+
+  const periodColumns: DataTableColumn<FinancialPeriod>[] = [
+    {
+      key: 'name',
+      label: 'Periode Akuntansi',
+      render: (p) => (
+        <div>
+          <div className="font-semibold font-mono">{p.periodName}</div>
+          <div className="text-[11px] text-[#5B6D62]">{p.startDate} → {p.endDate}</div>
+        </div>
+      ),
+    },
+    { key: 'by', label: 'Dikunci Oleh', render: (p) => <span>{p.lockedBy || '-'}</span> },
+    {
+      key: 'status',
+      label: 'Status',
+      align: 'right',
+      render: (p) => (
+        <StatusText label={p.status.toUpperCase()} tone={p.status === 'open' ? 'good' : 'warn'} />
+      ),
+    },
+  ];
+
+  const openAccountingDrilldown = (kind: string, layoutId: string) => {
+    const postedTxs = transactions.filter((t) => isTransactionPosted(t));
+    const toTxRow = (t: TransactionRecord): KpiDetailRow => ({
+      id: t.id,
+      date: t.date,
+      ref: t.txNumber || t.id.slice(-6),
+      title: `${t.category} · ${t.partyName || t.relatedParty || '-'}`,
+      subtitle: t.description || '-',
+      badge: t.paymentStatus || 'paid',
+      amount: t.amount,
+      amountLabel: formatIdr(t.amount),
+    });
+
+    switch (kind) {
+      case 'revenue':
+        setDrilldown({
+          id: 'acc-revenue',
+          layoutId,
+          title: 'Total Omzet & Pendapatan Usaha',
+          heroValue: formatIdr(summary.totalRevenue),
+          periodLabel: 'Periode Akuntansi Aktif',
+          formulaNote: 'Pendapatan Penjualan (Tiramo Revenue) + Pendapatan Usaha Lainnya yang berstatus Posted.',
+          breakdown: [
+            { label: 'Pendapatan Penjualan', value: formatIdr(summary.salesRevenue) },
+            { label: 'Pendapatan Lainnya', value: formatIdr(summary.otherIncome) },
+            { label: 'Total Pendapatan Usaha', value: formatIdr(summary.totalRevenue), isTotal: true },
+          ],
+          rows: postedTxs.filter((t) => {
+            const k = inferTransactionKind(t);
+            return k === 'income' || k === 'sale';
+          }).map(toTxRow),
+          ctaLabel: 'Buka Laporan Laba Rugi',
+          onCtaClick: () => switchSub('laba_rugi'),
+        });
+        break;
+      case 'opex_dep':
+        setDrilldown({
+          id: 'acc-opex-dep',
+          layoutId,
+          title: 'Total OPEX + Penyusutan Aset',
+          heroValue: formatIdr(summary.totalOpex + summary.monthlyDepreciation),
+          periodLabel: 'Periode Akuntansi Aktif',
+          formulaNote: 'Beban Operasional (OPEX + Payroll) ditambah Penyusutan Aset Tetap Proporsional.',
+          breakdown: [
+            { label: 'Total OPEX & Payroll', value: formatIdr(summary.totalOpex) },
+            { label: 'Penyusutan Aset Bulanan', value: formatIdr(summary.monthlyDepreciation) },
+            { label: 'Total Beban', value: formatIdr(summary.totalOpex + summary.monthlyDepreciation), isTotal: true },
+          ],
+          rows: postedTxs.filter((t) => {
+            const k = inferTransactionKind(t);
+            return k === 'expense' || k === 'purchase';
+          }).map(toTxRow),
+          ctaLabel: 'Buka Budget vs Actual OPEX',
+          onCtaClick: () => switchSub('opex'),
+        });
+        break;
+      case 'net':
+        setDrilldown({
+          id: 'acc-net',
+          layoutId,
+          title: 'Laba / Rugi Bersih Akuntansi',
+          heroValue: formatIdr(summary.netProfit),
+          periodLabel: 'Periode Akuntansi Aktif',
+          formulaNote: 'Laba Bersih = Total Pendapatan - Total OPEX - Penyusutan Aset.',
+          breakdown: [
+            { label: 'Total Pendapatan', value: formatIdr(summary.totalRevenue) },
+            { label: 'Total OPEX & Payroll', value: `-${formatIdr(summary.totalOpex)}` },
+            { label: 'Laba Kotor', value: formatIdr(summary.grossProfit) },
+            { label: 'Penyusutan Aset', value: `-${formatIdr(summary.monthlyDepreciation)}` },
+            { label: 'Laba Bersih Akuntansi', value: formatIdr(summary.netProfit), isTotal: true },
+          ],
+          rows: postedTxs.map(toTxRow),
+          ctaLabel: 'Buka Laporan Laba Rugi',
+          onCtaClick: () => switchSub('laba_rugi'),
+        });
+        break;
+      case 'cash':
+        setDrilldown({
+          id: 'acc-cash',
+          layoutId,
+          title: 'Saldo Kas Riil Operasional',
+          heroValue: formatIdr(summary.cashBalance),
+          periodLabel: 'Posisi Kas Terkini',
+          formulaNote: 'Mengukur arus kas masuk terbayar dikurangi arus kas keluar OPEX, upah, dan CAPEX.',
+          breakdown: [
+            { label: 'Kas Masuk Penjualan & Pemasukan', value: formatIdr(summary.totalRevenue - arAp.totalReceivables) },
+            { label: 'Kas Keluar OPEX & Payroll', value: `-${formatIdr(summary.totalOpex)}` },
+            { label: 'Belanja CAPEX', value: `-${formatIdr(summary.totalCapexSpent)}` },
+            { label: 'Saldo Kas Riil', value: formatIdr(summary.cashBalance), isTotal: true },
+          ],
+          rows: postedTxs.map(toTxRow),
+          ctaLabel: 'Buka Laporan Arus Kas',
+          onCtaClick: () => switchSub('arus_kas'),
+        });
+        break;
+      case 'ar':
+        setDrilldown({
+          id: 'acc-ar',
+          layoutId,
+          title: 'Total Piutang Aktif (Account Receivable)',
+          heroValue: formatIdr(arAp.totalReceivables),
+          periodLabel: 'Tagihan Belum Lunas',
+          breakdown: [
+            { label: 'Jumlah Tagihan Piutang', value: `${arAp.receivables.length} item` },
+            { label: 'Total Piutang Aktif', value: formatIdr(arAp.totalReceivables), isTotal: true },
+          ],
+          rows: arAp.receivables.map((r) => ({
+            id: `${r.source}_${r.id}`,
+            date: r.date,
+            ref: r.ref,
+            title: r.party,
+            subtitle: `Total Tagihan ${formatIdr(r.total)}`,
+            badge: r.source,
+            amount: r.remaining,
+            amountLabel: formatIdr(r.remaining),
+          })),
+          ctaLabel: 'Kelola & Catat Pelunasan Piutang',
+          onCtaClick: () => switchSub('piutang'),
+        });
+        break;
+      case 'ap':
+        setDrilldown({
+          id: 'acc-ap',
+          layoutId,
+          title: 'Total Utang Usaha & Upah Pending',
+          heroValue: formatIdr(arAp.totalPayables),
+          periodLabel: 'Kewajiban Belum Dibayar',
+          breakdown: [
+            { label: 'Jumlah Kewajiban Aktif', value: `${arAp.payables.length} item` },
+            { label: 'Total Utang & Upah Pending', value: formatIdr(arAp.totalPayables), isTotal: true },
+          ],
+          rows: arAp.payables.map((p) => ({
+            id: `${p.source}_${p.id}`,
+            date: p.date,
+            ref: p.ref,
+            title: p.party,
+            subtitle: `Total Tagihan ${formatIdr(p.total)}`,
+            badge: p.source,
+            amount: p.remaining,
+            amountLabel: formatIdr(p.remaining),
+          })),
+          ctaLabel: 'Kelola & Bayar Utang',
+          onCtaClick: () => switchSub('utang'),
+        });
+        break;
+      case 'capex':
+        setDrilldown({
+          id: 'acc-capex',
+          layoutId,
+          title: 'Nilai Aset Tetap (CAPEX)',
+          heroValue: formatIdr(totalAssetCost),
+          periodLabel: `${assets.length} Aset Terdaftar`,
+          breakdown: [
+            { label: 'Total Nilai Perolehan Aset', value: formatIdr(totalAssetCost) },
+            { label: 'Penyusutan Bulanan Total', value: formatIdr(monthlyDep), isTotal: true },
+          ],
+          rows: assets.map((a) => ({
+            id: a.id,
+            date: a.acquisitionDate,
+            ref: a.assetCode || a.id.slice(-5).toUpperCase(),
+            title: a.name,
+            subtitle: `${a.category} · ${a.location}`,
+            badge: a.condition,
+            amount: a.acquisitionCost,
+            amountLabel: formatIdr(a.acquisitionCost),
+          })),
+          ctaLabel: 'Kelola Register CAPEX',
+          onCtaClick: () => switchSub('capex'),
+        });
+        break;
+      case 'tb':
+        setDrilldown({
+          id: 'acc-tb',
+          layoutId,
+          title: 'Keseimbangan Neraca Saldo (Trial Balance)',
+          heroValue: journalTotals.balanced ? 'SEIMBANG' : 'SELISIH',
+          periodLabel: `${trialBalance.length} Akun COA`,
+          formulaNote: 'Neraca saldo seimbang apabila Total Debit = Total Kredit di seluruh jurnal posted.',
+          breakdown: [
+            { label: 'Total Debit Jurnal', value: formatIdr(journalTotals.debit) },
+            { label: 'Total Kredit Jurnal', value: formatIdr(journalTotals.credit) },
+            { label: 'Selisih', value: formatIdr(Math.abs(journalTotals.debit - journalTotals.credit)), isTotal: true },
+          ],
+          rows: trialBalance.map((tb) => ({
+            id: `${tb.accountCode}_${tb.accountName}`,
+            date: todayIso(),
+            ref: tb.accountCode,
+            title: tb.accountName,
+            subtitle: `Debit ${formatIdr(tb.debit)} · Kredit ${formatIdr(tb.credit)}`,
+            badge: 'COA',
+            amount: tb.balance,
+            amountLabel: formatIdr(tb.balance),
+          })),
+          ctaLabel: canControlFinance ? 'Buka Neraca Saldo' : undefined,
+          onCtaClick: canControlFinance ? () => switchSub('neraca_saldo') : undefined,
+        });
+        break;
+      case 'opex_budget':
+        setDrilldown({
+          id: 'acc-opex-budget',
+          layoutId,
+          title: 'Total Anggaran OPEX Siklus',
+          heroValue: formatIdr(summary.budgetTotal),
+          periodLabel: `${budgets.length} Pos Anggaran`,
+          breakdown: [
+            ...budgets.map((b) => ({ label: `${b.category} (${b.cycle})`, value: formatIdr(b.budgetAmount) })),
+            { label: 'Total Anggaran', value: formatIdr(summary.budgetTotal), isTotal: true },
+          ],
+          rows: budgets.map((b) => ({
+            id: b.id,
+            date: b.cycle,
+            ref: b.cycle,
+            title: b.category,
+            subtitle: b.notes || '-',
+            badge: 'ANGGARAN',
+            amount: b.budgetAmount,
+            amountLabel: formatIdr(b.budgetAmount),
+          })),
+        });
+        break;
+      case 'opex_actual':
+        setDrilldown({
+          id: 'acc-opex-actual',
+          layoutId,
+          title: 'Realisasi OPEX',
+          heroValue: formatIdr(summary.totalOpex),
+          periodLabel: 'Periode Aktif',
+          breakdown: [
+            { label: 'Total Anggaran OPEX', value: formatIdr(summary.budgetTotal) },
+            { label: 'Realisasi OPEX', value: formatIdr(summary.totalOpex), isTotal: true },
+          ],
+          rows: postedTxs.filter((t) => t.type === 'expense').map(toTxRow),
+        });
+        break;
+      case 'opex_per_kg': {
+        const opexPerKg = summary.totalHarvestKg > 0 ? summary.totalOpex / summary.totalHarvestKg : 0;
+        setDrilldown({
+          id: 'acc-opex-perkg',
+          layoutId,
+          title: 'Efisiensi OPEX per KG Panen',
+          heroValue: formatIdr(opexPerKg),
+          periodLabel: 'Periode Aktif',
+          formulaNote: 'OPEX per KG = Total Realisasi OPEX ÷ Total Produksi Panen (kg).',
+          breakdown: [
+            { label: 'Total Realisasi OPEX', value: formatIdr(summary.totalOpex) },
+            { label: 'Total Produksi Panen', value: `${summary.totalHarvestKg.toLocaleString('id-ID')} kg` },
+            { label: 'OPEX per KG', value: formatIdr(opexPerKg), isTotal: true },
+          ],
+          rows: postedTxs.filter((t) => t.type === 'expense').map(toTxRow),
+        });
+        break;
+      }
     }
   };
 
@@ -451,52 +1068,37 @@ export function TransactionsAccountingView({
     return true;
   });
 
+  const activeTabLabel = visibleTabs.find((t) => t.id === subTab)?.label || 'Ringkasan Akuntansi';
+
   return (
     <div className="space-y-6">
       <div>
         <h2 className="text-xl font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">
-          Akuntansi &amp; Keuangan Terpadu — {tenantName}
+          Akuntansi — {activeTabLabel}
         </h2>
         <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-0.5">
-          Single-input multi-item terstruktur, buku besar double-entry otomatis, laporan keuangan standar, kontrol piutang/utang &amp; penutupan periode.
+          {tenantName} · Single-input terstruktur, buku besar double-entry otomatis, laporan keuangan &amp; kontrol periode
         </p>
-      </div>
-
-      {/* Horizontal Submenu Tabs synced with NestedSidebar */}
-      <div className="flex items-center gap-1 p-1 bg-[#E9EFEA] dark:bg-[#12261D] rounded-lg overflow-x-auto farmo-momentum-scroll">
-        {visibleTabs.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => switchSub(tab.id)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap transition-colors ${
-              subTab === tab.id
-                ? 'bg-white dark:bg-[#0D1E17] text-[#0C3B2E] dark:text-[#EAF3ED] shadow-sm font-semibold'
-                : 'text-[#5B6D62] dark:text-[#96AEA0] hover:text-[#0C3B2E]'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
       </div>
 
       {/* 1. RINGKASAN AKUNTANSI */}
       {subTab === 'ringkasan' && (
         <div className="space-y-6">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <KpiMetric label="Total Omzet & Pendapatan" value={formatIdr(summary.totalRevenue)} tone="positive" onClick={() => switchSub('laba_rugi')} />
-            <KpiMetric label="Total OPEX + Penyusutan" value={formatIdr(summary.totalOpex + summary.monthlyDepreciation)} onClick={() => switchSub('opex')} />
-            <KpiMetric label="Laba Bersih Akuntansi" value={formatIdr(summary.netProfit)} tone={summary.netProfit >= 0 ? 'positive' : 'danger'} onClick={() => switchSub('laba_rugi')} />
-            <KpiMetric label="Saldo Kas Riil" value={formatIdr(summary.cashBalance)} tone={summary.cashBalance >= 0 ? 'positive' : 'warning'} onClick={() => switchSub('arus_kas')} />
-            <KpiMetric label="Total Piutang Aktif" value={formatIdr(arAp.totalReceivables)} tone={arAp.totalReceivables > 0 ? 'warning' : 'neutral'} onClick={() => switchSub('piutang')} />
-            <KpiMetric label="Total Utang & Upah Pending" value={formatIdr(arAp.totalPayables)} tone={arAp.totalPayables > 0 ? 'warning' : 'neutral'} onClick={() => switchSub('utang')} />
-            <KpiMetric label="Nilai Aset Tetap (CAPEX)" value={formatIdr(totalAssetCost)} onClick={() => switchSub('capex')} />
+            <KpiMetric label="Total Omzet & Pendapatan" value={formatIdr(summary.totalRevenue)} tone="positive" layoutId="kpi-acc-revenue" onClick={() => openAccountingDrilldown('revenue', 'kpi-acc-revenue')} />
+            <KpiMetric label="Total OPEX + Penyusutan" value={formatIdr(summary.totalOpex + summary.monthlyDepreciation)} layoutId="kpi-acc-opex" onClick={() => openAccountingDrilldown('opex_dep', 'kpi-acc-opex')} />
+            <KpiMetric label="Laba Bersih Akuntansi" value={formatIdr(summary.netProfit)} tone={summary.netProfit >= 0 ? 'positive' : 'danger'} layoutId="kpi-acc-net" onClick={() => openAccountingDrilldown('net', 'kpi-acc-net')} />
+            <KpiMetric label="Saldo Kas Riil" value={formatIdr(summary.cashBalance)} tone={summary.cashBalance >= 0 ? 'positive' : 'warning'} layoutId="kpi-acc-cash" onClick={() => openAccountingDrilldown('cash', 'kpi-acc-cash')} />
+            <KpiMetric label="Total Piutang Aktif" value={formatIdr(arAp.totalReceivables)} tone={arAp.totalReceivables > 0 ? 'warning' : 'neutral'} layoutId="kpi-acc-ar" onClick={() => openAccountingDrilldown('ar', 'kpi-acc-ar')} />
+            <KpiMetric label="Total Utang & Upah Pending" value={formatIdr(arAp.totalPayables)} tone={arAp.totalPayables > 0 ? 'warning' : 'neutral'} layoutId="kpi-acc-ap" onClick={() => openAccountingDrilldown('ap', 'kpi-acc-ap')} />
+            <KpiMetric label="Nilai Aset Tetap (CAPEX)" value={formatIdr(totalAssetCost)} layoutId="kpi-acc-capex" onClick={() => openAccountingDrilldown('capex', 'kpi-acc-capex')} />
             <KpiMetric
               label="Keseimbangan Neraca Saldo"
               value={journalTotals.balanced ? 'SEIMBANG' : 'SELISIH'}
               tone={journalTotals.balanced ? 'positive' : 'danger'}
               meta={`Debit ${formatIdr(journalTotals.debit)}`}
-              onClick={() => switchSub('neraca_saldo')}
+              layoutId="kpi-acc-tb"
+              onClick={() => openAccountingDrilldown('tb', 'kpi-acc-tb')}
             />
           </div>
 
@@ -507,11 +1109,14 @@ export function TransactionsAccountingView({
                 canWriteFinance && (
                   <MotionButton
                     type="button"
-                    onClick={() => switchSub('input_transaksi')}
+                    onClick={() => {
+                      setEditingDraft(null);
+                      setTxModalOpen(true);
+                    }}
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0C3B2E] text-white text-xs font-semibold"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    Catat Transaksi
+                    Tambah Transaksi
                   </MotionButton>
                 )
               }
@@ -563,6 +1168,7 @@ export function TransactionsAccountingView({
           role={role}
           accountingConfig={accountingConfig}
           masterItems={masterItems}
+          baglogs={baglogs}
           inventory={inventory}
           employees={employees}
           customers={customers}
@@ -583,6 +1189,19 @@ export function TransactionsAccountingView({
           subtitle={`Menampilkan ${filteredTx.length} dari ${transactions.length} transaksi`}
           action={
             <div className="flex flex-wrap items-center gap-2">
+              {canWriteFinance && (
+                <MotionButton
+                  type="button"
+                  onClick={() => {
+                    setEditingDraft(null);
+                    setTxModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0C3B2E] text-white text-xs font-semibold"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Tambah Transaksi
+                </MotionButton>
+              )}
               <button
                 type="button"
                 onClick={() => void handleExportTxExcel()}
@@ -614,60 +1233,118 @@ export function TransactionsAccountingView({
             </div>
           }
         >
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 mb-4 text-xs">
-            <div className="relative lg:col-span-2">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-[#5B6D62]" />
-              <input
-                value={search}
-                onChange={(e) => {
-                  setSearch(e.target.value);
+          <div className="mb-4">
+            <AdvancedTableToolbar
+              searchQuery={search}
+              onSearchChange={(q) => {
+                setSearch(q);
+                setPage(1);
+              }}
+              searchPlaceholder="Cari kode atau nama transaksi, pihak terkait, siklus..."
+              sortValue={sortBy}
+              onSortChange={(val) => {
+                setSortBy(val);
+                setPage(1);
+              }}
+              sortOptions={[
+                { value: 'default', label: 'Urutan Default' },
+                { value: 'newest', label: 'Terbaru' },
+                { value: 'oldest', label: 'Terlama' },
+                { value: 'name_asc', label: 'Kategori A–Z' },
+                { value: 'name_desc', label: 'Kategori Z–A' },
+                { value: 'value_desc', label: 'Nilai Tertinggi' },
+                { value: 'value_asc', label: 'Nilai Terendah' },
+                { value: 'status', label: 'Status Bayar' },
+              ] satisfies SortOption[]}
+              filters={[
+                {
+                  id: 'tx_kind',
+                  label: 'Jenis Transaksi',
+                  value: kindFilter,
+                  onChange: (val) => {
+                    setKindFilter(val);
+                    setPage(1);
+                  },
+                  allLabel: 'Semua Jenis',
+                  options: Array.from(
+                    new Map(masterTxTypes.map((t) => [t.kind, { value: t.kind, label: t.name }])).values(),
+                  ),
+                },
+                {
+                  id: 'pay_status',
+                  label: 'Status Pembayaran',
+                  value: payFilter,
+                  onChange: (val) => {
+                    setPayFilter(val);
+                    setPage(1);
+                  },
+                  allLabel: 'Semua Status Bayar',
+                  options: masterPaymentStatuses
+                    .filter((s) => ['paid', 'partial', 'unpaid', 'overdue'].includes(s.code))
+                    .map((s) => ({ value: s.code, label: s.name })),
+                },
+                ...(masterCycles.length > 0
+                  ? [
+                      {
+                        id: 'cycle',
+                        label: 'Siklus Produksi',
+                        value: cycleFilter,
+                        onChange: (val: string) => {
+                          setCycleFilter(val);
+                          setPage(1);
+                        },
+                        allLabel: 'Semua Siklus',
+                        options: masterCycles.map((c) => ({
+                          value: c.cycleCode,
+                          label: `${c.cycleCode} (${c.kumbung})`,
+                        })),
+                      },
+                    ]
+                  : []),
+                {
+                  id: 'post_status',
+                  label: 'Status Posting',
+                  value: statusFilter,
+                  onChange: (val) => {
+                    setStatusFilter(val);
+                    setPage(1);
+                  },
+                  allLabel: 'Semua Status Posting',
+                  options: [
+                    { value: 'posted', label: 'Posted' },
+                    { value: 'draft', label: 'Draft' },
+                    { value: 'pending_approval', label: 'Pending Approval' },
+                    { value: 'reversed', label: 'Reversed' },
+                  ],
+                },
+              ]}
+              dateRange={{
+                startDate: dateFrom,
+                endDate: dateTo,
+                onStartDateChange: (val) => {
+                  setDateFrom(val);
                   setPage(1);
-                }}
-                placeholder="Cari ID, deskripsi, pihak terkait, kategori..."
-                className="w-full pl-8 pr-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
-              />
-            </div>
-            <select
-              value={kindFilter}
-              onChange={(e) => {
-                setKindFilter(e.target.value as 'all' | TransactionKind);
+                },
+                onEndDateChange: (val) => {
+                  setDateTo(val);
+                  setPage(1);
+                },
+              }}
+              onResetFilters={() => {
+                setSearch('');
+                setKindFilter('all');
+                setPayFilter('all');
+                setCycleFilter('all');
+                setStatusFilter('all');
+                setDateFrom('');
+                setDateTo('');
+                setSortBy('default');
                 setPage(1);
               }}
-              className="px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              <option value="all">Semua Jenis</option>
-              {accountingConfig.txTypes.map((t) => (
-                <option key={t.kind} value={t.kind}>{t.label}</option>
-              ))}
-            </select>
-            <select
-              value={payFilter}
-              onChange={(e) => {
-                setPayFilter(e.target.value as typeof payFilter);
-                setPage(1);
-              }}
-              className="px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              <option value="all">Semua Status Bayar</option>
-              <option value="paid">Lunas</option>
-              <option value="partial">Dibayar Sebagian</option>
-              <option value="unpaid">Belum Dibayar</option>
-              <option value="overdue">Jatuh Tempo</option>
-            </select>
-            <select
-              value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value as typeof statusFilter);
-                setPage(1);
-              }}
-              className="px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              <option value="all">Semua Status Posting</option>
-              <option value="posted">Posted</option>
-              <option value="draft">Draft</option>
-              <option value="pending_approval">Pending Approval</option>
-              <option value="reversed">Reversed</option>
-            </select>
+              totalCount={transactions.length}
+              filteredCount={filteredTx.length}
+              entityLabel="transaksi"
+            />
           </div>
 
           {pagedTx.length === 0 ? (
@@ -682,7 +1359,11 @@ export function TransactionsAccountingView({
                       <th className="py-2 pr-3">Jenis &amp; Kategori</th>
                       <th className="py-2 pr-3">Pemilik / Pihak</th>
                       <th className="py-2 pr-3 text-right">
-                        <button type="button" onClick={() => setSortAsc((v) => !v)} className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setSortBy((v) => (v === 'value_desc' ? 'value_asc' : 'value_desc'))}
+                          className="inline-flex items-center gap-1"
+                        >
                           Total <ArrowDownUp className="w-3 h-3" />
                         </button>
                       </th>
@@ -729,11 +1410,30 @@ export function TransactionsAccountingView({
                                 type="button"
                                 onClick={() => {
                                   setEditingDraft(t);
-                                  switchSub('input_transaksi');
+                                  setTxModalOpen(true);
                                 }}
-                                className="text-[#BB8A52] font-semibold hover:underline"
+                                title="Edit Draft Transaksi"
+                                className="inline-flex items-center gap-1 text-[#BB8A52] font-semibold hover:underline"
                               >
-                                Lanjut Draft
+                                <Edit2 className="w-3 h-3" />
+                                Edit
+                              </button>
+                            )}
+                            {canDeleteRecords && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDeleteTarget({
+                                    collection: 'transactions',
+                                    docId: t.id,
+                                    label: `${t.txNumber || t.id.slice(-8)} · ${t.category} (${formatIdr(t.amount)})`,
+                                  })
+                                }
+                                title="Hapus Transaksi"
+                                aria-label="Hapus Transaksi"
+                                className="p-1 rounded text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             )}
                           </div>
@@ -760,85 +1460,70 @@ export function TransactionsAccountingView({
 
       {/* 4. JURNAL UMUM */}
       {subTab === 'jurnal_umum' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <PanelCard title="Posting Jurnal Manual Seimbang" subtitle="Debit wajib sama dengan Kredit">
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const amt = Number(jAmount);
-                if (!Number.isFinite(amt) || amt <= 0) {
-                  onNotify('Nominal jurnal harus > 0.', 'error');
-                  return;
-                }
-                await createTenantDoc(tenantId, 'journal_entries', uid, 'jrn', {
-                  date: jDate,
-                  reference: jRef.trim() || `JRN-${Date.now().toString().slice(-5)}`,
-                  description: jDesc.trim() || 'Jurnal Umum',
-                  entryType: jType,
-                  status: 'posted',
-                  debitTotal: amt,
-                  creditTotal: amt,
-                  lines: [
-                    { accountCode: jDebitAcc.split(' - ')[0], accountName: jDebitAcc, debit: amt, credit: 0 },
-                    { accountCode: jCreditAcc.split(' - ')[0], accountName: jCreditAcc, debit: 0, credit: amt },
+        <PanelCard
+          title="Daftar Jurnal Umum"
+          subtitle={`Total Debit ${formatIdr(journalTotals.debit)} · Kredit ${formatIdr(journalTotals.credit)}`}
+        >
+          <div className="space-y-4">
+            <TableToolbar
+              searchQuery={journalSearch}
+              onSearchChange={setJournalSearch}
+              searchPlaceholder="Cari referensi, uraian, atau nama akun..."
+              sortValue={journalSort}
+              onSortChange={setJournalSort}
+              sortOptions={DEFAULT_SORT_OPTIONS}
+              filters={[
+                {
+                  id: 'entryType',
+                  label: 'Tipe',
+                  value: journalTypeFilter,
+                  onChange: setJournalTypeFilter,
+                  options: [
+                    { value: 'all', label: 'Semua Tipe' },
+                    { value: 'general', label: 'Jurnal Umum' },
+                    { value: 'adjusting', label: 'Penyesuaian' },
+                    { value: 'correcting', label: 'Koreksi' },
+                    { value: 'auto', label: 'Otomatis Transaksi' },
                   ],
-                });
-                setJRef('');
-                setJDesc('');
-                setJAmount('');
-                onNotify('Jurnal seimbang berhasil diposting.');
-                await onRefresh();
+                },
+              ]}
+              onResetFilters={() => {
+                setJournalSearch('');
+                setJournalSort('newest');
+                setJournalTypeFilter('all');
               }}
-              className="space-y-3 text-xs"
-            >
-              <div className="grid grid-cols-2 gap-2">
-                <input type="date" value={jDate} onChange={(e) => setJDate(e.target.value)} className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                <select value={jType} onChange={(e) => setJType(e.target.value as JournalEntry['entryType'])} className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                  <option value="general">Jurnal Umum</option>
-                  <option value="adjusting">Penyesuaian</option>
-                  <option value="correcting">Koreksi</option>
-                </select>
-              </div>
-              <input value={jDebitAcc} onChange={(e) => setJDebitAcc(e.target.value)} placeholder="Akun Debit" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              <input value={jCreditAcc} onChange={(e) => setJCreditAcc(e.target.value)} placeholder="Akun Kredit" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              <input type="number" min="1" required value={jAmount} onChange={(e) => setJAmount(e.target.value)} placeholder="Nominal (IDR)" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-              <input value={jDesc} onChange={(e) => setJDesc(e.target.value)} placeholder="Uraian jurnal..." className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              <MotionButton type="submit" disabled={!canWriteFinance} className="w-full py-2.5 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
-                Posting Jurnal
-              </MotionButton>
-            </form>
-          </PanelCard>
+              totalCount={journals.length}
+              filteredCount={filteredJournals.length}
+              entityLabel="jurnal"
+              canAdd={canControlFinance}
+              addButtonLabel="Posting Jurnal Manual"
+              onAddClick={() => setJournalFormModal({ open: true, editing: null })}
+            />
 
-          <PanelCard title="Daftar Jurnal Umum" subtitle={`Total Debit ${formatIdr(journalTotals.debit)} · Kredit ${formatIdr(journalTotals.credit)}`} className="lg:col-span-2">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead>
-                  <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
-                    <th className="py-2 pr-3">Tanggal</th>
-                    <th className="py-2 pr-3">Referensi</th>
-                    <th className="py-2 pr-3">Uraian &amp; Baris</th>
-                    <th className="py-2 pr-3 text-right">Debit</th>
-                    <th className="py-2 text-right">Kredit</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
-                  {journals.map((j) => (
-                    <tr key={j.id}>
-                      <td className="py-2.5 pr-3 font-mono">{j.date}</td>
-                      <td className="py-2.5 pr-3 font-mono">{j.reference}</td>
-                      <td className="py-2.5 pr-3">
-                        <div className="font-medium">{j.description}</div>
-                        <div className="text-[#5B6D62]">{j.lines?.map((l) => l.accountName).join(' → ')}</div>
-                      </td>
-                      <td className="py-2.5 pr-3 text-right font-mono">{formatIdr(j.debitTotal)}</td>
-                      <td className="py-2.5 text-right font-mono">{formatIdr(j.creditTotal)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </PanelCard>
-        </div>
+            <DataTable
+              data={filteredJournals}
+              columns={journalColumns}
+              canEdit={canControlFinance}
+              canDelete={canDeleteRecords}
+              canEditRow={(j) => j.entryType !== 'auto' && !j.linkedTxId}
+              canDeleteRow={(j) => j.entryType !== 'auto' && !j.linkedTxId}
+              onEdit={(row) => setJournalFormModal({ open: true, editing: row })}
+              onDelete={(row) =>
+                setDeleteTarget({
+                  collection: 'journal_entries',
+                  docId: row.id,
+                  label: `${row.reference} · ${row.description}`,
+                })
+              }
+              emptyTitle="Belum Ada Jurnal Umum"
+              emptyDescription="Posting jurnal manual atau catat transaksi untuk membentuk buku jurnal otomatis."
+              emptyActionLabel={canControlFinance ? 'Posting Jurnal Manual' : undefined}
+              onEmptyAction={
+                canControlFinance ? () => setJournalFormModal({ open: true, editing: null }) : undefined
+              }
+            />
+          </div>
+        </PanelCard>
       )}
 
       {/* 5. BUKU BESAR */}
@@ -1154,200 +1839,205 @@ export function TransactionsAccountingView({
 
       {/* 13. CAPEX */}
       {subTab === 'capex' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <PanelCard title="Registrasi Aset CAPEX" subtitle="Pisahkan belanja modal aset & jadwal penyusutan garis lurus">
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const cost = Number(aCost);
-                const life = Number(aLife);
-                if (!aName.trim() || cost <= 0 || life <= 0) {
-                  onNotify('Lengkapi nama aset, nilai perolehan > 0, dan masa manfaat.', 'error');
-                  return;
-                }
-                await createTenantDoc(tenantId, 'assets', uid, 'ast', {
-                  name: aName.trim(),
-                  category: aCat,
-                  acquisitionDate: aDate,
-                  acquisitionCost: cost,
-                  usefulLifeMonths: life,
-                  residualValue: Number(aResidual || 0),
-                  depreciationMethod: 'straight_line',
-                  condition: 'good',
-                  nextMaintenanceDate: todayIso(),
-                  maintenanceCostTotal: 0,
-                  location: aLoc,
-                });
-                setAName('');
-                setACost('');
-                onNotify('Aset CAPEX berhasil didaftarkan.');
-                await onRefresh();
+        <PanelCard
+          title="Register Aset CAPEX & Penyusutan Bulanan"
+          subtitle={`Total Perolehan: ${formatIdr(totalAssetCost)} · Penyusutan Bulanan Total: ${formatIdr(monthlyDep)}`}
+        >
+          <div className="space-y-4">
+            <TableToolbar
+              searchQuery={capexSearch}
+              onSearchChange={setCapexSearch}
+              searchPlaceholder="Cari nama, kategori, kode, atau lokasi aset..."
+              sortValue={capexSort}
+              onSortChange={setCapexSort}
+              sortOptions={DEFAULT_SORT_OPTIONS}
+              filters={[
+                {
+                  id: 'condition',
+                  label: 'Kondisi',
+                  value: capexCondFilter,
+                  onChange: setCapexCondFilter,
+                  options: [
+                    { value: 'all', label: 'Semua Kondisi' },
+                    { value: 'good', label: 'Baik' },
+                    { value: 'needs_maintenance', label: 'Perlu Perawatan' },
+                    { value: 'damaged', label: 'Rusak' },
+                  ],
+                },
+              ]}
+              onResetFilters={() => {
+                setCapexSearch('');
+                setCapexSort('newest');
+                setCapexCondFilter('all');
               }}
-              className="space-y-3 text-xs"
-            >
-              <input required value={aName} onChange={(e) => setAName(e.target.value)} placeholder="Nama Aset (mis. Bangunan Kumbung 3)" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              <div className="grid grid-cols-2 gap-2">
-                <input value={aCat} onChange={(e) => setACat(e.target.value)} placeholder="Kategori" className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                <input type="date" value={aDate} onChange={(e) => setADate(e.target.value)} className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <input type="number" required value={aCost} onChange={(e) => setACost(e.target.value)} placeholder="Nilai Perolehan" className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                <input type="number" required value={aLife} onChange={(e) => setALife(e.target.value)} placeholder="Umur (Bln)" className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <input type="number" value={aResidual} onChange={(e) => setAResidual(e.target.value)} placeholder="Residu" className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                <input value={aLoc} onChange={(e) => setALoc(e.target.value)} placeholder="Lokasi" className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              </div>
-              <button type="submit" disabled={!canWriteFinance} className="w-full py-2.5 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
-                Daftarkan Aset CAPEX
-              </button>
-            </form>
-          </PanelCard>
+              totalCount={assets.length}
+              filteredCount={filteredAssets.length}
+              entityLabel="aset CAPEX"
+              canAdd={canWriteFinance}
+              addButtonLabel="Registrasi Aset CAPEX"
+              onAddClick={() => setCapexFormModal({ open: true, editing: null })}
+            />
 
-          <PanelCard title="Register Aset & Penyusutan Bulanan" subtitle={`Penyusutan Bulanan Total: ${formatIdr(monthlyDep)}`} className="lg:col-span-2">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead>
-                  <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
-                    <th className="py-2 pr-3">Nama Aset</th>
-                    <th className="py-2 pr-3">Tgl Beli</th>
-                    <th className="py-2 pr-3 text-right">Perolehan</th>
-                    <th className="py-2 pr-3 text-right">Susut/Bulan</th>
-                    <th className="py-2 text-right">Kondisi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
-                  {assets.map((a) => {
-                    const dep = (a.acquisitionCost - a.residualValue) / Math.max(1, a.usefulLifeMonths);
-                    return (
-                      <tr key={a.id}>
-                        <td className="py-2.5 pr-3">
-                          <div className="font-semibold">{a.name}</div>
-                          <div className="text-[#5B6D62]">{a.category} · {a.location}</div>
-                        </td>
-                        <td className="py-2.5 pr-3 font-mono">{a.acquisitionDate}</td>
-                        <td className="py-2.5 pr-3 text-right font-mono">{formatIdr(a.acquisitionCost)}</td>
-                        <td className="py-2.5 pr-3 text-right font-mono">{formatIdr(dep)}</td>
-                        <td className="py-2.5 text-right uppercase">{a.condition}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </PanelCard>
-        </div>
+            <DataTable
+              data={filteredAssets}
+              columns={capexColumns}
+              canEdit={canWriteFinance}
+              canDelete={canDeleteRecords}
+              onEdit={(row) => setCapexFormModal({ open: true, editing: row })}
+              onDelete={(row) =>
+                setDeleteTarget({
+                  collection: 'assets',
+                  docId: row.id,
+                  label: `${row.name} (${formatIdr(row.acquisitionCost)})`,
+                  allowSoftDeactivate: true,
+                })
+              }
+              emptyTitle="Belum Ada Aset CAPEX"
+              emptyDescription="Daftarkan aset bangunan, peralatan, atau mesin produksi untuk memantau penyusutan."
+              emptyActionLabel={canWriteFinance ? 'Registrasi Aset CAPEX' : undefined}
+              onEmptyAction={
+                canWriteFinance ? () => setCapexFormModal({ open: true, editing: null }) : undefined
+              }
+            />
+          </div>
+        </PanelCard>
       )}
 
       {/* 14. OPEX */}
       {subTab === 'opex' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <PanelCard title="Anggaran OPEX Siklus" subtitle="Tetapkan batas biaya operasional per kategori">
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const amt = Number(bAmount);
-                if (!Number.isFinite(amt) || amt <= 0) return;
-                await createTenantDoc(tenantId, 'opex_budgets', uid, 'bdg', {
-                  cycle: bCycle,
-                  period: bCycle,
-                  category: bCategory,
-                  budgetAmount: amt,
-                  notes: 'Anggaran OPEX siklus',
-                });
-                setBAmount('');
-                onNotify('Anggaran OPEX disimpan.');
-                await onRefresh();
-              }}
-              className="space-y-3 text-xs"
-            >
-              <input value={bCycle} onChange={(e) => setBCycle(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-              <select value={bCategory} onChange={(e) => setBCategory(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                {accountingConfig.categories.map((c) => (
-                  <option key={c.name} value={c.name}>{c.name}</option>
-                ))}
-              </select>
-              <input type="number" required min="1" value={bAmount} onChange={(e) => setBAmount(e.target.value)} placeholder="Nominal Anggaran (IDR)" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-              <button type="submit" disabled={!canWriteFinance} className="w-full py-2.5 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
-                Simpan Anggaran
-              </button>
-            </form>
-          </PanelCard>
+        <PanelCard
+          title="Budget vs Actual OPEX"
+          subtitle="Pantau batas anggaran operasional siklus dan deteksi overbudget otomatis"
+        >
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <KpiMetric
+                label="Total Anggaran"
+                value={formatIdr(summary.budgetTotal)}
+                layoutId="kpi-acc-opex-budget"
+                onClick={() => openAccountingDrilldown('opex_budget', 'kpi-acc-opex-budget')}
+              />
+              <KpiMetric
+                label="Realisasi OPEX"
+                value={formatIdr(summary.totalOpex)}
+                tone={summary.totalOpex > summary.budgetTotal && summary.budgetTotal > 0 ? 'danger' : 'neutral'}
+                layoutId="kpi-acc-opex-actual"
+                onClick={() => openAccountingDrilldown('opex_actual', 'kpi-acc-opex-actual')}
+              />
+              <KpiMetric
+                label="OPEX per KG"
+                value={formatIdr(summary.totalHarvestKg > 0 ? summary.totalOpex / summary.totalHarvestKg : 0)}
+                layoutId="kpi-acc-opex-perkg"
+                onClick={() => openAccountingDrilldown('opex_per_kg', 'kpi-acc-opex-perkg')}
+              />
+            </div>
 
-          <PanelCard title="Budget vs Actual OPEX" className="lg:col-span-2">
-            <div className="grid grid-cols-3 gap-3 mb-4">
-              <KpiMetric label="Total Anggaran" value={formatIdr(summary.budgetTotal)} />
-              <KpiMetric label="Realisasi OPEX" value={formatIdr(summary.totalOpex)} tone={summary.totalOpex > summary.budgetTotal && summary.budgetTotal > 0 ? 'danger' : 'neutral'} />
-              <KpiMetric label="OPEX per KG" value={formatIdr(summary.totalHarvestKg > 0 ? summary.totalOpex / summary.totalHarvestKg : 0)} />
-            </div>
-            <div className="divide-y divide-[#EBF0EC] dark:divide-[#183025] text-xs">
-              {budgets.map((b) => {
-                const actualForCat = transactions
-                  .filter((t) => t.type === 'expense' && t.category === b.category && t.status === 'posted')
-                  .reduce((s, t) => s + t.amount, 0);
-                const over = actualForCat > b.budgetAmount;
-                return (
-                  <div key={b.id} className="py-3 flex items-center justify-between gap-4">
-                    <div>
-                      <div className="font-semibold">{b.category}</div>
-                      <div className="text-[#5B6D62]">Siklus {b.cycle}</div>
-                    </div>
-                    <div className="text-right font-mono">
-                      <div>Realisasi: <strong className={over ? 'text-red-600' : ''}>{formatIdr(actualForCat)}</strong> / {formatIdr(b.budgetAmount)}</div>
-                      {over && <div className="text-red-600 font-sans">Overbudget Alert</div>}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </PanelCard>
-        </div>
+            <TableToolbar
+              searchQuery={opexSearch}
+              onSearchChange={setOpexSearch}
+              searchPlaceholder="Cari kategori atau siklus anggaran..."
+              sortValue={opexSort}
+              onSortChange={setOpexSort}
+              sortOptions={DEFAULT_SORT_OPTIONS}
+              onResetFilters={() => {
+                setOpexSearch('');
+                setOpexSort('newest');
+              }}
+              totalCount={budgets.length}
+              filteredCount={filteredBudgets.length}
+              entityLabel="pos anggaran"
+              canAdd={canControlFinance}
+              addButtonLabel="Tambah Anggaran OPEX"
+              onAddClick={() => setOpexFormModal({ open: true, editing: null })}
+            />
+
+            <DataTable
+              data={filteredBudgets}
+              columns={opexColumns}
+              canEdit={canControlFinance}
+              canDelete={canDeleteRecords}
+              onEdit={(row) => setOpexFormModal({ open: true, editing: row })}
+              onDelete={(row) =>
+                setDeleteTarget({
+                  collection: 'opex_budgets',
+                  docId: row.id,
+                  label: `${row.category} · Siklus ${row.cycle}`,
+                })
+              }
+              emptyTitle="Belum Ada Anggaran OPEX"
+              emptyDescription="Tetapkan plafon anggaran per kategori biaya untuk memantau realisasi OPEX."
+              emptyActionLabel={canControlFinance ? 'Tambah Anggaran OPEX' : undefined}
+              onEmptyAction={
+                canControlFinance ? () => setOpexFormModal({ open: true, editing: null }) : undefined
+              }
+            />
+          </div>
+        </PanelCard>
       )}
 
       {/* 15. PERIODE AKUNTANSI */}
       {subTab === 'periode' && (
-        <PanelCard title="Financial Period Locking" subtitle="Kunci periode yang telah tutup buku untuk menjaga integritas laporan">
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              await createTenantDoc(tenantId, 'financial_periods', uid, 'per', {
-                periodName: pName,
-                startDate: pStart,
-                endDate: pEnd,
-                status: 'locked',
-                lockedBy: userEmail,
-              });
-              await logTenantAudit({
-                tenantId,
-                actorUid: uid,
-                actorEmail: userEmail,
-                role,
-                module: 'Periode Akuntansi',
-                action: 'LOCK_PERIOD',
-                beforeValue: 'open',
-                afterValue: `locked (${pStart} s/d ${pEnd})`,
-                reason: 'Tutup buku periode akuntansi',
-              });
-              onNotify(`Periode ${pName} dikunci.`);
-              await onRefresh();
-            }}
-            className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs mb-4"
-          >
-            <input value={pName} onChange={(e) => setPName(e.target.value)} placeholder="2026-12" className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-            <input type="date" value={pStart} onChange={(e) => setPStart(e.target.value)} className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-            <input type="date" value={pEnd} onChange={(e) => setPEnd(e.target.value)} className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-            <button type="submit" disabled={!canControlFinance} className="inline-flex items-center justify-center gap-1.5 py-2 px-4 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
-              <Lock className="w-3.5 h-3.5" />
-              Kunci Periode
-            </button>
-          </form>
-          <div className="divide-y divide-[#EBF0EC] dark:divide-[#183025] text-xs">
-            {periods.map((p) => (
-              <div key={p.id} className="py-2.5 flex items-center justify-between">
-                <span>{p.periodName} ({p.startDate} → {p.endDate}) · oleh {p.lockedBy}</span>
-                <span className="uppercase font-mono font-semibold text-[#BB8A52]">{p.status}</span>
-              </div>
-            ))}
+        <PanelCard
+          title="Financial Period Locking"
+          subtitle="Kunci periode yang telah tutup buku untuk menjaga integritas laporan"
+        >
+          <div className="space-y-4">
+            <TableToolbar
+              searchQuery={periodSearch}
+              onSearchChange={setPeriodSearch}
+              searchPlaceholder="Cari nama periode atau petugas..."
+              sortValue={periodSort}
+              onSortChange={setPeriodSort}
+              sortOptions={[
+                { value: 'newest', label: 'Periode Terbaru' },
+                { value: 'oldest', label: 'Periode Terlama' },
+              ]}
+              filters={[
+                {
+                  id: 'status',
+                  label: 'Status',
+                  value: periodStatusFilter,
+                  onChange: setPeriodStatusFilter,
+                  options: [
+                    { value: 'all', label: 'Semua Status' },
+                    { value: 'locked', label: 'Terkunci' },
+                    { value: 'open', label: 'Terbuka' },
+                  ],
+                },
+              ]}
+              onResetFilters={() => {
+                setPeriodSearch('');
+                setPeriodSort('newest');
+                setPeriodStatusFilter('all');
+              }}
+              totalCount={periods.length}
+              filteredCount={filteredPeriods.length}
+              entityLabel="periode"
+              canAdd={canControlFinance}
+              addButtonLabel="Kunci Periode Baru"
+              onAddClick={() => setPeriodFormModal({ open: true, editing: null })}
+            />
+
+            <DataTable
+              data={filteredPeriods}
+              columns={periodColumns}
+              canEdit={canControlFinance}
+              canDelete={canDeleteRecords}
+              onEdit={(row) => setPeriodFormModal({ open: true, editing: row })}
+              onDelete={(row) =>
+                setDeleteTarget({
+                  collection: 'financial_periods',
+                  docId: row.id,
+                  label: `Periode ${row.periodName} (${row.startDate} → ${row.endDate})`,
+                })
+              }
+              emptyTitle="Semua Periode Terbuka"
+              emptyDescription="Belum ada periode akuntansi yang dicatat atau dikunci."
+              emptyActionLabel={canControlFinance ? 'Kunci Periode Baru' : undefined}
+              onEmptyAction={
+                canControlFinance ? () => setPeriodFormModal({ open: true, editing: null }) : undefined
+              }
+            />
           </div>
         </PanelCard>
       )}
@@ -1576,6 +2266,7 @@ export function TransactionsAccountingView({
       <MotionModal
         open={Boolean(settleTarget)}
         onClose={() => setSettleTarget(null)}
+        hasUnsavedChanges={Boolean(settleNotes.trim())}
         title={settleTarget ? `Pelunasan ${settleTarget.kind === 'receivable' ? 'Piutang' : 'Utang'} · ${settleTarget.ref}` : ''}
         subtitle={settleTarget ? `${settleTarget.party} · Sisa tagihan ${formatIdr(settleTarget.remaining)}` : undefined}
         maxWidthClass="max-w-md"
@@ -1601,14 +2292,14 @@ export function TransactionsAccountingView({
                 ))}
               </select>
               <select value={settleMethod} onChange={(e) => setSettleMethod(e.target.value)} className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                <option value="Transfer Bank">Transfer Bank</option>
-                <option value="Tunai">Tunai</option>
-                <option value="QRIS">QRIS</option>
+                {paymentMethods.map((pm) => (
+                  <option key={pm.code} value={pm.name}>{pm.name}</option>
+                ))}
               </select>
             </div>
             <input value={settleNotes} onChange={(e) => setSettleNotes(e.target.value)} placeholder="Catatan pelunasan..." className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setSettleTarget(null)} className="px-3.5 py-2 rounded-lg border">Batal</button>
+              <button type="button" onClick={() => setSettleTarget(null)} className="px-3.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435]">Batal</button>
               <MotionButton type="submit" motionState={settling ? 'loading' : 'idle'} className="px-4 py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold">
                 Simpan Pembayaran
               </MotionButton>
@@ -1616,6 +2307,388 @@ export function TransactionsAccountingView({
           </form>
         )}
       </MotionModal>
+
+      {/* Modal Tambah Transaksi 13-Field */}
+      <MotionModal
+        open={txModalOpen}
+        onClose={() => setTxModalOpen(false)}
+        title="Catat Transaksi Keuangan Terstruktur"
+        subtitle="Otomatis menghitung total item dan membuat jurnal double-entry"
+        maxWidthClass="max-w-4xl"
+      >
+        <StructuredTransactionForm
+          tenantId={tenantId}
+          uid={uid}
+          userEmail={userEmail}
+          userDisplayName={userDisplayName}
+          role={role}
+          accountingConfig={accountingConfig}
+          masterItems={masterItems}
+          baglogs={baglogs}
+          inventory={inventory}
+          employees={employees}
+          customers={customers}
+          suppliers={suppliers}
+          investors={investors}
+          periods={periods}
+          editingDraft={editingDraft}
+          onCancelEdit={() => {
+            setEditingDraft(null);
+            setTxModalOpen(false);
+          }}
+          onSaved={async () => {
+            await onRefresh();
+            setTxModalOpen(false);
+          }}
+          onNotify={onNotify}
+        />
+      </MotionModal>
+
+      {/* Universal Form: Jurnal Manual Seimbang */}
+      <UniversalFormModal
+        open={journalFormModal.open}
+        mode={journalFormModal.editing ? 'edit' : 'create'}
+        title={
+          journalFormModal.editing
+            ? `Edit Jurnal · ${journalFormModal.editing.reference}`
+            : 'Posting Jurnal Manual Seimbang'
+        }
+        subtitle="Total Debit dan Kredit wajib seimbang sebelum diposting"
+        fields={journalFields}
+        initialValues={
+          journalFormModal.editing
+            ? {
+                date: journalFormModal.editing.date,
+                entryType: journalFormModal.editing.entryType,
+                reference: journalFormModal.editing.reference,
+                amount: journalFormModal.editing.debitTotal,
+                debitAccount:
+                  journalFormModal.editing.lines?.[0]?.accountName || '5201 - Biaya Operasional',
+                creditAccount:
+                  journalFormModal.editing.lines?.[1]?.accountName || '1101 - Kas Operasional',
+                description: journalFormModal.editing.description,
+              }
+            : {
+                date: todayIso(),
+                entryType: 'general',
+                reference: '',
+                amount: '',
+                debitAccount: '5201 - Biaya Operasional',
+                creditAccount: '1101 - Kas Operasional',
+                description: '',
+              }
+        }
+        onClose={() => setJournalFormModal({ open: false, editing: null })}
+        onSubmit={async (vals, idempotencyKey) => {
+          const editing = journalFormModal.editing;
+          const tid = showLoading(STANDARD_TOAST_MESSAGES.loading);
+          try {
+            const amt = Number(vals.amount || 0);
+            const debitName = String(vals.debitAccount || '').trim();
+            const creditName = String(vals.creditAccount || '').trim();
+            await saveCrudRecord({
+              tenantId,
+              collection: 'journal_entries',
+              docId: editing?.id,
+              idempotencyKey,
+              payload: {
+                date: String(vals.date || todayIso()),
+                reference:
+                  String(vals.reference || '').trim() ||
+                  editing?.reference ||
+                  `JRN-${Date.now().toString().slice(-5)}`,
+                description: String(vals.description || '').trim(),
+                entryType: String(vals.entryType || 'general'),
+                status: 'posted',
+                debitTotal: amt,
+                creditTotal: amt,
+                lines: [
+                  {
+                    accountCode: debitName.split(' - ')[0] || '5201',
+                    accountName: debitName,
+                    debit: amt,
+                    credit: 0,
+                  },
+                  {
+                    accountCode: creditName.split(' - ')[0] || '1101',
+                    accountName: creditName,
+                    debit: 0,
+                    credit: amt,
+                  },
+                ],
+              },
+            });
+            resolveToast(
+              tid,
+              editing ? STANDARD_TOAST_MESSAGES.updated : 'Jurnal seimbang berhasil diposting.',
+              'success',
+            );
+            await onRefresh();
+          } catch (err) {
+            resolveToast(
+              tid,
+              err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error,
+              'error',
+            );
+            throw err;
+          }
+        }}
+      />
+
+      {/* Universal Form: Aset CAPEX */}
+      <UniversalFormModal
+        open={capexFormModal.open}
+        mode={capexFormModal.editing ? 'edit' : 'create'}
+        title={
+          capexFormModal.editing
+            ? `Edit Aset CAPEX · ${capexFormModal.editing.name}`
+            : 'Registrasi Aset CAPEX Baru'
+        }
+        subtitle="Nilai perolehan & umur ekonomis untuk kalkulasi penyusutan garis lurus"
+        fields={capexFields}
+        initialValues={
+          capexFormModal.editing
+            ? {
+                name: capexFormModal.editing.name,
+                category: capexFormModal.editing.category,
+                acquisitionDate: capexFormModal.editing.acquisitionDate,
+                acquisitionCost: capexFormModal.editing.acquisitionCost,
+                usefulLifeMonths: capexFormModal.editing.usefulLifeMonths,
+                residualValue: capexFormModal.editing.residualValue,
+                location: capexFormModal.editing.location,
+                condition: capexFormModal.editing.condition,
+              }
+            : {
+                name: '',
+                category: assetCategories[0] || 'Bangunan Kumbung',
+                acquisitionDate: todayIso(),
+                acquisitionCost: '',
+                usefulLifeMonths: 60,
+                residualValue: 0,
+                location: 'Kumbung 1',
+                condition: 'good',
+              }
+        }
+        onClose={() => setCapexFormModal({ open: false, editing: null })}
+        onSubmit={async (vals, idempotencyKey) => {
+          const editing = capexFormModal.editing;
+          const tid = showLoading(STANDARD_TOAST_MESSAGES.loading);
+          try {
+            await saveCrudRecord({
+              tenantId,
+              collection: 'assets',
+              docId: editing?.id,
+              idempotencyKey,
+              payload: {
+                assetCode: editing?.assetCode || `AST-${Date.now().toString().slice(-4)}`,
+                name: String(vals.name || '').trim(),
+                category: String(vals.category || '').trim(),
+                acquisitionDate: String(vals.acquisitionDate || todayIso()),
+                acquisitionCost: Number(vals.acquisitionCost || 0),
+                usefulLifeMonths: Number(vals.usefulLifeMonths || 60),
+                residualValue: Number(vals.residualValue || 0),
+                depreciationMethod: 'straight_line',
+                condition: String(vals.condition || 'good'),
+                status: editing?.status || 'active',
+                nextMaintenanceDate: editing?.nextMaintenanceDate || todayIso(),
+                maintenanceCostTotal: editing?.maintenanceCostTotal || 0,
+                location: String(vals.location || '').trim(),
+              },
+            });
+            resolveToast(
+              tid,
+              editing ? STANDARD_TOAST_MESSAGES.updated : STANDARD_TOAST_MESSAGES.created,
+              'success',
+            );
+            await onRefresh();
+          } catch (err) {
+            resolveToast(
+              tid,
+              err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error,
+              'error',
+            );
+            throw err;
+          }
+        }}
+      />
+
+      {/* Universal Form: Anggaran OPEX */}
+      <UniversalFormModal
+        open={opexFormModal.open}
+        mode={opexFormModal.editing ? 'edit' : 'create'}
+        title={
+          opexFormModal.editing
+            ? `Edit Anggaran OPEX · ${opexFormModal.editing.category}`
+            : 'Tambah Anggaran OPEX Siklus'
+        }
+        subtitle="Tetapkan plafon biaya operasional per kategori & siklus"
+        fields={opexFields}
+        initialValues={
+          opexFormModal.editing
+            ? {
+                cycle: opexFormModal.editing.cycle,
+                category: opexFormModal.editing.category,
+                budgetAmount: opexFormModal.editing.budgetAmount,
+                notes: opexFormModal.editing.notes || '',
+              }
+            : {
+                cycle: todayIso().slice(0, 7),
+                category: accountingConfig.categories[0]?.name || 'Operasional Kumbung',
+                budgetAmount: '',
+                notes: 'Anggaran OPEX siklus',
+              }
+        }
+        onClose={() => setOpexFormModal({ open: false, editing: null })}
+        onSubmit={async (vals, idempotencyKey) => {
+          const editing = opexFormModal.editing;
+          const tid = showLoading(STANDARD_TOAST_MESSAGES.loading);
+          try {
+            const cyc = String(vals.cycle || todayIso().slice(0, 7)).trim();
+            await saveCrudRecord({
+              tenantId,
+              collection: 'opex_budgets',
+              docId: editing?.id,
+              idempotencyKey,
+              payload: {
+                cycle: cyc,
+                period: cyc,
+                category: String(vals.category || '').trim(),
+                budgetAmount: Number(vals.budgetAmount || 0),
+                notes: String(vals.notes || '').trim(),
+              },
+            });
+            resolveToast(
+              tid,
+              editing ? STANDARD_TOAST_MESSAGES.updated : STANDARD_TOAST_MESSAGES.created,
+              'success',
+            );
+            await onRefresh();
+          } catch (err) {
+            resolveToast(
+              tid,
+              err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error,
+              'error',
+            );
+            throw err;
+          }
+        }}
+      />
+
+      {/* Universal Form: Periode Akuntansi */}
+      <UniversalFormModal
+        open={periodFormModal.open}
+        mode={periodFormModal.editing ? 'edit' : 'create'}
+        title={
+          periodFormModal.editing
+            ? `Edit Periode · ${periodFormModal.editing.periodName}`
+            : 'Kunci Periode Akuntansi'
+        }
+        subtitle="Transaksi reguler pada periode terkunci akan ditolak otomatis oleh server"
+        fields={periodFields}
+        initialValues={
+          periodFormModal.editing
+            ? {
+                periodName: periodFormModal.editing.periodName,
+                status: periodFormModal.editing.status,
+                startDate: periodFormModal.editing.startDate,
+                endDate: periodFormModal.editing.endDate,
+              }
+            : {
+                periodName: todayIso().slice(0, 7),
+                status: 'locked',
+                startDate: `${todayIso().slice(0, 7)}-01`,
+                endDate: todayIso(),
+              }
+        }
+        onClose={() => setPeriodFormModal({ open: false, editing: null })}
+        onSubmit={async (vals, idempotencyKey) => {
+          const editing = periodFormModal.editing;
+          const tid = showLoading(STANDARD_TOAST_MESSAGES.loading);
+          try {
+            await saveCrudRecord({
+              tenantId,
+              collection: 'financial_periods',
+              docId: editing?.id,
+              idempotencyKey,
+              payload: {
+                periodName: String(vals.periodName || '').trim(),
+                startDate: String(vals.startDate || ''),
+                endDate: String(vals.endDate || ''),
+                status: String(vals.status || 'locked'),
+                lockedBy: userEmail,
+              },
+            });
+            resolveToast(
+              tid,
+              editing ? STANDARD_TOAST_MESSAGES.updated : `Periode ${vals.periodName} berhasil disimpan.`,
+              'success',
+            );
+            await onRefresh();
+          } catch (err) {
+            resolveToast(
+              tid,
+              err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error,
+              'error',
+            );
+            throw err;
+          }
+        }}
+      />
+
+      {/* Delete Confirmation Modal */}
+      <DeleteConfirmationModal
+        open={Boolean(deleteTarget)}
+        itemLabel={deleteTarget?.label}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirmDelete={async () => {
+          if (!deleteTarget) return;
+          const tid = showLoading(STANDARD_TOAST_MESSAGES.loading);
+          try {
+            await deleteCrudRecord({
+              tenantId,
+              collection: deleteTarget.collection,
+              docId: deleteTarget.docId,
+              mode: 'hard',
+            });
+            resolveToast(tid, STANDARD_TOAST_MESSAGES.deleted, 'success');
+            await onRefresh();
+          } catch (err) {
+            resolveToast(
+              tid,
+              err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error,
+              'error',
+            );
+            throw err;
+          }
+        }}
+        onConfirmSoftDeactivate={
+          deleteTarget?.allowSoftDeactivate
+            ? async () => {
+                if (!deleteTarget) return;
+                const tid = showLoading(STANDARD_TOAST_MESSAGES.loading);
+                try {
+                  await deleteCrudRecord({
+                    tenantId,
+                    collection: deleteTarget.collection,
+                    docId: deleteTarget.docId,
+                    mode: 'soft',
+                  });
+                  resolveToast(tid, STANDARD_TOAST_MESSAGES.deactivated, 'success');
+                  await onRefresh();
+                } catch (err) {
+                  resolveToast(
+                    tid,
+                    err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error,
+                    'error',
+                  );
+                  throw err;
+                }
+              }
+            : undefined
+        }
+      />
+
+      <KpiDrilldownModal data={drilldown} onClose={() => setDrilldown(null)} />
     </div>
   );
 }

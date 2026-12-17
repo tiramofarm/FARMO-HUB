@@ -47,7 +47,9 @@ import {
   computeSalesAnalytics,
   type DescriptiveStatBlock,
 } from '../../lib/statisticsEngine';
-import { createTenantDoc, deleteTenantDoc } from '../../services/tenantDataService';
+import { createTenantDoc } from '../../services/tenantDataService';
+import { deleteCrudRecord } from '../../services/crudService';
+import { STANDARD_TOAST_MESSAGES, useToast } from '../../context/ToastContext';
 import type {
   AssetRecord,
   BaglogBatch,
@@ -68,6 +70,10 @@ import { EmptyState, KpiMetric, PanelCard } from '../ui/Primitives';
 import { PeriodFilterBar } from '../common/PeriodFilterBar';
 import { MotionButton } from '../motion/MotionPrimitives';
 import { StatistikChartStudio } from './StatistikChartStudio';
+import { KpiDrilldownModal, type KpiDrilldownData } from '../dashboard/KpiDrilldownModal';
+import { DeleteConfirmationModal } from '../shared/DeleteConfirmationModal';
+import { buildBaglogSummaryRows } from '../../services/kpiService';
+import { inferTransactionKind, isTransactionPosted } from '../../lib/accountingConfig';
 
 interface StatistikViewProps {
   tenant: Tenant;
@@ -90,6 +96,7 @@ interface StatistikViewProps {
   profitSharing: ProfitSharingCycle[];
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+  onNavigate?: (tab: string) => void;
 }
 
 const SUB_TABS: Array<{ id: StatistikSubId; label: string; roles?: TenantRole[] }> = [
@@ -131,6 +138,7 @@ export function StatistikView({
   profitSharing,
   onRefresh,
   onNotify,
+  onNavigate,
 }: StatistikViewProps) {
   const [subTab, setSubTab] = useState<StatistikSubId>(activeSubTab);
   useEffect(() => {
@@ -155,7 +163,10 @@ export function StatistikView({
   const [saleCustFilter, setSaleCustFilter] = useState('');
   const [saleChannelFilter, setSaleChannelFilter] = useState('all');
   const [climateLocFilter, setClimateLocFilter] = useState('all');
+  const { showLoading, resolveToast } = useToast();
   const [selectedCorrId, setSelectedCorrId] = useState('temp_harvest');
+  const [activeKpiKey, setActiveKpiKey] = useState<string | null>(null);
+  const [climateDeleteTarget, setClimateDeleteTarget] = useState<{ id: string; label: string } | null>(null);
 
   // Climate Target Configurator Form
   const [tLocation, setTLocation] = useState('Kumbung 1');
@@ -359,7 +370,7 @@ export function StatistikView({
     onNotify(`Target iklim "${tLocation}" berhasil disimpan.`);
   };
 
-  const visibleSubTabs = SUB_TABS.filter((t) => !t.roles || t.roles.includes(role));
+  const activeSubLabel = SUB_TABS.find((t) => t.id === subTab)?.label || 'Ringkasan Data';
   const selectedDesc = descriptiveBlocks.find((b) => b.key === descKey) || descriptiveBlocks[0];
   const selectedCorr = corrPairs.find((p) => p.id === selectedCorrId) || corrPairs[0];
 
@@ -372,35 +383,395 @@ export function StatistikView({
 
   const getCardVal = (id: string) => dashMetrics.cards.find((c) => c.id === id)?.value ?? 0;
 
+  const activeKpiDrilldown = useMemo<KpiDrilldownData | null>(() => {
+    if (!activeKpiKey) return null;
+    const pLabel = `${resolvedPeriod.label} (${resolvedPeriod.startDate} → ${resolvedPeriod.endDate})`;
+    const postedTx = transactions.filter((t) => isTransactionPosted(t) && isDateInRange(t.date, resolvedPeriod.startDate, resolvedPeriod.endDate));
+    const winSales = sales.filter((s) => isDateInRange(s.date, resolvedPeriod.startDate, resolvedPeriod.endDate));
+    const winProd = production.filter((p) => isDateInRange(p.date, resolvedPeriod.startDate, resolvedPeriod.endDate));
+    const winPay = payroll.filter((p) => isDateInRange(p.date, resolvedPeriod.startDate, resolvedPeriod.endDate));
+    const winClimate = climate.filter((c) => isDateInRange(c.recordedAt, resolvedPeriod.startDate, resolvedPeriod.endDate));
+
+    const openModule = (tab: string) => {
+      if (onNavigate) onNavigate(tab);
+    };
+
+    switch (activeKpiKey) {
+      case 'ringkasan_omzet':
+      case 'penjualan_omzet':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Omzet Penjualan & Pendapatan Aktual',
+          subtitle: 'Penjualan kanal Tiramo Revenue (non-retur) + pemasukan posted periode aktif',
+          heroValue: formatIdr(activeKpiKey === 'penjualan_omzet' ? salesStats.totalRevenue : getCardVal('total_omzet')),
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Penjualan Lunas', value: formatIdr(Math.max(0, salesStats.totalRevenue - salesStats.totalReceivables)) },
+            { label: 'Penjualan Piutang (diakui akrual)', value: formatIdr(salesStats.totalReceivables) },
+            { label: 'Total Omzet Periode', value: formatIdr(activeKpiKey === 'penjualan_omzet' ? salesStats.totalRevenue : getCardVal('total_omzet')), isTotal: true },
+            { label: 'Konsinyasi (terpisah)', value: formatIdr(salesStats.consignmentTotal), muted: true },
+            { label: 'Retur (dikecualikan)', value: formatIdr(salesStats.returnedTotal), muted: true },
+          ],
+          rows: winSales.filter((s) => s.channel === 'tiramo_revenue' && s.paymentStatus !== 'returned').map((s) => ({
+            id: s.id,
+            date: s.date,
+            ref: s.invoiceNumber,
+            title: `${s.customerName} · ${s.product}`,
+            subtitle: `${formatKg(s.qtyKg)} × ${formatIdr(s.unitPrice)}`,
+            badge: s.paymentStatus,
+            amount: s.total,
+            amountLabel: formatIdr(s.total),
+          })),
+          ctaLabel: 'Buka Data Penjualan',
+          onCtaClick: () => openModule('sales_inventory'),
+        };
+      case 'ringkasan_laba':
+      case 'fin_net_profit':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Laba / Rugi Bersih Periode',
+          subtitle: 'Pendapatan dikurangi OPEX, selisih upah, dan penyusutan proporsional',
+          heroValue: formatIdr(activeKpiKey === 'fin_net_profit' ? finProd.netProfit : getCardVal('keuntungan_rugi')),
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Total Pendapatan', value: formatIdr(finProd.totalRevenue) },
+            { label: 'Total OPEX', value: `-${formatIdr(finProd.totalOpex)}` },
+            { label: 'Penyusutan Aset Proporsional', value: `-${formatIdr(finProd.depPeriod)}` },
+            { label: 'Laba / Rugi Bersih', value: formatIdr(finProd.netProfit), isTotal: true },
+          ],
+          ctaLabel: 'Buka Laporan Laba Rugi',
+          onCtaClick: () => openModule('finance'),
+        };
+      case 'ringkasan_opex':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Total Beban Operasional (OPEX)',
+          subtitle: 'Pengeluaran rutin non-CAPEX pada periode aktif',
+          heroValue: formatIdr(getCardVal('total_opex')),
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Realisasi OPEX Periode', value: formatIdr(getCardVal('total_opex')), isTotal: true },
+          ],
+          rows: postedTx
+            .filter((t) => {
+              const k = inferTransactionKind(t);
+              const c = (t.category || '').toLowerCase();
+              return (k === 'expense' || k === 'purchase') && !c.includes('capex') && !c.includes('aset');
+            })
+            .map((t) => ({
+              id: t.id,
+              date: t.date,
+              ref: t.txNumber || t.id.slice(-6),
+              title: t.category,
+              subtitle: t.description || t.partyName || '-',
+              badge: t.paymentStatus || 'paid',
+              amount: t.amount,
+              amountLabel: formatIdr(t.amount),
+            })),
+          ctaLabel: 'Buka Modul OPEX',
+          onCtaClick: () => openModule('finance_opex'),
+        };
+      case 'ringkasan_capex':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Belanja Modal (CAPEX)',
+          subtitle: 'Pengeluaran investasi aset produktif & kumbung',
+          heroValue: formatIdr(getCardVal('capex')),
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Total Aset Terdaftar', value: `${assets.length} aset` },
+            { label: 'Belanja CAPEX Periode', value: formatIdr(getCardVal('capex')), isTotal: true },
+          ],
+          rows: assets.map((a) => ({
+            id: a.id,
+            date: a.acquisitionDate,
+            ref: a.assetCode || a.id.slice(-6),
+            title: `${a.name} (${a.category})`,
+            subtitle: `Umur ekonomis ${a.usefulLifeMonths} bln`,
+            badge: a.condition,
+            amount: a.acquisitionCost,
+            amountLabel: formatIdr(a.acquisitionCost),
+          })),
+          ctaLabel: 'Buka Modul CAPEX',
+          onCtaClick: () => openModule('finance_capex'),
+        };
+      case 'ringkasan_kas':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Saldo Kas Riil',
+          subtitle: 'Posisi kas & bank terbayar pada transaksi posted',
+          heroValue: formatIdr(getCardVal('saldo_kas')),
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Saldo Kas Terhitung', value: formatIdr(getCardVal('saldo_kas')), isTotal: true },
+          ],
+          rows: postedTx.map((t) => {
+            const k = inferTransactionKind(t);
+            const isIn = k === 'income' || k === 'sale' || k === 'capital_in';
+            const paid = typeof t.paidAmount === 'number' ? t.paidAmount : t.paymentStatus === 'unpaid' ? 0 : t.amount;
+            return {
+              id: t.id,
+              date: t.date,
+              ref: t.cashAccount || 'Kas',
+              title: `${t.txNumber || t.category}`,
+              subtitle: t.description || '-',
+              badge: t.paymentStatus || 'paid',
+              amount: isIn ? paid : -paid,
+              amountLabel: `${isIn ? '+' : '-'}${formatIdr(paid)}`,
+            };
+          }),
+          ctaLabel: 'Buka Daftar Transaksi',
+          onCtaClick: () => openModule('finance'),
+        };
+      case 'ringkasan_piutang':
+      case 'penjualan_piutang':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Piutang Usaha Aktif',
+          subtitle: 'Faktur penjualan & transaksi masuk yang belum lunas',
+          heroValue: formatIdr(activeKpiKey === 'penjualan_piutang' ? salesStats.totalReceivables : arAp.totalReceivables),
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Total Piutang Belum Tertagih', value: formatIdr(activeKpiKey === 'penjualan_piutang' ? salesStats.totalReceivables : arAp.totalReceivables), isTotal: true },
+          ],
+          rows: winSales.filter((s) => s.paymentStatus === 'receivable').map((s) => ({
+            id: s.id,
+            date: s.date,
+            ref: s.invoiceNumber,
+            title: `${s.customerName} · ${s.product}`,
+            subtitle: `${formatKg(s.qtyKg)}`,
+            badge: 'Piutang',
+            amount: s.total,
+            amountLabel: formatIdr(s.total),
+          })),
+          ctaLabel: 'Buka Modul Piutang',
+          onCtaClick: () => openModule('finance_ar'),
+        };
+      case 'ringkasan_utang':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Utang Usaha & Upah Tertunda',
+          subtitle: 'Kewajiban pembelian vendor & slip gaji belum dibayar',
+          heroValue: formatIdr(arAp.totalPayables),
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Total Kewajiban & Upah Pending', value: formatIdr(arAp.totalPayables), isTotal: true },
+          ],
+          rows: winPay.filter((p) => p.status !== 'paid').map((p) => ({
+            id: p.id,
+            date: p.date,
+            ref: `PAY-${p.id.slice(-5).toUpperCase()}`,
+            title: p.employeeName,
+            subtitle: `${formatKg(p.harvestKg)}`,
+            badge: p.status,
+            amount: p.netPay,
+            amountLabel: formatIdr(p.netPay),
+          })),
+          ctaLabel: 'Buka Modul Utang',
+          onCtaClick: () => openModule('finance_ap'),
+        };
+      case 'ringkasan_panen':
+      case 'ringkasan_layak_jual':
+      case 'produksi_panen':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: activeKpiKey === 'ringkasan_layak_jual' ? 'Panen Layak Jual (Grade A/B/C)' : 'Total Panen Aktual',
+          subtitle: 'Output panen aktual yang tercatat pada seluruh kumbung',
+          heroValue: formatKg(activeKpiKey === 'ringkasan_layak_jual' ? prodStats.sellableKg : prodStats.totalHarvestKg),
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Panen Layak Jual (Grade A+B+C)', value: formatKg(prodStats.sellableKg) },
+            { label: 'Rusak & Afkir', value: formatKg(Math.max(0, prodStats.totalHarvestKg - prodStats.sellableKg)) },
+            { label: 'Total Panen Aktual', value: formatKg(prodStats.totalHarvestKg), isTotal: true },
+          ],
+          rows: winProd.map((p) => ({
+            id: p.id,
+            date: p.date,
+            ref: p.batchCode || '-',
+            title: `${p.kumbung} · ${p.rack}`,
+            subtitle: `Grade A:${p.gradeAKg} B:${p.gradeBKg} C:${p.gradeCKg}`,
+            badge: p.officer || 'QC',
+            amount: p.harvestKg,
+            amountLabel: formatKg(p.harvestKg),
+          })),
+          ctaLabel: 'Buka Data Produksi',
+          onCtaClick: () => openModule('production'),
+        };
+      case 'ringkasan_yield_baglog':
+      case 'produksi_baglog':
+      case 'produksi_yield':
+      case 'produksi_kumbung_worker':
+      case 'produksi_success':
+      case 'fin_baglog_prod':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Produktivitas & Status Batch Baglog',
+          subtitle: 'Perbandingan populasi baglog aktif vs total hasil panen',
+          heroValue:
+            activeKpiKey === 'produksi_baglog'
+              ? prodStats.totalBaglogs.toLocaleString('id-ID')
+              : activeKpiKey === 'produksi_success'
+                ? `${prodStats.baglogSuccessPct.toFixed(1)}%`
+                : activeKpiKey === 'produksi_kumbung_worker'
+                  ? `${formatKg(prodStats.yieldPerKumbung)} / kumbung`
+                  : `${prodStats.yieldPerBaglog.toFixed(3)} kg / baglog`,
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Total Populasi Baglog', value: `${prodStats.totalBaglogs.toLocaleString('id-ID')} baglog` },
+            { label: 'Baglog Aktif Produktif', value: `${prodStats.activeBaglogs.toLocaleString('id-ID')} baglog` },
+            { label: 'Baglog Gagal / Afkir', value: `${prodStats.failedBaglogs.toLocaleString('id-ID')} baglog (${prodStats.baglogFailurePct.toFixed(1)}%)` },
+            { label: 'Total Panen Periode', value: formatKg(prodStats.totalHarvestKg) },
+            { label: 'Rata-rata per Pekerja', value: `${formatKg(prodStats.yieldPerWorker)} (${prodStats.workerCount} pekerja)` },
+          ],
+          rows: buildBaglogSummaryRows(baglogs),
+          ctaLabel: 'Buka Siklus Baglog',
+          onCtaClick: () => openModule('production_baglogs'),
+        };
+      case 'ringkasan_vol_terjual':
+      case 'ringkasan_avg_price':
+      case 'penjualan_tx_count':
+      case 'penjualan_volume':
+      case 'penjualan_avg_tx':
+      case 'penjualan_retur':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Detail Kinerja Penjualan & Volume',
+          subtitle: 'Rekapitulasi transaksi faktur penjualan pada periode aktif',
+          heroValue:
+            activeKpiKey === 'penjualan_tx_count'
+              ? `${salesStats.totalTxCount} transaksi`
+              : activeKpiKey === 'penjualan_avg_tx'
+                ? formatIdr(salesStats.avgPerTx)
+                : activeKpiKey === 'ringkasan_avg_price'
+                  ? `${formatIdr(salesStats.totalVolumeKg > 0 ? salesStats.totalRevenue / salesStats.totalVolumeKg : 0)}/kg`
+                  : activeKpiKey === 'penjualan_retur'
+                    ? `${formatIdr(salesStats.returnedTotal)} / ${formatIdr(salesStats.consignmentTotal)}`
+                    : formatKg(salesStats.totalVolumeKg),
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Omzet Penjualan Aktual', value: formatIdr(salesStats.totalRevenue) },
+            { label: 'Volume Terjual', value: formatKg(salesStats.totalVolumeKg) },
+            { label: 'Jumlah Transaksi', value: `${salesStats.totalTxCount} faktur` },
+            { label: 'Rata-rata per Transaksi', value: formatIdr(salesStats.avgPerTx) },
+            { label: 'Konsinyasi / Retur', value: `${formatIdr(salesStats.consignmentTotal)} / ${formatIdr(salesStats.returnedTotal)}` },
+          ],
+          rows: winSales.map((s) => ({
+            id: s.id,
+            date: s.date,
+            ref: s.invoiceNumber,
+            title: `${s.customerName} · ${s.product}`,
+            subtitle: `${formatKg(s.qtyKg)} @ ${formatIdr(s.unitPrice)}`,
+            badge: `${s.channel} · ${s.paymentStatus}`,
+            amount: s.total,
+            amountLabel: formatIdr(s.total),
+          })),
+          ctaLabel: 'Buka Penjualan & Invoice',
+          onCtaClick: () => openModule('sales_inventory'),
+        };
+      case 'ringkasan_iklim':
+      case 'iklim_temp':
+      case 'iklim_rh':
+      case 'iklim_delta':
+      case 'iklim_out_count':
+      case 'iklim_out_duration':
+      case 'iklim_freq':
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Detail Telemetri Iklim Kumbung',
+          subtitle: 'Evaluasi suhu (°C) dan kelembapan (% RH) terhadap target ideal',
+          heroValue: !climateStats.hasData
+            ? 'Belum ada log'
+            : activeKpiKey === 'iklim_temp'
+              ? `${climateStats.tempStats!.avg.toFixed(1)}°C`
+              : activeKpiKey === 'iklim_rh'
+                ? `${climateStats.rhStats!.avg.toFixed(1)}% RH`
+                : activeKpiKey === 'iklim_delta'
+                  ? `${climateStats.tempDelta.toFixed(1)}°C / ${climateStats.rhDelta.toFixed(1)}%`
+                  : activeKpiKey === 'iklim_out_count'
+                    ? `${climateStats.outOfTargetCount} / ${climateStats.count} log`
+                    : activeKpiKey === 'iklim_out_duration'
+                      ? `${climateStats.estimatedOutMinutes} menit`
+                      : activeKpiKey === 'iklim_freq'
+                        ? `${climateStats.significantChangeFreq} kali`
+                        : `${climateStats.tempStats!.avg.toFixed(1)}°C / ${climateStats.rhStats!.avg.toFixed(0)}%`,
+          periodLabel: pLabel,
+          breakdown: climateStats.hasData
+            ? [
+                { label: 'Suhu Rata-rata (Min – Max)', value: `${climateStats.tempStats!.avg.toFixed(1)}°C (${climateStats.tempStats!.min}–${climateStats.tempStats!.max}°C)` },
+                { label: 'Kelembapan Rata-rata (Min – Max)', value: `${climateStats.rhStats!.avg.toFixed(1)}% (${climateStats.rhStats!.min}–${climateStats.rhStats!.max}%)` },
+                { label: 'Log di Luar Target', value: `${climateStats.outOfTargetCount} dari ${climateStats.count} (${climateStats.outOfTargetPct.toFixed(1)}%)` },
+                { label: 'Estimasi Durasi di Luar Target', value: `${climateStats.estimatedOutMinutes} menit` },
+              ]
+            : [{ label: 'Status Log Sensor', value: 'Belum ada log tercatat' }],
+          rows: winClimate.map((c) => ({
+            id: c.id,
+            date: c.recordedAt.slice(0, 16),
+            ref: c.location,
+            title: `Suhu ${c.tempC}°C · Kelembapan ${c.humidityRh}% RH`,
+            subtitle: `Sumber: ${c.source || 'manual'}`,
+            badge: c.status,
+            amount: c.tempC,
+            amountLabel: `${c.tempC}°C / ${c.humidityRh}%`,
+          })),
+          ctaLabel: 'Buka Monitor Iklim ESP32',
+          onCtaClick: () => openModule('production_climate'),
+        };
+      default:
+        return {
+          id: activeKpiKey,
+          layoutId: `stat-kpi-${activeKpiKey}`,
+          title: 'Unit Economics & Produktivitas Keuangan',
+          subtitle: 'Rincian efisiensi biaya produksi, tenaga kerja, dan margin periode aktif',
+          heroValue:
+            activeKpiKey === 'fin_cost_per_kg' || activeKpiKey === 'ringkasan_cost_kg'
+              ? formatIdr(finProd.costPerKg)
+              : activeKpiKey === 'fin_margin'
+                ? `${finProd.netMarginPct.toFixed(1)}%`
+                : activeKpiKey === 'fin_labor_kg'
+                  ? formatIdr(finProd.laborCostPerKg)
+                  : activeKpiKey === 'fin_bep'
+                    ? formatKg(finProd.bepKg)
+                    : activeKpiKey === 'fin_worker_prod'
+                      ? formatKg(finProd.workerProductivity)
+                      : formatIdr(finProd.totalRevenue),
+          periodLabel: pLabel,
+          breakdown: [
+            { label: 'Total Omzet Periode', value: formatIdr(finProd.totalRevenue) },
+            { label: 'Total OPEX', value: formatIdr(finProd.totalOpex) },
+            { label: 'Total Upah Pekerja', value: formatIdr(finProd.payrollTotal) },
+            { label: 'Biaya Produksi / kg', value: formatIdr(finProd.costPerKg) },
+            { label: 'Pendapatan / kg', value: formatIdr(finProd.revenuePerKg) },
+            { label: 'Break Even Point (BEP)', value: formatKg(finProd.bepKg) },
+            { label: 'Margin Bersih', value: `${finProd.netMarginPct.toFixed(1)}%`, isTotal: true },
+          ],
+          ctaLabel: 'Buka Simulasi BI',
+          onCtaClick: () => openModule('bi'),
+        };
+    }
+  }, [activeKpiKey, resolvedPeriod, transactions, sales, production, payroll, climate, assets, baglogs, salesStats, prodStats, climateStats, finProd, arAp, dashMetrics, onNavigate]);
+
   return (
     <div className="space-y-6">
-      {/* Sub-navigation bar synced with NestedSidebar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">
-            Statistik &amp; Analitik — {tenant.name}
+            Statistik — {activeSubLabel}
           </h2>
           <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-0.5">
-            9 modul analisis berbasis data riil Firestore · Periode aktif {resolvedPeriod.label} ({resolvedPeriod.startDate} → {resolvedPeriod.endDate})
+            {tenant.name} · Periode aktif {resolvedPeriod.label} ({resolvedPeriod.startDate} → {resolvedPeriod.endDate})
           </p>
         </div>
-      </div>
-
-      <div className="flex items-center gap-1 p-1 bg-[#E9EFEA] dark:bg-[#12261D] rounded-lg overflow-x-auto farmo-momentum-scroll">
-        {visibleSubTabs.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => switchSub(tab.id)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap transition-colors ${
-              subTab === tab.id
-                ? 'bg-white dark:bg-[#0D1E17] text-[#0C3B2E] dark:text-[#EAF3ED] shadow-sm font-semibold'
-                : 'text-[#5B6D62] dark:text-[#96AEA0] hover:text-[#0C3B2E]'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
       </div>
 
       <PeriodFilterBar value={periodFilter} onChange={onPeriodChange} baglogs={baglogs} />
@@ -409,24 +780,25 @@ export function StatistikView({
       {subTab === 'ringkasan' && (
         <div className="space-y-6">
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-            <KpiMetric label="Total Omzet" value={formatIdr(getCardVal('total_omzet'))} tone="positive" onClick={() => switchSub('penjualan')} />
-            <KpiMetric label="Laba / Rugi Bersih" value={formatIdr(getCardVal('keuntungan_rugi'))} tone={getCardVal('keuntungan_rugi') >= 0 ? 'positive' : 'danger'} onClick={() => switchSub('keuangan_produktivitas')} />
-            <KpiMetric label="Total OPEX" value={formatIdr(getCardVal('total_opex'))} onClick={() => switchSub('keuangan_produktivitas')} />
-            <KpiMetric label="Belanja CAPEX" value={formatIdr(getCardVal('capex'))} />
-            <KpiMetric label="Saldo Kas Riil" value={formatIdr(getCardVal('saldo_kas'))} tone={getCardVal('saldo_kas') >= 0 ? 'positive' : 'warning'} />
-            <KpiMetric label="Piutang Aktif" value={formatIdr(arAp.totalReceivables)} tone={arAp.totalReceivables > 0 ? 'warning' : 'neutral'} />
-            <KpiMetric label="Utang & Upah Pending" value={formatIdr(arAp.totalPayables)} tone={arAp.totalPayables > 0 ? 'warning' : 'neutral'} />
-            <KpiMetric label="Total Panen" value={formatKg(prodStats.totalHarvestKg)} tone="positive" onClick={() => switchSub('produksi')} />
-            <KpiMetric label="Panen Layak Jual" value={formatKg(prodStats.sellableKg)} onClick={() => switchSub('produksi')} />
-            <KpiMetric label="Produktivitas Baglog" value={`${prodStats.yieldPerBaglog.toFixed(2)} kg`} onClick={() => switchSub('produksi')} />
-            <KpiMetric label="Volume Terjual" value={formatKg(salesStats.totalVolumeKg)} onClick={() => switchSub('penjualan')} />
-            <KpiMetric label="Harga Rata-Rata / kg" value={formatIdr(salesStats.totalVolumeKg > 0 ? salesStats.totalRevenue / salesStats.totalVolumeKg : 0)} />
-            <KpiMetric label="Biaya Produksi / kg" value={formatIdr(finProd.costPerKg)} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_omzet" label="Total Omzet" value={formatIdr(getCardVal('total_omzet'))} tone="positive" onClick={() => setActiveKpiKey('ringkasan_omzet')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_laba" label="Laba / Rugi Bersih" value={formatIdr(getCardVal('keuntungan_rugi'))} tone={getCardVal('keuntungan_rugi') >= 0 ? 'positive' : 'danger'} onClick={() => setActiveKpiKey('ringkasan_laba')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_opex" label="Total OPEX" value={formatIdr(getCardVal('total_opex'))} onClick={() => setActiveKpiKey('ringkasan_opex')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_capex" label="Belanja CAPEX" value={formatIdr(getCardVal('capex'))} onClick={() => setActiveKpiKey('ringkasan_capex')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_kas" label="Saldo Kas Riil" value={formatIdr(getCardVal('saldo_kas'))} tone={getCardVal('saldo_kas') >= 0 ? 'positive' : 'warning'} onClick={() => setActiveKpiKey('ringkasan_kas')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_piutang" label="Piutang Aktif" value={formatIdr(arAp.totalReceivables)} tone={arAp.totalReceivables > 0 ? 'warning' : 'neutral'} onClick={() => setActiveKpiKey('ringkasan_piutang')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_utang" label="Utang & Upah Pending" value={formatIdr(arAp.totalPayables)} tone={arAp.totalPayables > 0 ? 'warning' : 'neutral'} onClick={() => setActiveKpiKey('ringkasan_utang')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_panen" label="Total Panen" value={formatKg(prodStats.totalHarvestKg)} tone="positive" onClick={() => setActiveKpiKey('ringkasan_panen')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_layak_jual" label="Panen Layak Jual" value={formatKg(prodStats.sellableKg)} onClick={() => setActiveKpiKey('ringkasan_layak_jual')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_yield_baglog" label="Produktivitas Baglog" value={`${prodStats.yieldPerBaglog.toFixed(2)} kg`} onClick={() => setActiveKpiKey('ringkasan_yield_baglog')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_vol_terjual" label="Volume Terjual" value={formatKg(salesStats.totalVolumeKg)} onClick={() => setActiveKpiKey('ringkasan_vol_terjual')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_avg_price" label="Harga Rata-Rata / kg" value={formatIdr(salesStats.totalVolumeKg > 0 ? salesStats.totalRevenue / salesStats.totalVolumeKg : 0)} onClick={() => setActiveKpiKey('ringkasan_avg_price')} />
+            <KpiMetric layoutId="stat-kpi-ringkasan_cost_kg" label="Biaya Produksi / kg" value={formatIdr(finProd.costPerKg)} onClick={() => setActiveKpiKey('ringkasan_cost_kg')} />
             <KpiMetric
+              layoutId="stat-kpi-ringkasan_iklim"
               label="Rerata Iklim Kumbung"
               value={climateStats.hasData ? `${climateStats.tempStats!.avg.toFixed(1)}°C / ${climateStats.rhStats!.avg.toFixed(0)}%` : 'Belum ada log'}
               tone={climateStats.outOfTargetCount > 0 ? 'warning' : 'neutral'}
-              onClick={() => switchSub('iklim')}
+              onClick={() => setActiveKpiKey('ringkasan_iklim')}
             />
           </div>
 
@@ -586,12 +958,12 @@ export function StatistikView({
           </PanelCard>
 
           <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
-            <KpiMetric label="Omzet Penjualan Aktual" value={formatIdr(salesStats.totalRevenue)} tone="positive" />
-            <KpiMetric label="Jumlah Transaksi" value={String(salesStats.totalTxCount)} />
-            <KpiMetric label="Volume Terjual" value={formatKg(salesStats.totalVolumeKg)} />
-            <KpiMetric label="Rata-rata / Transaksi" value={formatIdr(salesStats.avgPerTx)} />
-            <KpiMetric label="Piutang Penjualan" value={formatIdr(salesStats.totalReceivables)} tone={salesStats.totalReceivables > 0 ? 'warning' : 'neutral'} />
-            <KpiMetric label="Retur / Konsinyasi" value={`${formatIdr(salesStats.returnedTotal)} / ${formatIdr(salesStats.consignmentTotal)}`} />
+            <KpiMetric layoutId="stat-kpi-penjualan_omzet" label="Omzet Penjualan Aktual" value={formatIdr(salesStats.totalRevenue)} tone="positive" onClick={() => setActiveKpiKey('penjualan_omzet')} />
+            <KpiMetric layoutId="stat-kpi-penjualan_tx_count" label="Jumlah Transaksi" value={String(salesStats.totalTxCount)} onClick={() => setActiveKpiKey('penjualan_tx_count')} />
+            <KpiMetric layoutId="stat-kpi-penjualan_volume" label="Volume Terjual" value={formatKg(salesStats.totalVolumeKg)} onClick={() => setActiveKpiKey('penjualan_volume')} />
+            <KpiMetric layoutId="stat-kpi-penjualan_avg_tx" label="Rata-rata / Transaksi" value={formatIdr(salesStats.avgPerTx)} onClick={() => setActiveKpiKey('penjualan_avg_tx')} />
+            <KpiMetric layoutId="stat-kpi-penjualan_piutang" label="Piutang Penjualan" value={formatIdr(salesStats.totalReceivables)} tone={salesStats.totalReceivables > 0 ? 'warning' : 'neutral'} onClick={() => setActiveKpiKey('penjualan_piutang')} />
+            <KpiMetric layoutId="stat-kpi-penjualan_retur" label="Retur / Konsinyasi" value={`${formatIdr(salesStats.returnedTotal)} / ${formatIdr(salesStats.consignmentTotal)}`} onClick={() => setActiveKpiKey('penjualan_retur')} />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
@@ -768,11 +1140,11 @@ export function StatistikView({
       {subTab === 'produksi' && (
         <div className="space-y-6">
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-            <KpiMetric label="Total Baglog" value={prodStats.totalBaglogs.toLocaleString('id-ID')} meta={`Aktif: ${prodStats.activeBaglogs.toLocaleString('id-ID')} · Non-aktif: ${prodStats.nonProductiveBaglogs.toLocaleString('id-ID')}`} />
-            <KpiMetric label="Total Panen Aktual" value={formatKg(prodStats.totalHarvestKg)} tone="positive" meta={`Layak jual: ${formatKg(prodStats.sellableKg)}`} />
-            <KpiMetric label="Yield per Baglog" value={`${prodStats.yieldPerBaglog.toFixed(3)} kg`} meta={`Per siklus: ${formatKg(prodStats.yieldPerCycle)}`} />
-            <KpiMetric label="Panen / Kumbung & Pekerja" value={`${formatKg(prodStats.yieldPerKumbung)}`} meta={`${formatKg(prodStats.yieldPerWorker)} / pekerja (${prodStats.workerCount})`} />
-            <KpiMetric label="Tingkat Keberhasilan Baglog" value={`${prodStats.baglogSuccessPct.toFixed(1)}%`} tone={prodStats.afkirPct > 10 ? 'warning' : 'positive'} meta={`Gagal: ${prodStats.baglogFailurePct.toFixed(1)}% · Afkir: ${prodStats.afkirPct.toFixed(1)}%`} />
+            <KpiMetric layoutId="stat-kpi-produksi_baglog" label="Total Baglog" value={prodStats.totalBaglogs.toLocaleString('id-ID')} meta={`Aktif: ${prodStats.activeBaglogs.toLocaleString('id-ID')} · Non-aktif: ${prodStats.nonProductiveBaglogs.toLocaleString('id-ID')}`} onClick={() => setActiveKpiKey('produksi_baglog')} />
+            <KpiMetric layoutId="stat-kpi-produksi_panen" label="Total Panen Aktual" value={formatKg(prodStats.totalHarvestKg)} tone="positive" meta={`Layak jual: ${formatKg(prodStats.sellableKg)}`} onClick={() => setActiveKpiKey('produksi_panen')} />
+            <KpiMetric layoutId="stat-kpi-produksi_yield" label="Yield per Baglog" value={`${prodStats.yieldPerBaglog.toFixed(3)} kg`} meta={`Per siklus: ${formatKg(prodStats.yieldPerCycle)}`} onClick={() => setActiveKpiKey('produksi_yield')} />
+            <KpiMetric layoutId="stat-kpi-produksi_kumbung_worker" label="Panen / Kumbung & Pekerja" value={`${formatKg(prodStats.yieldPerKumbung)}`} meta={`${formatKg(prodStats.yieldPerWorker)} / pekerja (${prodStats.workerCount})`} onClick={() => setActiveKpiKey('produksi_kumbung_worker')} />
+            <KpiMetric layoutId="stat-kpi-produksi_success" label="Tingkat Keberhasilan Baglog" value={`${prodStats.baglogSuccessPct.toFixed(1)}%`} tone={prodStats.afkirPct > 10 ? 'warning' : 'positive'} meta={`Gagal: ${prodStats.baglogFailurePct.toFixed(1)}% · Afkir: ${prodStats.afkirPct.toFixed(1)}%`} onClick={() => setActiveKpiKey('produksi_success')} />
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -885,12 +1257,12 @@ export function StatistikView({
           ) : (
             <>
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                <KpiMetric label="Suhu Rata-rata" value={`${climateStats.tempStats!.avg.toFixed(1)}°C`} meta={`Min ${climateStats.tempStats!.min}°C · Max ${climateStats.tempStats!.max}°C`} />
-                <KpiMetric label="Kelembapan Rata-rata" value={`${climateStats.rhStats!.avg.toFixed(1)}%`} meta={`Min ${climateStats.rhStats!.min}% · Max ${climateStats.rhStats!.max}%`} />
-                <KpiMetric label="Selisih Suhu & RH" value={`${climateStats.tempDelta.toFixed(1)}°C / ${climateStats.rhDelta.toFixed(1)}%`} />
-                <KpiMetric label="Log di Luar Target" value={`${climateStats.outOfTargetCount} / ${climateStats.count}`} tone={climateStats.outOfTargetCount > 0 ? 'warning' : 'positive'} meta={`${climateStats.outOfTargetPct.toFixed(1)}% observasi`} />
-                <KpiMetric label="Estimasi Durasi di Luar Target" value={`${climateStats.estimatedOutMinutes} menit`} />
-                <KpiMetric label="Frekuensi Perubahan Signifikan" value={`${climateStats.significantChangeFreq} kali`} meta="ΔSuhu ≥ 1.5°C atau ΔRH ≥ 5%" />
+                <KpiMetric layoutId="stat-kpi-iklim_temp" label="Suhu Rata-rata" value={`${climateStats.tempStats!.avg.toFixed(1)}°C`} meta={`Min ${climateStats.tempStats!.min}°C · Max ${climateStats.tempStats!.max}°C`} onClick={() => setActiveKpiKey('iklim_temp')} />
+                <KpiMetric layoutId="stat-kpi-iklim_rh" label="Kelembapan Rata-rata" value={`${climateStats.rhStats!.avg.toFixed(1)}%`} meta={`Min ${climateStats.rhStats!.min}% · Max ${climateStats.rhStats!.max}%`} onClick={() => setActiveKpiKey('iklim_rh')} />
+                <KpiMetric layoutId="stat-kpi-iklim_delta" label="Selisih Suhu & RH" value={`${climateStats.tempDelta.toFixed(1)}°C / ${climateStats.rhDelta.toFixed(1)}%`} onClick={() => setActiveKpiKey('iklim_delta')} />
+                <KpiMetric layoutId="stat-kpi-iklim_out_count" label="Log di Luar Target" value={`${climateStats.outOfTargetCount} / ${climateStats.count}`} tone={climateStats.outOfTargetCount > 0 ? 'warning' : 'positive'} meta={`${climateStats.outOfTargetPct.toFixed(1)}% observasi`} onClick={() => setActiveKpiKey('iklim_out_count')} />
+                <KpiMetric layoutId="stat-kpi-iklim_out_duration" label="Estimasi Durasi di Luar Target" value={`${climateStats.estimatedOutMinutes} menit`} onClick={() => setActiveKpiKey('iklim_out_duration')} />
+                <KpiMetric layoutId="stat-kpi-iklim_freq" label="Frekuensi Perubahan Signifikan" value={`${climateStats.significantChangeFreq} kali`} meta="ΔSuhu ≥ 1.5°C atau ΔRH ≥ 5%" onClick={() => setActiveKpiKey('iklim_freq')} />
               </div>
 
               <PanelCard title="Tren Suhu (°C) & Kelembapan (% RH) vs Batas Target Ideal" subtitle="Pita hijau menunjukkan rentang target suhu ideal kumbung">
@@ -971,12 +1343,15 @@ export function StatistikView({
                     {canConfigClimate && t.id !== 'target_tiram_default' && (
                       <button
                         type="button"
-                        onClick={async () => {
-                          await deleteTenantDoc(tenant.tenantId, 'master_items', t.id);
-                          await onRefresh();
-                          onNotify('Target iklim dihapus.');
-                        }}
-                        className="p-1.5 text-red-600 hover:bg-red-50 rounded"
+                        onClick={() =>
+                          setClimateDeleteTarget({
+                            id: t.id,
+                            label: `${t.location} · ${t.species}`,
+                          })
+                        }
+                        title="Hapus target iklim"
+                        aria-label="Hapus target iklim"
+                        className="p-1.5 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 rounded"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -1086,14 +1461,14 @@ export function StatistikView({
       {subTab === 'keuangan_produktivitas' && (
         <div className="space-y-6">
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-            <KpiMetric label="Total Omzet Periode" value={formatIdr(finProd.totalRevenue)} tone="positive" />
-            <KpiMetric label="Laba Kotor / Bersih" value={formatIdr(finProd.netProfit)} tone={finProd.netProfit >= 0 ? 'positive' : 'danger'} meta={`Gross: ${formatIdr(finProd.grossProfit)}`} />
-            <KpiMetric label="Biaya Produksi / kg" value={formatIdr(finProd.costPerKg)} meta={`Revenue/kg: ${formatIdr(finProd.revenuePerKg)}`} />
-            <KpiMetric label="Margin Bersih & Efisiensi" value={`${finProd.netMarginPct.toFixed(1)}%`} meta={`Rasio Biaya/Omzet: ${finProd.costEfficiencyRatio.toFixed(1)}%`} />
-            <KpiMetric label="Biaya Tenaga Kerja / kg" value={formatIdr(finProd.laborCostPerKg)} meta={`Total Upah: ${formatIdr(finProd.payrollTotal)}`} />
-            <KpiMetric label="Break Even Point (BEP)" value={formatKg(finProd.bepKg)} tone="warning" />
-            <KpiMetric label="Produktivitas / Baglog" value={`${finProd.baglogProductivity.toFixed(3)} kg`} meta={`${finProd.activeBaglogs.toLocaleString('id-ID')} baglog aktif`} />
-            <KpiMetric label="Produktivitas / Pekerja" value={formatKg(finProd.workerProductivity)} meta={`${finProd.workerCount} pekerja aktif`} />
+            <KpiMetric layoutId="stat-kpi-fin_revenue" label="Total Omzet Periode" value={formatIdr(finProd.totalRevenue)} tone="positive" onClick={() => setActiveKpiKey('fin_revenue')} />
+            <KpiMetric layoutId="stat-kpi-fin_net_profit" label="Laba Kotor / Bersih" value={formatIdr(finProd.netProfit)} tone={finProd.netProfit >= 0 ? 'positive' : 'danger'} meta={`Gross: ${formatIdr(finProd.grossProfit)}`} onClick={() => setActiveKpiKey('fin_net_profit')} />
+            <KpiMetric layoutId="stat-kpi-fin_cost_per_kg" label="Biaya Produksi / kg" value={formatIdr(finProd.costPerKg)} meta={`Revenue/kg: ${formatIdr(finProd.revenuePerKg)}`} onClick={() => setActiveKpiKey('fin_cost_per_kg')} />
+            <KpiMetric layoutId="stat-kpi-fin_margin" label="Margin Bersih & Efisiensi" value={`${finProd.netMarginPct.toFixed(1)}%`} meta={`Rasio Biaya/Omzet: ${finProd.costEfficiencyRatio.toFixed(1)}%`} onClick={() => setActiveKpiKey('fin_margin')} />
+            <KpiMetric layoutId="stat-kpi-fin_labor_kg" label="Biaya Tenaga Kerja / kg" value={formatIdr(finProd.laborCostPerKg)} meta={`Total Upah: ${formatIdr(finProd.payrollTotal)}`} onClick={() => setActiveKpiKey('fin_labor_kg')} />
+            <KpiMetric layoutId="stat-kpi-fin_bep" label="Break Even Point (BEP)" value={formatKg(finProd.bepKg)} tone="warning" onClick={() => setActiveKpiKey('fin_bep')} />
+            <KpiMetric layoutId="stat-kpi-fin_baglog_prod" label="Produktivitas / Baglog" value={`${finProd.baglogProductivity.toFixed(3)} kg`} meta={`${finProd.activeBaglogs.toLocaleString('id-ID')} baglog aktif`} onClick={() => setActiveKpiKey('fin_baglog_prod')} />
+            <KpiMetric layoutId="stat-kpi-fin_worker_prod" label="Produktivitas / Pekerja" value={formatKg(finProd.workerProductivity)} meta={`${finProd.workerCount} pekerja aktif`} onClick={() => setActiveKpiKey('fin_worker_prod')} />
           </div>
 
           <PanelCard title="Perbandingan Efisiensi Antar Siklus / Batch Baglog" subtitle="Menghitung hasil panen aktual, biaya baglog per kg, dan yield per baglog tanpa perhitungan ganda CAPEX/OPEX">
@@ -1152,6 +1527,38 @@ export function StatistikView({
           onNotify={onNotify}
         />
       )}
+
+      <KpiDrilldownModal
+        data={activeKpiDrilldown}
+        onClose={() => setActiveKpiKey(null)}
+      />
+
+      <DeleteConfirmationModal
+        open={Boolean(climateDeleteTarget)}
+        itemLabel={climateDeleteTarget?.label}
+        onCancel={() => setClimateDeleteTarget(null)}
+        onConfirmDelete={async () => {
+          if (!climateDeleteTarget) return;
+          const tid = showLoading(STANDARD_TOAST_MESSAGES.loading);
+          try {
+            await deleteCrudRecord({
+              tenantId: tenant.tenantId,
+              collection: 'master_items',
+              docId: climateDeleteTarget.id,
+              mode: 'hard',
+            });
+            resolveToast(tid, STANDARD_TOAST_MESSAGES.deleted, 'success');
+            await onRefresh();
+          } catch (err) {
+            resolveToast(
+              tid,
+              err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error,
+              'error',
+            );
+            throw err;
+          }
+        }}
+      />
     </div>
   );
 }

@@ -190,7 +190,15 @@ export interface MasterItem {
     | 'unit'
     | 'climate_target'
     | 'chart_config'
-    | 'accounting_config';
+    | 'accounting_config'
+    | 'tx_type'
+    | 'sale_scheme'
+    | 'payment_method'
+    | 'payment_status'
+    | 'asset_category'
+    | 'owner'
+    | 'production_cycle'
+    | 'profit_sharing_policy';
   code: string;
   name: string;
   subType: string;
@@ -198,6 +206,145 @@ export interface MasterItem {
   active: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface MasterChangeLogEntry {
+  changedAt: string;
+  changedBy: string;
+  field: string;
+  oldValue: string;
+  newValue: string;
+  note?: string;
+}
+
+export interface MasterTxTypeRecord {
+  id: string;
+  code: string;
+  name: string;
+  group: 'Pendapatan' | 'Pengeluaran' | 'Modal' | 'Transfer' | 'Penyesuaian';
+  kind: TransactionKind;
+  affectsCash: boolean;
+  affectsPnl: boolean;
+  affectsAsset: boolean;
+  affectsLiability: boolean;
+  affectsEquity: boolean;
+  debitAccountCode: string;
+  debitAccountName: string;
+  creditAccountCode: string;
+  creditAccountName: string;
+  requiresDescription: boolean;
+  requiresParty: boolean;
+  active: boolean;
+  systemDefault?: boolean;
+  history?: MasterChangeLogEntry[];
+}
+
+export interface MasterCategoryRecord {
+  id: string;
+  code: string;
+  name: string;
+  parentCategory: string;
+  applicableKinds: TransactionKind[];
+  accountCode: string;
+  accountName: string;
+  active: boolean;
+  history?: MasterChangeLogEntry[];
+}
+
+export interface MasterSaleSchemeRecord {
+  id: string;
+  code: string;
+  salesType: string;
+  productName: string;
+  unit: string;
+  standardPrice: number;
+  minPrice?: number;
+  maxPrice?: number;
+  effectiveFrom: string;
+  effectiveTo?: string;
+  active: boolean;
+  notes?: string;
+  priceHistory?: Array<{
+    changedAt: string;
+    changedBy: string;
+    previousPrice: number;
+    newPrice: number;
+    effectiveFrom: string;
+    note?: string;
+  }>;
+}
+
+export interface MasterPaymentMethodRecord {
+  id: string;
+  code: string;
+  name: string;
+  channelType: 'Tunai' | 'Transfer Bank' | 'QRIS' | 'E-Wallet' | 'Digital' | 'Kredit / Tempo' | 'Lainnya';
+  cashAccount: string;
+  active: boolean;
+  notes?: string;
+}
+
+export interface MasterPaymentStatusRecord {
+  id: string;
+  code: 'unpaid' | 'partial' | 'paid' | 'due_soon' | 'overdue' | 'cancelled';
+  name: string;
+  systemLocked: boolean;
+  active: boolean;
+  description: string;
+}
+
+export interface MasterOwnerRecord {
+  id: string;
+  ownerCode: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  address: string;
+  joinedAt: string;
+  agreedCapital: number;
+  actualCapital: number;
+  ownershipPct: number;
+  active: boolean;
+  notes?: string;
+  ownershipHistory?: Array<{
+    changedAt: string;
+    changedBy: string;
+    previousPct: number;
+    newPct: number;
+    previousCapital: number;
+    newCapital: number;
+    note?: string;
+  }>;
+}
+
+export interface MasterCycleRecord {
+  id: string;
+  cycleCode: string;
+  name: string;
+  startDate: string;
+  endDate: string;
+  initialBaglogs: number;
+  activeBaglogs: number;
+  kumbung: string;
+  targetHarvestKg: number;
+  status: 'Persiapan' | 'Berjalan' | 'Panen' | 'Selesai' | 'Dibatalkan';
+  notes?: string;
+}
+
+export interface MasterProfitSharingPolicyRecord {
+  id: string;
+  basis: 'net_profit_after_depreciation' | 'gross_profit' | 'cash_surplus';
+  retainedEarningsPct: number;
+  capexRecoveryMode: 'none' | 'fixed_amount' | 'percentage';
+  capexRecoveryValue: number;
+  depreciationPolicy: 'straight_line_included' | 'excluded';
+  zakatEnabled: boolean;
+  otherObligationsDesc: string;
+  otherObligationsAmount: number;
+  distributionPeriod: 'Bulanan' | 'Per Siklus' | 'Triwulan' | 'Tahunan';
+  effectiveFrom: string;
+  approvalMechanism: 'Tenant Admin + Finance' | 'Tenant Super Admin Only' | 'Semua Pemilik';
+  history?: MasterChangeLogEntry[];
 }
 
 export type TransactionKind =
@@ -393,6 +540,7 @@ export interface AssetRecord {
   id: string;
   tenantId: string;
   createdBy: string;
+  assetCode?: string;
   name: string;
   category: string;
   acquisitionDate: string;
@@ -401,9 +549,11 @@ export interface AssetRecord {
   residualValue: number;
   depreciationMethod: 'straight_line';
   condition: 'excellent' | 'good' | 'needs_maintenance' | 'damaged';
+  status?: 'active' | 'maintenance' | 'disposed' | 'sold';
   nextMaintenanceDate: string;
   maintenanceCostTotal: number;
   location: string;
+  notes?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -469,11 +619,25 @@ export interface EmployeeRecord {
   id: string;
   tenantId: string;
   createdBy: string;
+  employeeCode?: string;
   name: string;
   roleTitle: string;
   dailyWage: number;
   perKgRate: number;
+  wageSystem?: 'daily' | 'per_kg' | 'hybrid';
   phone: string;
+  address?: string;
+  joinedAt?: string;
+  effectiveFrom?: string;
+  notes?: string;
+  wageHistory?: Array<{
+    changedAt: string;
+    changedBy: string;
+    effectiveFrom: string;
+    dailyWage: number;
+    perKgRate: number;
+    wageSystem: string;
+  }>;
   active: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -503,10 +667,17 @@ export interface CustomerRecord {
   id: string;
   tenantId: string;
   createdBy: string;
+  customerCode?: string;
   name: string;
+  customerType?: 'retail' | 'grosir' | 'restoran' | 'koperasi' | 'lainnya';
   phone: string;
+  email?: string;
   address: string;
+  npwp?: string;
+  creditLimit?: number;
+  paymentTermDays?: number;
   segment: 'active' | 'potential' | 'inactive';
+  active?: boolean;
   notes: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -535,10 +706,17 @@ export interface SupplierRecord {
   id: string;
   tenantId: string;
   createdBy: string;
+  supplierCode?: string;
   name: string;
+  vendorType?: 'bahan_baku' | 'baglog' | 'peralatan' | 'jasa' | 'lainnya';
   contact: string;
+  email?: string;
   category: string;
   address: string;
+  bankInfo?: string;
+  paymentTermDays?: number;
+  active?: boolean;
+  notes?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -555,6 +733,7 @@ export interface InventoryItem {
   minStock: number;
   maxStock: number;
   unitCost: number;
+  active?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -566,7 +745,7 @@ export interface InventoryMovement {
   date: string;
   itemId: string;
   itemName: string;
-  movementType: 'in' | 'out' | 'transfer' | 'adjustment' | 'opname';
+  movementType: 'in' | 'out' | 'transfer' | 'adjustment' | 'opname' | 'damage';
   quantity: number;
   unitCost: number;
   reference: string;
@@ -600,14 +779,26 @@ export interface InvestorRecord {
   id: string;
   tenantId: string;
   createdBy: string;
+  investorCode?: string;
   name: string;
   email: string;
+  phone?: string;
+  agreedCapital?: number;
   capitalInvested: number;
   ownershipPct: number;
   allocationWeight: number;
+  joinedAt?: string;
   specialTerms: string;
   status: 'active' | 'inactive';
   capitalHistory: CapitalHistoryItem[];
+  parameterHistory?: Array<{
+    changedAt: string;
+    changedBy: string;
+    ownershipPct: number;
+    allocationWeight: number;
+    capitalInvested: number;
+    note?: string;
+  }>;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

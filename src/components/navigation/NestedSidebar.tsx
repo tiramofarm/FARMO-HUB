@@ -98,7 +98,10 @@ export function NestedSidebar({
   };
 
   const renderTree = (isMobile: boolean) => (
-    <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto farmo-momentum-scroll">
+    <nav
+      aria-label="Navigasi Workspace"
+      className="flex-1 min-h-0 p-2.5 space-y-1 overflow-y-auto overscroll-contain farmo-momentum-scroll"
+    >
       {navItems.map((main) => {
         const Icon = main.icon;
         const hasChildren = Boolean(main.children && main.children.length > 0);
@@ -283,13 +286,13 @@ export function NestedSidebar({
 
   return (
     <>
-      {/* Desktop Collapsible Nested Sidebar */}
+      {/* Desktop Collapsible Nested Sidebar — Fixed height with independent scroll */}
       <aside
-        className={`hidden lg:flex lg:flex-col shrink-0 border-r border-[#E2E8E3] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17] transition-[width] duration-200 ${
+        className={`hidden lg:flex lg:flex-col h-full shrink-0 overflow-hidden border-r border-[#E2E8E3] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17] transition-[width] duration-200 ${
           collapsed ? 'w-[74px]' : 'w-[268px]'
         }`}
       >
-        <div className="px-3.5 py-3.5 border-b border-[#EBF0EC] dark:border-[#183025] space-y-3">
+        <div className="shrink-0 px-3.5 py-3.5 border-b border-[#EBF0EC] dark:border-[#183025] space-y-3">
           <div className="flex items-center justify-between gap-2">
             {!collapsed ? (
               <BrandLogo variant="lockup" size="sm" />
@@ -331,7 +334,7 @@ export function NestedSidebar({
 
         {renderTree(false)}
 
-        <div className="p-2.5 border-t border-[#EBF0EC] dark:border-[#183025] space-y-1 text-xs">
+        <div className="shrink-0 p-2.5 border-t border-[#EBF0EC] dark:border-[#183025] space-y-1 text-xs">
           {platformUser && ['founder', 'platform_admin', 'support_admin'].includes(platformUser.platformRole) && (
             <button
               type="button"

@@ -1,4 +1,5 @@
 import React from 'react';
+import { Maximize2 } from 'lucide-react';
 import {
   MotionButton,
   MotionCard,
@@ -104,11 +105,20 @@ export function KpiMetric({
             }
           : undefined
       }
-      className={`bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-4 ${
-        onClick ? 'cursor-pointer hover:border-[#6D9773] dark:hover:border-[#6D9773] transition-colors text-left' : ''
+      className={`group bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-4 ${
+        onClick
+          ? 'cursor-pointer hover:border-[#6D9773] dark:hover:border-[#6D9773] hover:shadow-sm transition-all text-left focus:outline-none focus:ring-2 focus:ring-[#6D9773]/40'
+          : ''
       }`}
     >
-      <div className="text-xs font-medium text-[#5B6D62] dark:text-[#96AEA0] truncate">{label}</div>
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-xs font-medium text-[#5B6D62] dark:text-[#96AEA0] truncate">
+          {label}
+        </div>
+        {onClick && (
+          <Maximize2 className="w-3 h-3 shrink-0 text-[#6D9773] opacity-40 group-hover:opacity-100 transition-opacity" />
+        )}
+      </div>
       <div className={`mt-1.5 text-xl font-bold tabular-nums tracking-[-0.025em] ${toneClass}`}>
         {typeof numericValue === 'number' && formatter ? (
           <MotionNumber value={numericValue} formatter={formatter} />
@@ -122,6 +132,8 @@ export function KpiMetric({
     </MotionCard>
   );
 }
+
+export const UniversalKpiCard = KpiMetric;
 
 export function EmptyState({
   title,

@@ -45,12 +45,15 @@ import { formatIdr, formatKg } from '../../lib/formatters';
 import { resolvePeriodRange } from '../../lib/periodFilterEngine';
 import { getTransitionForMode } from '../../config/motion';
 import { useMotionSettings } from '../../context/MotionContext';
+import { buildDashboardCardDrilldown } from '../../services/kpiService';
+import { KpiDrilldownModal } from '../dashboard/KpiDrilldownModal';
 import type {
   AssetRecord,
   BaglogBatch,
   ClimateRecord,
   InventoryItem,
   InvestorRecord,
+  MasterItem,
   OpexBudget,
   PayrollRecord,
   PeriodFilterState,
@@ -83,6 +86,7 @@ interface DashboardViewProps {
   budgets: OpexBudget[];
   investors: InvestorRecord[];
   profitSharing: ProfitSharingCycle[];
+  masterItems?: MasterItem[];
   onNavigate: (tab: string) => void;
   onExportExcel: () => void;
   onExportPdf: () => void;
@@ -189,6 +193,7 @@ export function DashboardView({
   budgets,
   investors,
   profitSharing,
+  masterItems = [],
   onNavigate,
   onExportExcel,
   onExportPdf,
@@ -199,6 +204,7 @@ export function DashboardView({
   const [editMode, setEditMode] = useState(false);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [soloChartKey, setSoloChartKey] = useState<SeriesKey | null>(null);
+  const [activeHeroCardId, setActiveHeroCardId] = useState<DashboardCardMetric['id'] | null>(null);
 
   const [layout, setLayout] = useState<DashboardLayoutPref>(() => {
     try {
@@ -317,6 +323,60 @@ export function DashboardView({
   const criticalClimate = climate.filter((c) => c.status !== 'optimal').slice(0, 4);
   const budgetPct = summary.budgetTotal > 0 ? (summary.totalOpex / summary.budgetTotal) * 100 : 0;
 
+  const activeHeroCard = useMemo(
+    () => (activeHeroCardId ? metrics.cards.find((c) => c.id === activeHeroCardId) || null : null),
+    [activeHeroCardId, metrics.cards],
+  );
+
+  const heroDrilldownData = useMemo(() => {
+    if (!activeHeroCard) return null;
+    return buildDashboardCardDrilldown({
+      card: activeHeroCard,
+      resolvedPeriod,
+      transactions,
+      sales,
+      production,
+      payroll,
+      assets,
+      investors,
+      masterItems,
+      onNavigate,
+      extraActions: (
+        <>
+          <button
+            type="button"
+            onClick={() => onExportExcel()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] text-xs font-medium hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#6D9773]" />
+            Ekspor Excel
+          </button>
+          <button
+            type="button"
+            onClick={() => onExportPdf()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] text-xs font-medium hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+          >
+            <FileText className="w-3.5 h-3.5 text-[#BB8A52]" />
+            Ekspor PDF
+          </button>
+        </>
+      ),
+    });
+  }, [
+    activeHeroCard,
+    resolvedPeriod,
+    transactions,
+    sales,
+    production,
+    payroll,
+    assets,
+    investors,
+    masterItems,
+    onNavigate,
+    onExportExcel,
+    onExportPdf,
+  ]);
+
   return (
     <div className="space-y-6">
       {/* Header & Global Action Buttons */}
@@ -409,17 +469,35 @@ export function DashboardView({
           const deltaPositive = card.deltaPct !== null && card.deltaPct >= 0;
 
           return (
-            <MotionCard
+            <motion.div
               key={card.id}
-              layoutAnimate
-              jiggle={editMode}
-              jiggleIndex={idx}
+              layout
+              layoutId={effectiveMode === 'full' && !editMode ? `kpi-hero-${card.id}` : undefined}
+              transition={getTransitionForMode(effectiveMode, 'medium', true)}
+              role={editMode ? undefined : 'button'}
+              tabIndex={editMode ? undefined : 0}
+              onClick={() => {
+                if (editMode) return;
+                haptic('selection');
+                setActiveHeroCardId(card.id);
+              }}
+              onKeyDown={(e) => {
+                if (editMode) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  haptic('selection');
+                  setActiveHeroCardId(card.id);
+                }
+              }}
               className={`bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-4 transition-colors ${
-                isExpanded ? 'xl:col-span-2 ring-1 ring-[#6D9773]/40' : ''
-              } ${isHidden ? 'opacity-45' : ''}`}
+                editMode ? '' : 'cursor-pointer hover:border-[#6D9773] dark:hover:border-[#6D9773]/70'
+              } ${isExpanded ? 'xl:col-span-2 ring-1 ring-[#6D9773]/40' : ''} ${isHidden ? 'opacity-45' : ''}`}
             >
               {editMode && (
-                <div className="flex items-center justify-between gap-2 pb-2.5 mb-2.5 border-b border-[#EBF0EC] dark:border-[#183025] text-[11px]">
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex items-center justify-between gap-2 pb-2.5 mb-2.5 border-b border-[#EBF0EC] dark:border-[#183025] text-[11px]"
+                >
                   <span className="font-semibold text-[#5B6D62]">Urutan #{idx + 1}</span>
                   <div className="flex items-center gap-1">
                     <button
@@ -455,8 +533,9 @@ export function DashboardView({
               {/* Card Summary Header */}
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[#5B6D62] dark:text-[#96AEA0] truncate">
-                    {card.title}
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#5B6D62] dark:text-[#96AEA0] truncate">
+                    <span className="truncate">{card.title}</span>
+                    {!editMode && <Maximize2 className="w-3 h-3 opacity-45 shrink-0" />}
                   </div>
                   <div className={`mt-1 text-2xl font-bold tabular-nums tracking-[-0.025em] ${valueColor}`}>
                     {formattedValue}
@@ -465,7 +544,10 @@ export function DashboardView({
 
                 <button
                   type="button"
-                  onClick={() => toggleExpandCard(card.id)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleExpandCard(card.id);
+                  }}
                   aria-expanded={isExpanded}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DCE6DE] dark:border-[#214132] text-[11px] font-medium text-[#0C3B2E] dark:text-[#86C390] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] shrink-0"
                 >
@@ -575,7 +657,10 @@ export function DashboardView({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="flex flex-wrap items-center justify-between gap-2"
+                      >
                         <span className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">
                           Semua angka berasal dari transaksi/produksi terverifikasi pada rentang tanggal aktif.
                         </span>
@@ -592,7 +677,7 @@ export function DashboardView({
                   </motion.div>
                 )}
               </AnimatePresence>
-            </MotionCard>
+            </motion.div>
           );
         })}
       </div>
@@ -933,6 +1018,12 @@ export function DashboardView({
           </div>
         </PanelCard>
       </div>
+
+      {/* Universal Hero / Shared-Element Transition KPI Drill-Down Modal */}
+      <KpiDrilldownModal
+        data={heroDrilldownData}
+        onClose={() => setActiveHeroCardId(null)}
+      />
     </div>
   );
 }

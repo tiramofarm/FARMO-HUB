@@ -183,7 +183,7 @@ export function MotionCard({
 }
 
 /* ============================================================================
- * 3. MotionModal — Glass backdrop + spring/matched-geometry dialog
+ * 3. MotionModal — Glass backdrop + spring/hero dialog + scroll lock + focus restore
  * ========================================================================== */
 export interface MotionModalProps {
   open: boolean;
@@ -192,6 +192,9 @@ export interface MotionModalProps {
   onClose: () => void;
   layoutId?: string;
   maxWidthClass?: string;
+  hasUnsavedChanges?: boolean;
+  returnFocusTo?: HTMLElement | null;
+  headerActions?: React.ReactNode;
   children: React.ReactNode;
 }
 
@@ -202,18 +205,92 @@ export function MotionModal({
   onClose,
   layoutId,
   maxWidthClass = 'max-w-2xl',
+  hasUnsavedChanges = false,
+  returnFocusTo,
+  headerActions,
   children,
 }: MotionModalProps) {
   const { effectiveMode } = useMotionSettings();
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  const attemptClose = React.useCallback(() => {
+    if (hasUnsavedChanges) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    onClose();
+  }, [hasUnsavedChanges, onClose]);
+
+  useEffect(() => {
+    if (!open) {
+      setConfirmDiscardOpen(false);
+      return;
+    }
+
+    previousFocusRef.current = (returnFocusTo ?? document.activeElement) as HTMLElement | null;
+
+    // Stacked modal scroll lock
+    const prevCount = Number(document.body.dataset.farmoModalCount || '0');
+    document.body.dataset.farmoModalCount = String(prevCount + 1);
+    if (prevCount === 0) {
+      document.body.style.overflow = 'hidden';
+    }
+
+    const focusTimer = window.setTimeout(() => {
+      dialogRef.current?.focus({ preventScroll: true });
+    }, 20);
+
+    return () => {
+      window.clearTimeout(focusTimer);
+      const currCount = Math.max(0, Number(document.body.dataset.farmoModalCount || '1') - 1);
+      document.body.dataset.farmoModalCount = String(currCount);
+      if (currCount === 0) {
+        document.body.style.overflow = '';
+      }
+      const focusTarget = returnFocusTo ?? previousFocusRef.current;
+      if (focusTarget && typeof focusTarget.focus === 'function') {
+        window.requestAnimationFrame(() => {
+          focusTarget.focus({ preventScroll: true });
+        });
+      }
+    };
+  }, [open, returnFocusTo]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        if (confirmDiscardOpen) {
+          setConfirmDiscardOpen(false);
+        } else {
+          attemptClose();
+        }
+        return;
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusable = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open, attemptClose, confirmDiscardOpen]);
 
   const dialogTransition = getTransitionForMode(effectiveMode, 'medium', true);
   const backdropTransition = getTransitionForMode(effectiveMode, 'short', false);
@@ -227,10 +304,12 @@ export function MotionModal({
           animate={MOTION_PRESETS.modalBackdrop.animate}
           exit={MOTION_PRESETS.modalBackdrop.exit}
           transition={backdropTransition}
-          onClick={onClose}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 dark:bg-black/60 backdrop-blur-md p-4"
+          onClick={attemptClose}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 dark:bg-black/65 backdrop-blur-md p-0 sm:p-4"
         >
           <motion.div
+            ref={dialogRef}
+            tabIndex={-1}
             key="motion-modal-surface"
             layoutId={effectiveMode === 'full' ? layoutId : undefined}
             role="dialog"
@@ -255,34 +334,123 @@ export function MotionModal({
                 : MOTION_PRESETS.modalDialog.exit
             }
             transition={dialogTransition}
-            className={`w-full ${maxWidthClass} max-h-[90vh] overflow-y-auto overscroll-contain bg-white/95 dark:bg-[#0D1E17]/95 backdrop-blur-xl border border-[#E2E8E3] dark:border-[#1B3529] rounded-2xl shadow-2xl`}
+            className={`relative w-full ${maxWidthClass} max-h-[94dvh] sm:max-h-[90vh] flex flex-col overflow-hidden bg-white/98 dark:bg-[#0D1E17]/98 backdrop-blur-xl border border-[#E2E8E3] dark:border-[#1B3529] rounded-t-3xl sm:rounded-3xl shadow-2xl outline-none`}
           >
-            <div className="flex items-start justify-between gap-4 px-5 py-4 border-b border-[#EBF0EC] dark:border-[#183025]">
+            <div className="shrink-0 flex items-start justify-between gap-4 px-6 py-4 border-b border-[#EBF0EC] dark:border-[#183025] bg-white/95 dark:bg-[#0D1E17]/95">
               <div className="min-w-0">
                 <h3 className="text-base font-semibold text-[#0C3B2E] dark:text-[#EAF3ED] truncate">
                   {title}
                 </h3>
                 {subtitle && (
-                  <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-0.5 truncate">
+                  <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-0.5 line-clamp-2">
                     {subtitle}
                   </p>
                 )}
               </div>
-              <MotionButton
-                type="button"
-                onClick={onClose}
-                aria-label="Tutup modal"
-                hapticFeedback={false}
-                className="p-1.5 rounded-lg text-[#5B6D62] hover:bg-[#EFF3F0] dark:hover:bg-[#183025] shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </MotionButton>
+              <div className="flex items-center gap-2 shrink-0">
+                {headerActions}
+                <MotionButton
+                  type="button"
+                  onClick={attemptClose}
+                  aria-label="Tutup modal"
+                  hapticFeedback={false}
+                  className="w-8 h-8 inline-flex items-center justify-center rounded-full bg-[#EFF3F0] dark:bg-[#183025] text-[#44544A] dark:text-[#B4C8BC] hover:bg-[#E2E8E3] dark:hover:bg-[#224234] transition-colors shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </MotionButton>
+              </div>
             </div>
-            <div className="p-5">{children}</div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain farmo-momentum-scroll p-5">
+              {children}
+            </div>
+
+            {confirmDiscardOpen && (
+              <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4">
+                <div className="w-full max-w-sm rounded-xl bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] shadow-2xl p-4 space-y-3 text-xs">
+                  <div className="font-semibold text-sm text-[#0C3B2E] dark:text-[#EAF3ED]">
+                    Perubahan Belum Disimpan
+                  </div>
+                  <p className="text-[#5B6D62] dark:text-[#96AEA0]">
+                    Anda memiliki perubahan yang belum disimpan pada formulir ini. Yakin ingin menutup tanpa menyimpan?
+                  </p>
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDiscardOpen(false)}
+                      className="px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] font-medium"
+                    >
+                      Lanjutkan Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDiscardOpen(false);
+                        onClose();
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#C2593F] text-white font-semibold"
+                    >
+                      Buang Perubahan
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </motion.div>
         </motion.div>
       )}
     </AnimatePresence>
+  );
+}
+
+export function ConfirmActionModal({
+  open,
+  title,
+  message,
+  confirmLabel = 'Konfirmasi',
+  cancelLabel = 'Batal',
+  danger = false,
+  loading = false,
+  onConfirm,
+  onCancel,
+}: {
+  open: boolean;
+  title: string;
+  message: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  loading?: boolean;
+  onConfirm: () => void | Promise<void>;
+  onCancel: () => void;
+}) {
+  return (
+    <MotionModal open={open} title={title} onClose={onCancel} maxWidthClass="max-w-md">
+      <div className="space-y-4 text-xs">
+        <p className="text-[#44544A] dark:text-[#C8D7CD] leading-relaxed">{message}</p>
+        <div className="flex items-center justify-end gap-2 pt-2">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={onCancel}
+            className="px-3.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] font-medium disabled:opacity-50"
+          >
+            {cancelLabel}
+          </button>
+          <MotionButton
+            type="button"
+            motionState={loading ? 'loading' : 'idle'}
+            loadingLabel="Memproses..."
+            onClick={() => void onConfirm()}
+            className={`px-4 py-2 rounded-lg text-white font-semibold ${
+              danger ? 'bg-[#C2593F] hover:bg-[#A64831]' : 'bg-[#0C3B2E] hover:bg-[#145240]'
+            }`}
+          >
+            {confirmLabel}
+          </MotionButton>
+        </div>
+      </div>
+    </MotionModal>
   );
 }
 

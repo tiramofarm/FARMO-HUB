@@ -1,15 +1,19 @@
 import type { ComponentType } from 'react';
 import {
   Activity,
+  ArrowLeftRight,
   BarChart2,
   BarChart3,
   BookOpen,
   Bot,
   Boxes,
+  Building2,
   Calculator,
   CalendarRange,
   ClipboardList,
   Coins,
+  CreditCard,
+  Database,
   FileCheck2,
   FilePlus2,
   FileSpreadsheet,
@@ -20,12 +24,17 @@ import {
   LineChart,
   PieChart,
   Receipt,
+  Repeat,
   Scale,
   Settings,
   Sliders,
   Sprout,
+  Tag,
+  Tags,
   Thermometer,
   TrendingUp,
+  Truck,
+  UserCheck,
   Users,
   Wallet,
 } from 'lucide-react';
@@ -35,6 +44,7 @@ export type MainNavId =
   | 'dashboard'
   | 'statistik'
   | 'akuntansi'
+  | 'master_data'
   | 'production'
   | 'sales_inventory'
   | 'investors'
@@ -70,6 +80,20 @@ export type AkuntansiSubId =
   | 'opex'
   | 'periode'
   | 'pengaturan';
+
+export type MasterDataSubId =
+  | 'jenis_transaksi'
+  | 'kategori'
+  | 'harga_penjualan'
+  | 'metode_pembayaran'
+  | 'status_pembayaran'
+  | 'daftar_aset'
+  | 'data_pemilik'
+  | 'investor'
+  | 'siklus_produksi'
+  | 'data_pekerja'
+  | 'data_pelanggan'
+  | 'data_vendor';
 
 export interface NavLeafItem {
   id: string;
@@ -194,6 +218,27 @@ export const TENANT_NAVIGATION_TREE: MainNavItem[] = [
       { id: 'opex', label: 'OPEX', roles: FINANCE_WRITE_ROLES, icon: ClipboardList },
       { id: 'periode', label: 'Periode Akuntansi', roles: FINANCE_CONTROL_ROLES, icon: CalendarRange },
       { id: 'pengaturan', label: 'Pengaturan Akuntansi', roles: FINANCE_CONTROL_ROLES, icon: Sliders },
+    ],
+  },
+  {
+    id: 'master_data',
+    label: 'Master Data',
+    icon: Database,
+    roles: ALL_OPERATIONAL_ROLES,
+    defaultSub: 'jenis_transaksi',
+    children: [
+      { id: 'jenis_transaksi', label: 'Jenis Transaksi', roles: ALL_OPERATIONAL_ROLES, icon: ArrowLeftRight },
+      { id: 'kategori', label: 'Kategori / Jenis', roles: ALL_OPERATIONAL_ROLES, icon: Tags },
+      { id: 'harga_penjualan', label: 'Jenis Penjualan & Harga Standar', roles: ALL_OPERATIONAL_ROLES, icon: Tag },
+      { id: 'metode_pembayaran', label: 'Metode Pembayaran', roles: ALL_OPERATIONAL_ROLES, icon: CreditCard },
+      { id: 'status_pembayaran', label: 'Status Pembayaran', roles: ALL_OPERATIONAL_ROLES, icon: FileCheck2 },
+      { id: 'daftar_aset', label: 'Daftar Aset (CAPEX)', roles: ALL_OPERATIONAL_ROLES, icon: Building2 },
+      { id: 'data_pemilik', label: 'Data Pemilik', roles: FINANCE_CONTROL_ROLES, icon: UserCheck },
+      { id: 'investor', label: 'Investor (Parameter Profit Sharing)', roles: FINANCE_CONTROL_ROLES, icon: Users },
+      { id: 'siklus_produksi', label: 'Siklus Produksi', roles: ALL_OPERATIONAL_ROLES, icon: Repeat },
+      { id: 'data_pekerja', label: 'Data Pekerja', roles: FINANCE_WRITE_ROLES, icon: Users },
+      { id: 'data_pelanggan', label: 'Data Pelanggan', roles: ALL_OPERATIONAL_ROLES, icon: Users },
+      { id: 'data_vendor', label: 'Data Vendor', roles: ALL_OPERATIONAL_ROLES, icon: Truck },
     ],
   },
   {
@@ -361,6 +406,24 @@ export function mapLegacyTabToRoute(target: string): TenantRoute {
       return { main: 'statistik', sub: 'penjualan' };
     case 'statistik_produksi':
       return { main: 'statistik', sub: 'produksi' };
+    case 'master_data':
+      return { main: 'master_data', sub: 'jenis_transaksi' };
+    case 'master_harga':
+      return { main: 'master_data', sub: 'harga_penjualan' };
+    case 'master_aset':
+      return { main: 'master_data', sub: 'daftar_aset' };
+    case 'master_pemilik':
+      return { main: 'master_data', sub: 'data_pemilik' };
+    case 'master_investor':
+      return { main: 'master_data', sub: 'investor' };
+    case 'master_siklus':
+      return { main: 'master_data', sub: 'siklus_produksi' };
+    case 'master_pekerja':
+      return { main: 'master_data', sub: 'data_pekerja' };
+    case 'master_pelanggan':
+      return { main: 'master_data', sub: 'data_pelanggan' };
+    case 'master_vendor':
+      return { main: 'master_data', sub: 'data_vendor' };
     default:
       return { main: 'dashboard' };
   }

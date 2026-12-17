@@ -22,6 +22,7 @@ import {
   mapLegacyTabToRoute,
   resolveRouteBreadcrumb,
   type AkuntansiSubId,
+  type MasterDataSubId,
   type StatistikSubId,
   type TenantRoute,
 } from './config/navigation';
@@ -76,6 +77,7 @@ import { NestedSidebar } from './components/navigation/NestedSidebar';
 import { DashboardView } from './components/tenant/DashboardView';
 import { StatistikView } from './components/tenant/StatistikView';
 import { TransactionsAccountingView } from './components/tenant/TransactionsAccountingView';
+import { MasterDataView } from './components/tenant/MasterDataView';
 import { ProductionSmartFarmView } from './components/tenant/ProductionSmartFarmView';
 import { SalesInventoryOpsView } from './components/tenant/SalesInventoryOpsView';
 import { InvestorProfitSharingView } from './components/tenant/InvestorProfitSharingView';
@@ -89,12 +91,12 @@ import { LoadingIndicator } from './components/branding/LoadingIndicator';
 import { OfflineIndicator, PWAInstallButton } from './components/branding/PWAInstallButton';
 import { fetchTenantLogoUrl } from './services/tenantBrandingService';
 import { MotionProvider, useMotionSettings } from './context/MotionContext';
+import { ToastProvider, useToast } from './context/ToastContext';
 import {
   MotionButton,
   MotionDropdown,
   MotionIcon,
   MotionPage,
-  MotionToast,
 } from './components/motion/MotionPrimitives';
 
 type ThemeMode = 'light' | 'dark' | 'system';
@@ -104,7 +106,9 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   return (
     <MotionProvider uid={user?.uid ?? null}>
-      <AppWorkspace user={user} setUser={setUser} />
+      <ToastProvider>
+        <AppWorkspace user={user} setUser={setUser} />
+      </ToastProvider>
     </MotionProvider>
   );
 }
@@ -157,15 +161,13 @@ function AppWorkspace({
     localStorage.setItem('farmo_theme', theme);
   }, [theme]);
 
-  // Toast feedback
-  const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
+  // Global Toast feedback via ToastProvider
+  const { notify: pushToast } = useToast();
   const notify = useCallback(
     (msg: string, type: 'success' | 'error' = 'success') => {
-      haptic(type === 'error' ? 'error' : 'success');
-      setToast({ msg, type });
-      setTimeout(() => setToast(null), 4200);
+      pushToast(msg, type);
     },
-    [haptic],
+    [pushToast],
   );
 
   // Tenant operational datasets
@@ -617,9 +619,6 @@ function AppWorkspace({
 
       <OfflineIndicator />
 
-      {/* Global Motion Toast Notification */}
-      <MotionToast toast={toast} />
-
       {showColdStartSplash ? null : viewMode === 'auth' || !user ? (
         <AuthOnboardingView
           authReady={authReady}
@@ -664,7 +663,7 @@ function AppWorkspace({
           onNotify={notify}
         />
       ) : activeTenant && activeMembership ? (
-        <div className="min-h-screen flex bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF]">
+        <div className="h-[100dvh] overflow-hidden flex bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF]">
           <NestedSidebar
             navItems={navItems}
             activeRoute={activeRoute}
@@ -680,8 +679,8 @@ function AppWorkspace({
             onCloseMobile={() => setMobileMenuOpen(false)}
           />
 
-          {/* Main Workspace Area */}
-          <div className="flex-1 min-w-0 flex flex-col">
+          {/* Main Workspace Area — Independent Scroll Container */}
+          <div className="flex-1 min-w-0 h-full overflow-y-auto overscroll-contain flex flex-col farmo-momentum-scroll">
             <header className="sticky top-0 z-20 bg-white/85 dark:bg-[#0D1E17]/85 backdrop-blur-md border-b border-[#E2E8E3] dark:border-[#1B3529] px-5 py-3 flex items-center justify-between gap-4">
               <div className="flex items-center gap-3 min-w-0">
                 <button
@@ -797,6 +796,7 @@ function AppWorkspace({
                       periodFilter={periodFilter}
                       onPeriodChange={setPeriodFilter}
                       summary={financialSummary}
+                      masterItems={masterItems}
                       transactions={transactions}
                       sales={sales}
                       production={production}
@@ -835,6 +835,7 @@ function AppWorkspace({
                       profitSharing={profitSharing}
                       onRefresh={refreshTenantData}
                       onNotify={notify}
+                      onNavigate={(t) => setActiveRoute(mapLegacyTabToRoute(t))}
                     />
                   )}
                   {activeRoute.main === 'akuntansi' && (
@@ -860,6 +861,7 @@ function AppWorkspace({
                       assets={assets}
                       periods={periods}
                       masterItems={masterItems}
+                      baglogs={baglogs}
                       inventory={inventory}
                       employees={employees}
                       customers={customers}
@@ -867,6 +869,30 @@ function AppWorkspace({
                       investors={investors}
                       sales={sales}
                       payroll={payroll}
+                      onRefresh={refreshTenantData}
+                      onNotify={notify}
+                    />
+                  )}
+                  {activeRoute.main === 'master_data' && (
+                    <MasterDataView
+                      tenant={activeTenant}
+                      uid={user.uid}
+                      userEmail={user.email ?? ''}
+                      role={activeMembership.role}
+                      activeSubTab={(activeRoute.sub as MasterDataSubId) || 'jenis_transaksi'}
+                      masterItems={masterItems}
+                      assets={assets}
+                      baglogs={baglogs}
+                      production={production}
+                      employees={employees}
+                      payroll={payroll}
+                      customers={customers}
+                      sales={sales}
+                      suppliers={suppliers}
+                      purchaseOrders={purchaseOrders}
+                      investors={investors}
+                      profitSharing={profitSharing}
+                      transactions={transactions}
                       onRefresh={refreshTenantData}
                       onNotify={notify}
                     />
@@ -886,6 +912,8 @@ function AppWorkspace({
                       climate={climate}
                       employees={employees}
                       payroll={payroll}
+                      masterItems={masterItems}
+                      suppliers={suppliers}
                       onRefresh={refreshTenantData}
                       onNotify={notify}
                     />
@@ -904,6 +932,7 @@ function AppWorkspace({
                       onSubTabChange={(sub) => setActiveRoute({ main: 'sales_inventory', sub })}
                       customers={customers}
                       sales={sales}
+                      transactions={transactions}
                       suppliers={suppliers}
                       inventory={inventory}
                       movements={movements}
@@ -911,6 +940,7 @@ function AppWorkspace({
                       tasks={tasks}
                       approvals={approvals}
                       documents={documents}
+                      masterItems={masterItems}
                       onRefresh={refreshTenantData}
                       onNotify={notify}
                     />
@@ -925,6 +955,7 @@ function AppWorkspace({
                       summary={financialSummary}
                       investors={investors}
                       profitSharing={profitSharing}
+                      masterItems={masterItems}
                       onRefresh={refreshTenantData}
                       onNotify={notify}
                     />

@@ -296,6 +296,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         paidAmount?: number;
         dueDate?: string;
         classification?: 'actual' | 'estimate' | 'adjustment' | 'unverified';
+        cycle?: string;
         saveAsDraft?: boolean;
       };
 
@@ -502,7 +503,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         payments,
         invoiceRef: txNumber,
         classification: body.classification || 'actual',
-        cycle: dateStr.slice(0, 7),
+        cycle: String(body.cycle || '').trim() || dateStr.slice(0, 7),
         status: finalStatus,
         idempotencyKey,
         linkedJournalId: finalStatus === 'posted' ? journalId : '',

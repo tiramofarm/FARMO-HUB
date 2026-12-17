@@ -87,7 +87,11 @@ export function TenantSettingsGovernanceView({
   useEffect(() => {
     if (initialSubTab) {
       setSubTab(initialSubTab);
+      if (initialSubTab === 'team' && !membersLoaded) {
+        void loadMembers();
+      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialSubTab]);
   const isSuperAdmin = role === 'tenant_super_admin';
   const isTenantAdmin = role === 'tenant_super_admin' || role === 'admin';
@@ -398,38 +402,26 @@ export function TenantSettingsGovernanceView({
     await onRefresh();
   };
 
+  const sectionTitles: Record<SubTab, string> = {
+    import_export: 'Impor & Ekspor Excel (17 Sheet)',
+    backup_restore: 'Backup & Restore (Google Drive)',
+    branding: 'Logo & Identitas Tenant',
+    motion_prefs: 'Preferensi Motion',
+    team: 'Tim & Role RBAC',
+    subscription: 'Paket & Pembayaran SaaS',
+    support: 'Bantuan & Izin Support',
+    audit_reset: 'Audit Log & Reset Data',
+  };
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center gap-1 p-1 bg-[#E9EFEA] dark:bg-[#12261D] rounded-lg overflow-x-auto">
-        {(
-          [
-            ['import_export', 'Impor & Ekspor Excel (17 Sheet)'],
-            ['backup_restore', 'Backup & Restore (Google Drive)'],
-            ['branding', 'Logo & Identitas Tenant'],
-            ['motion_prefs', 'Preferensi Motion'],
-            ['team', 'Tim & Role RBAC'],
-            ['subscription', 'Paket & Pembayaran SaaS'],
-            ['support', 'Bantuan & Izin Support'],
-            ['audit_reset', 'Audit Log & Reset Data'],
-          ] as Array<[SubTab, string]>
-        ).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => {
-              setSubTab(id);
-              onSubTabChange?.(id);
-              if (id === 'team' && !membersLoaded) void loadMembers();
-            }}
-            className={`px-3.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
-              subTab === id
-                ? 'bg-white dark:bg-[#0D1E17] text-[#0C3B2E] dark:text-[#EAF3ED] shadow-sm'
-                : 'text-[#5B6D62] dark:text-[#96AEA0]'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
+      <div>
+        <h2 className="text-xl font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">
+          Pengaturan — {sectionTitles[subTab]}
+        </h2>
+        <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-0.5">
+          Konfigurasi tata kelola tenant {tenant.name}, tim, pencadangan Google Drive, dan preferensi sistem
+        </p>
       </div>
 
       {subTab === 'backup_restore' && (

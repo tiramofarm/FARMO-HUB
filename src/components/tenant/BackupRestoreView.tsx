@@ -47,6 +47,7 @@ import type {
 } from '../../types/farmo';
 import { KpiMetric, ModalDialog, PanelCard } from '../ui/Primitives';
 import { MotionButton } from '../motion/MotionPrimitives';
+import { KpiDrilldownModal, type KpiDrilldownData } from '../dashboard/KpiDrilldownModal';
 
 type BackupSubTab = 'drive' | 'schedule' | 'restore' | 'history';
 
@@ -94,6 +95,7 @@ export function BackupRestoreView({
   const [history, setHistory] = useState<BackupHistoryRecord[]>([]);
   const [restoreJobs, setRestoreJobs] = useState<RestoreJobRecord[]>([]);
   const [tokenInfo, setTokenInfo] = useState(() => getDriveTokenInfo());
+  const [drilldown, setDrilldown] = useState<KpiDrilldownData | null>(null);
 
   // Connect & manual backup states
   const [connectingDrive, setConnectingDrive] = useState(false);
@@ -417,6 +419,130 @@ export function BackupRestoreView({
       totalSize,
     };
   }, [history]);
+
+  const openBackupDrilldown = (
+    kind: 'status' | 'latest' | 'schedule' | 'connection' | 'storage',
+    layoutId: string,
+  ) => {
+    const historyRows = history.slice(0, 60).map((h) => ({
+      id: h.id,
+      date: (h.completedAt || h.startedAt || '').slice(0, 10),
+      ref: h.triggerType.toUpperCase(),
+      title: h.fileName,
+      subtitle: `${h.recordCount || 0} dokumen · ${h.encryptionAlgorithm || 'AES-256-GCM'}`,
+      badge: h.status.toUpperCase(),
+      amount: Number(h.fileSizeBytes || 0),
+      amountLabel: formatBytes(Number(h.fileSizeBytes || 0)),
+    }));
+
+    if (kind === 'status') {
+      setDrilldown({
+        id: 'backup-status',
+        layoutId,
+        title: 'Status Backup Terakhir',
+        subtitle: 'Integritas arsip cadangan dan hasil verifikasi SHA-256',
+        heroValue: healthMetrics.latest ? healthMetrics.latest.status.toUpperCase() : 'BELUM ADA',
+        heroLabel: 'Status Eksekusi Terakhir',
+        periodLabel: tenant.name,
+        formulaNote: 'Status Verified berarti arsip ZIP terenkripsi AES-256-GCM terunggah dan lolos verifikasi SHA-256.',
+        breakdown: [
+          { label: 'Backup Terverifikasi', value: `${healthMetrics.verifiedCount} arsip` },
+          { label: 'Backup Gagal', value: `${healthMetrics.failedCount} arsip` },
+          { label: 'Tingkat Keberhasilan', value: `${healthMetrics.successRate}%`, isTotal: true },
+        ],
+        rowsTitle: 'Riwayat Eksekusi Backup',
+        rows: historyRows,
+      });
+      return;
+    }
+
+    if (kind === 'latest') {
+      setDrilldown({
+        id: 'backup-latest',
+        layoutId,
+        title: 'Backup Terakhir & Reliabilitas',
+        subtitle: 'Waktu pencadangan terbaru dan total arsip yang berhasil disimpan',
+        heroValue: healthMetrics.latest
+          ? formatDateTimeId(healthMetrics.latest.completedAt || healthMetrics.latest.startedAt)
+          : '—',
+        heroLabel: 'Eksekusi Terakhir',
+        periodLabel: `${history.length} total log`,
+        breakdown: [
+          { label: 'File Terbaru', value: healthMetrics.latest?.fileName || 'Belum ada' },
+          { label: 'Jumlah Dokumen', value: `${healthMetrics.latest?.recordCount || 0} data` },
+          { label: 'Backup Sukses / Gagal', value: `${healthMetrics.verifiedCount} / ${healthMetrics.failedCount}`, isTotal: true },
+        ],
+        rowsTitle: 'Riwayat Eksekusi Backup',
+        rows: historyRows,
+      });
+      return;
+    }
+
+    if (kind === 'schedule') {
+      setDrilldown({
+        id: 'backup-schedule',
+        layoutId,
+        title: 'Jadwal Backup Otomatis',
+        subtitle: 'Konfigurasi frekuensi otomatis dan retensi file di Google Drive',
+        heroValue: schedule?.enabled ? formatDateTimeId(schedule.nextRunAt) : 'Manual',
+        heroLabel: 'Jadwal Eksekusi Berikutnya',
+        periodLabel: schedule?.enabled ? `Frekuensi: ${schedule.frequency}` : 'Otomatis Nonaktif',
+        breakdown: [
+          { label: 'Status Penjadwalan', value: schedule?.enabled ? 'Aktif' : 'Nonaktif' },
+          { label: 'Frekuensi', value: schedule?.frequency || 'manual' },
+          {
+            label: 'Retensi Arsip (Harian / Mingguan / Bulanan)',
+            value: `${schedule?.retentionDaily ?? defaults.daily} / ${schedule?.retentionWeekly ?? defaults.weekly} / ${schedule?.retentionMonthly ?? defaults.monthly} versi`,
+            isTotal: true,
+          },
+        ],
+        rowsTitle: 'Riwayat Backup Terjadwal & Manual',
+        rows: historyRows,
+      });
+      return;
+    }
+
+    if (kind === 'connection') {
+      setDrilldown({
+        id: 'backup-connection',
+        layoutId,
+        title: 'Koneksi Google Drive Perusahaan',
+        subtitle: 'Status otorisasi OAuth 2.0 dan folder tujuan arsip terenkripsi',
+        heroValue: effectiveConnectionStatus === 'connected' ? 'TERHUBUNG' : 'PERLU KONEKSI',
+        heroLabel: 'Status OAuth Drive',
+        periodLabel: connection?.googleEmail || 'Belum tertaut',
+        breakdown: [
+          { label: 'Akun Google Tertaut', value: connection?.googleEmail || 'Belum ada' },
+          { label: 'Folder Backup', value: connection?.folderName || 'FARMO HUB Backup' },
+          {
+            label: 'Token Sesi Drive',
+            value: tokenInfo.connected && !tokenInfo.expired ? 'Aktif' : 'Perlu Refresh Saat Aksi',
+            isTotal: true,
+          },
+        ],
+        rowsTitle: 'Aktivitas Backup pada Akun Drive',
+        rows: historyRows,
+      });
+      return;
+    }
+
+    setDrilldown({
+      id: 'backup-storage',
+      layoutId,
+      title: 'Total Penyimpanan Backup',
+      subtitle: 'Akumulasi ukuran file cadangan terverifikasi di Google Drive tenant',
+      heroValue: formatBytes(healthMetrics.totalSize),
+      heroLabel: 'Total Volume Arsip Verified',
+      periodLabel: `${healthMetrics.verifiedCount} arsip terverifikasi`,
+      breakdown: [
+        { label: 'Total Arsip Terverifikasi', value: `${healthMetrics.verifiedCount} file` },
+        { label: 'Tingkat Keberhasilan', value: `${healthMetrics.successRate}%` },
+        { label: 'Total Ukuran Penyimpanan', value: formatBytes(healthMetrics.totalSize), isTotal: true },
+      ],
+      rowsTitle: 'Rincian Ukuran per File Backup',
+      rows: historyRows,
+    });
+  };
 
   const filteredHistory = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -1133,28 +1259,38 @@ export function BackupRestoreView({
               value={healthMetrics.latest ? healthMetrics.latest.status.toUpperCase() : 'BELUM ADA'}
               meta={healthMetrics.latest?.triggerType || 'Siap dicadangkan'}
               tone={healthMetrics.latest?.status === 'failed' ? 'danger' : 'positive'}
+              layoutId="kpi-backup-status"
+              onClick={() => openBackupDrilldown('status', 'kpi-backup-status')}
             />
             <KpiMetric
               label="Backup Terakhir"
               value={healthMetrics.latest ? formatDateTimeId(healthMetrics.latest.completedAt || healthMetrics.latest.startedAt) : '—'}
               meta={`${healthMetrics.verifiedCount} sukses · ${healthMetrics.failedCount} gagal`}
+              layoutId="kpi-backup-latest"
+              onClick={() => openBackupDrilldown('latest', 'kpi-backup-latest')}
             />
             <KpiMetric
               label="Jadwal Berikutnya"
               value={schedule?.enabled ? formatDateTimeId(schedule.nextRunAt) : 'Manual'}
               meta={schedule?.enabled ? `Frekuensi ${schedule.frequency}` : 'Jadwal otomatis nonaktif'}
+              layoutId="kpi-backup-schedule"
+              onClick={() => openBackupDrilldown('schedule', 'kpi-backup-schedule')}
             />
             <KpiMetric
               label="Koneksi Google Drive"
               value={effectiveConnectionStatus === 'connected' ? 'TERHUBUNG' : 'PERLU KONEKSI'}
               meta={connection?.googleEmail || 'Belum tertaut'}
               tone={effectiveConnectionStatus === 'connected' ? 'positive' : 'warning'}
+              layoutId="kpi-backup-drive"
+              onClick={() => openBackupDrilldown('connection', 'kpi-backup-drive')}
             />
             <KpiMetric
               label="Total Penyimpanan Backup"
               value={formatBytes(healthMetrics.totalSize)}
               meta={`Success rate ${healthMetrics.successRate}%`}
               tone="positive"
+              layoutId="kpi-backup-storage"
+              onClick={() => openBackupDrilldown('storage', 'kpi-backup-storage')}
             />
           </div>
 
@@ -1466,6 +1602,11 @@ export function BackupRestoreView({
           </div>
         </div>
       </ModalDialog>
+
+      <KpiDrilldownModal
+        data={drilldown}
+        onClose={() => setDrilldown(null)}
+      />
     </div>
   );
 }

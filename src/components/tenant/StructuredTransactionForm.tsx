@@ -13,8 +13,19 @@ import { auth } from '../../firebase';
 import { createTenantDoc } from '../../services/tenantDataService';
 import { formatIdr, todayIso } from '../../lib/formatters';
 import { useMotionSettings } from '../../context/MotionContext';
+import {
+  extractMasterCategories,
+  extractMasterCycles,
+  extractMasterOwners,
+  extractMasterPaymentMethods,
+  extractMasterPaymentStatuses,
+  extractMasterSaleSchemes,
+  extractMasterTxTypes,
+  resolveActiveSalePrice,
+} from '../../lib/masterDataEngine';
 import type {
   AccountingSettingsConfig,
+  BaglogBatch,
   CustomerRecord,
   DataClassification,
   EmployeeRecord,
@@ -40,6 +51,7 @@ interface StructuredTransactionFormProps {
   role: TenantRole;
   accountingConfig: AccountingSettingsConfig;
   masterItems: MasterItem[];
+  baglogs?: BaglogBatch[];
   inventory: InventoryItem[];
   employees: EmployeeRecord[];
   customers: CustomerRecord[];
@@ -69,6 +81,7 @@ export function StructuredTransactionForm({
   role,
   accountingConfig,
   masterItems,
+  baglogs = [],
   inventory,
   employees,
   customers,
@@ -87,11 +100,13 @@ export function StructuredTransactionForm({
   const [txNumber, setTxNumber] = useState(() => genTxNumber(todayIso()));
   const [idempotencyKey, setIdempotencyKey] = useState(() => genIdempotencyKey());
   const [txKind, setTxKind] = useState<TransactionKind>('expense');
+  const [selectedTxTypeId, setSelectedTxTypeId] = useState<string>('txtype_expense');
   const [category, setCategory] = useState('Operasional Kumbung');
   const [ownerUid, setOwnerUid] = useState(uid);
   const [ownerName, setOwnerName] = useState(userDisplayName || userEmail);
   const [partyId, setPartyId] = useState('');
   const [partyName, setPartyName] = useState('');
+  const [cycle, setCycle] = useState('');
   const [description, setDescription] = useState('');
   const [items, setItems] = useState<TransactionLineItem[]>([
     { productName: '', quantity: 1, unit: accountingConfig.units[0] || 'kg', unitPrice: 0, lineTotal: 0, isCustom: false },
@@ -126,12 +141,15 @@ export function StructuredTransactionForm({
     setTxDate(editingDraft.date || todayIso());
     setTxNumber(editingDraft.txNumber || genTxNumber(editingDraft.date || todayIso()));
     setIdempotencyKey(genIdempotencyKey());
-    setTxKind(editingDraft.txKind || (editingDraft.type === 'income' ? 'income' : 'expense'));
+    const draftKind = editingDraft.txKind || (editingDraft.type === 'income' ? 'income' : 'expense');
+    setTxKind(draftKind);
+    setSelectedTxTypeId(`txtype_${draftKind}`);
     setCategory(editingDraft.category || 'Operasional Kumbung');
     setOwnerUid(editingDraft.ownerUid || uid);
     setOwnerName(editingDraft.ownerName || userDisplayName || userEmail);
     setPartyId(editingDraft.partyId || '');
     setPartyName(editingDraft.partyName || editingDraft.relatedParty || '');
+    setCycle(editingDraft.cycle || '');
     setDescription(editingDraft.description || '');
     setItems(
       editingDraft.items && editingDraft.items.length > 0
@@ -149,25 +167,53 @@ export function StructuredTransactionForm({
     setClassification(editingDraft.classification || 'actual');
   }, [editingDraft, uid, userDisplayName, userEmail, accountingConfig.cashAccounts]);
 
-  const activeTxTypeCfg = useMemo(
-    () => accountingConfig.txTypes.find((t) => t.kind === txKind) || accountingConfig.txTypes[0],
-    [accountingConfig.txTypes, txKind],
-  );
+  const masterTxTypes = useMemo(() => {
+    const active = extractMasterTxTypes(masterItems).filter((t) => t.active);
+    const enabledKinds = new Set(accountingConfig.txTypes.filter((t) => t.active).map((t) => t.kind));
+    return active.filter((t) => !t.systemDefault || enabledKinds.has(t.kind));
+  }, [masterItems, accountingConfig.txTypes]);
 
-  const customCategories = useMemo(
-    () =>
-      masterItems
-        .filter((m) => m.itemType === 'category' && m.active)
-        .map((m) => ({ name: m.name, applicableKinds: (m.subType ? [m.subType as TransactionKind] : [txKind]), active: true })),
-    [masterItems, txKind],
+  const activeTxTypeCfg = useMemo(() => {
+    const foundMaster = masterTxTypes.find((t) => t.id === selectedTxTypeId || t.kind === txKind);
+    if (foundMaster) {
+      return {
+        label: foundMaster.name,
+        requiresDescription: foundMaster.requiresDescription,
+        requiresParty: foundMaster.requiresParty,
+      };
+    }
+    const foundAcc = accountingConfig.txTypes.find((t) => t.kind === txKind) || accountingConfig.txTypes[0];
+    return {
+      label: foundAcc?.label || txKind,
+      requiresDescription: foundAcc?.requiresDescription ?? false,
+      requiresParty: foundAcc?.requiresParty ?? false,
+    };
+  }, [masterTxTypes, selectedTxTypeId, accountingConfig.txTypes, txKind]);
+
+  const masterCategories = useMemo(
+    () => extractMasterCategories(masterItems),
+    [masterItems],
   );
 
   const availableCategories = useMemo(() => {
-    const merged = [...accountingConfig.categories, ...customCategories].filter(
-      (c) => c.active && (c.applicableKinds.length === 0 || c.applicableKinds.includes(txKind)),
+    const byName = new Map<string, { name: string; applicableKinds: TransactionKind[]; active: boolean }>();
+    for (const c of accountingConfig.categories) {
+      if (c.active) byName.set(c.name.toLowerCase(), c);
+    }
+    for (const mc of masterCategories) {
+      if (mc.active) {
+        byName.set(mc.name.toLowerCase(), {
+          name: mc.name,
+          applicableKinds: mc.applicableKinds,
+          active: mc.active,
+        });
+      }
+    }
+    const filtered = Array.from(byName.values()).filter(
+      (c) => c.applicableKinds.length === 0 || c.applicableKinds.includes(txKind),
     );
-    return merged.length > 0 ? merged : accountingConfig.categories;
-  }, [accountingConfig.categories, customCategories, txKind]);
+    return filtered.length > 0 ? filtered : accountingConfig.categories;
+  }, [accountingConfig.categories, masterCategories, txKind]);
 
   useEffect(() => {
     if (!availableCategories.some((c) => c.name === category) && availableCategories[0]) {
@@ -175,35 +221,90 @@ export function StructuredTransactionForm({
     }
   }, [txKind, availableCategories, category]);
 
+  const masterOwners = useMemo(
+    () => extractMasterOwners(masterItems).filter((o) => o.active),
+    [masterItems],
+  );
+
   const ownerOptions = useMemo(() => {
     const list: Array<{ uid: string; name: string }> = [
       { uid, name: userDisplayName || userEmail || 'Pengguna Aktif' },
     ];
+    for (const own of masterOwners) {
+      list.push({ uid: own.id, name: `${own.fullName} (Pemilik · ${own.ownerCode})` });
+    }
     for (const emp of employees) {
       if (emp.active && emp.name) {
         list.push({ uid: `emp_${emp.id}`, name: `${emp.name} (${emp.roleTitle})` });
       }
     }
     return list;
-  }, [uid, userDisplayName, userEmail, employees]);
+  }, [uid, userDisplayName, userEmail, masterOwners, employees]);
+
+  const masterPaymentMethods = useMemo(
+    () => extractMasterPaymentMethods(masterItems).filter((p) => p.active),
+    [masterItems],
+  );
+
+  const masterPaymentStatuses = useMemo(
+    () =>
+      extractMasterPaymentStatuses(masterItems).filter((s) =>
+        ['paid', 'partial', 'unpaid', 'overdue'].includes(s.code),
+      ),
+    [masterItems],
+  );
+
+  const masterCycles = useMemo(
+    () => extractMasterCycles(masterItems, baglogs),
+    [masterItems, baglogs],
+  );
+
+  const cashAccountsList = useMemo(() => {
+    const set = new Set<string>(accountingConfig.cashAccounts);
+    for (const pm of masterPaymentMethods) {
+      if (pm.cashAccount) set.add(pm.cashAccount);
+    }
+    return Array.from(set);
+  }, [accountingConfig.cashAccounts, masterPaymentMethods]);
 
   const partyOptions = useMemo(() => {
     if (txKind === 'sale' || txKind === 'income') {
-      return customers.map((c) => ({ id: c.id, name: c.name, type: 'customer' as const }));
+      return customers
+        .filter((c) => c.active !== false)
+        .map((c) => ({ id: c.id, name: c.name, type: 'customer' as const }));
     }
     if (txKind === 'capital_in' || txKind === 'capital_return') {
-      return investors.map((i) => ({ id: i.id, name: i.name, type: 'investor' as const }));
+      return investors
+        .filter((i) => i.status === 'active')
+        .map((i) => ({ id: i.id, name: i.name, type: 'investor' as const }));
     }
     if (txKind === 'purchase' || txKind === 'expense') {
-      return suppliers.map((s) => ({ id: s.id, name: s.name, type: 'vendor' as const }));
+      return suppliers
+        .filter((s) => s.active !== false)
+        .map((s) => ({ id: s.id, name: s.name, type: 'vendor' as const }));
     }
     return [
-      ...customers.map((c) => ({ id: c.id, name: `${c.name} (Pelanggan)`, type: 'customer' as const })),
-      ...suppliers.map((s) => ({ id: s.id, name: `${s.name} (Vendor)`, type: 'vendor' as const })),
+      ...customers.filter((c) => c.active !== false).map((c) => ({ id: c.id, name: `${c.name} (Pelanggan)`, type: 'customer' as const })),
+      ...suppliers.filter((s) => s.active !== false).map((s) => ({ id: s.id, name: `${s.name} (Vendor)`, type: 'vendor' as const })),
     ];
   }, [txKind, customers, suppliers, investors]);
 
+  const saleSchemes = useMemo(
+    () => extractMasterSaleSchemes(masterItems).filter((s) => s.active),
+    [masterItems],
+  );
+
   const catalogProducts = useMemo(() => {
+    const fromSchemes = saleSchemes.map((s) => {
+      const resolved = resolveActiveSalePrice(saleSchemes, s.productName, s.salesType, txDate);
+      return {
+        id: s.id,
+        name: `${s.productName} [${s.salesType}]`,
+        rawName: s.productName,
+        unit: s.unit || 'kg',
+        unitPrice: resolved?.standardPrice ?? s.standardPrice,
+      };
+    });
     const fromMaster = masterItems
       .filter((m) => m.itemType === 'product' && m.active)
       .map((m) => {
@@ -216,16 +317,17 @@ export function StructuredTransactionForm({
         } catch {
           // ignore
         }
-        return { id: m.id, name: m.name, unit, unitPrice: price };
+        return { id: m.id, name: m.name, rawName: m.name, unit, unitPrice: price };
       });
     const fromInv = inventory.map((i) => ({
       id: i.id,
       name: i.name,
+      rawName: i.name,
       unit: i.unit || 'unit',
       unitPrice: Number(i.unitCost || 0),
     }));
-    return [...fromMaster, ...fromInv];
-  }, [masterItems, inventory]);
+    return [...fromSchemes, ...fromMaster, ...fromInv];
+  }, [saleSchemes, txDate, masterItems, inventory]);
 
   // Live mathematical totals
   const subtotal = useMemo(
@@ -269,6 +371,7 @@ export function StructuredTransactionForm({
     setIdempotencyKey(genIdempotencyKey());
     setPartyId('');
     setPartyName('');
+    setCycle('');
     setDescription('');
     setItems([{ productName: '', quantity: 1, unit: accountingConfig.units[0] || 'kg', unitPrice: 0, lineTotal: 0, isCustom: false }]);
     setDiscount('0');
@@ -365,6 +468,7 @@ export function StructuredTransactionForm({
           paidAmount: effectivePaidAmount,
           dueDate,
           classification,
+          cycle: cycle || undefined,
           saveAsDraft,
         }),
       });
@@ -487,15 +591,19 @@ export function StructuredTransactionForm({
           <div>
             <label className="block font-medium mb-1">3. Jenis Transaksi *</label>
             <select
-              value={txKind}
-              onChange={(e) => setTxKind(e.target.value as TransactionKind)}
+              value={selectedTxTypeId}
+              onChange={(e) => {
+                const chosen = masterTxTypes.find((t) => t.id === e.target.value);
+                if (chosen) {
+                  setSelectedTxTypeId(chosen.id);
+                  setTxKind(chosen.kind);
+                }
+              }}
               className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
             >
-              {accountingConfig.txTypes
-                .filter((t) => t.active)
-                .map((t) => (
-                  <option key={t.kind} value={t.kind}>{t.label}</option>
-                ))}
+              {masterTxTypes.map((t) => (
+                <option key={t.id} value={t.id}>{t.name}</option>
+              ))}
             </select>
           </div>
           <div>
@@ -607,7 +715,7 @@ export function StructuredTransactionForm({
               onChange={(e) => setCashAccount(e.target.value)}
               className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
             >
-              {accountingConfig.cashAccounts.map((acc) => (
+              {cashAccountsList.map((acc) => (
                 <option key={acc} value={acc}>{acc}</option>
               ))}
             </select>
@@ -619,25 +727,44 @@ export function StructuredTransactionForm({
                   onChange={(e) => setTransferTargetAccount(e.target.value)}
                   className="w-full px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-[11px]"
                 >
-                  {accountingConfig.cashAccounts.map((acc) => (
+                  {cashAccountsList.map((acc) => (
                     <option key={acc} value={acc}>{acc}</option>
                   ))}
                 </select>
               </div>
             )}
           </div>
-          <div>
-            <label className="block font-medium mb-1">Klasifikasi Data</label>
-            <select
-              value={classification}
-              onChange={(e) => setClassification(e.target.value as DataClassification)}
-              className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              <option value="actual">Actual (Riil)</option>
-              <option value="estimate">Estimate (Estimasi)</option>
-              <option value="adjustment">Adjustment (Penyesuaian)</option>
-              <option value="unverified">Unverified</option>
-            </select>
+          <div className="space-y-2">
+            <div>
+              <label className="block font-medium mb-1">Klasifikasi Data</label>
+              <select
+                value={classification}
+                onChange={(e) => setClassification(e.target.value as DataClassification)}
+                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
+              >
+                <option value="actual">Actual (Riil)</option>
+                <option value="estimate">Estimate (Estimasi)</option>
+                <option value="adjustment">Adjustment (Penyesuaian)</option>
+                <option value="unverified">Unverified</option>
+              </select>
+            </div>
+            {masterCycles.length > 0 && (
+              <div>
+                <label className="block text-[11px] font-medium mb-0.5 text-[#5B6D62]">Siklus Produksi (Opsional)</label>
+                <select
+                  value={cycle}
+                  onChange={(e) => setCycle(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-[11px]"
+                >
+                  <option value="">Otomatis ({txDate.slice(0, 7)})</option>
+                  {masterCycles.map((c) => (
+                    <option key={c.id} value={c.cycleCode}>
+                      {c.cycleCode} · {c.kumbung} ({c.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
         </div>
 
@@ -708,7 +835,7 @@ export function StructuredTransactionForm({
                         if (prod) {
                           updateItemRow(idx, {
                             itemId: prod.id,
-                            productName: prod.name,
+                            productName: prod.rawName,
                             unit: prod.unit,
                             unitPrice: prod.unitPrice,
                           });
@@ -834,23 +961,31 @@ export function StructuredTransactionForm({
                   onChange={(e) => setPaymentStatus(e.target.value as TransactionPaymentStatus)}
                   className="w-full px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
                 >
-                  <option value="paid">Lunas</option>
-                  <option value="partial">Dibayar Sebagian</option>
-                  <option value="unpaid">Belum Dibayar</option>
-                  <option value="overdue">Jatuh Tempo</option>
+                  {masterPaymentStatuses.map((st) => (
+                    <option key={st.id} value={st.code}>{st.name}</option>
+                  ))}
                 </select>
               </div>
               <div>
                 <label className="block text-[11px] text-[#5B6D62] mb-1">Metode Pembayaran</label>
                 <select
                   value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value)}
+                  onChange={(e) => {
+                    const chosen = e.target.value;
+                    setPaymentMethod(chosen);
+                    const pmObj = masterPaymentMethods.find((m) => m.name === chosen);
+                    if (pmObj?.cashAccount) {
+                      setCashAccount(pmObj.cashAccount);
+                    }
+                  }}
                   className="w-full px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
                 >
-                  <option value="Transfer Bank">Transfer Bank</option>
-                  <option value="Tunai">Tunai</option>
-                  <option value="QRIS">QRIS</option>
-                  <option value="Termin Kredit">Termin Kredit</option>
+                  {masterPaymentMethods.map((pm) => (
+                    <option key={pm.id} value={pm.name}>{pm.name}</option>
+                  ))}
+                  {!masterPaymentMethods.some((pm) => pm.name === paymentMethod) && (
+                    <option value={paymentMethod}>{paymentMethod}</option>
+                  )}
                 </select>
               </div>
               <div>
