@@ -1,18 +1,78 @@
 import React, { useState } from 'react';
 import { motion, useMotionValue, useSpring } from 'motion/react';
-import { AlertTriangle, ArrowRight, Ban, Building2, CheckCircle2, Copy, Info, Lock, ShieldCheck } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Ban,
+  Building2,
+  CheckCircle2,
+  Copy,
+  Info,
+  Lock,
+  Plus,
+  ShieldCheck,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { FIREBASE_PROJECT_ID, getFirebaseAuthErrorDetails, signInWithGoogle } from '../firebase';
 import type { PlatformSetting, PlatformUser, SubscriptionPlan, Tenant, TenantMembership, TenantRequest } from '../types/farmo';
 import type { RegistrationEligibilityResult } from '../services/governanceService';
 import { formatIdr } from '../lib/formatters';
 import { useMotionSettings } from '../context/MotionContext';
-import { MotionButton, MotionCard } from './motion/MotionPrimitives';
-import { PanelCard } from './ui/Primitives';
+import { MotionButton, MotionCard, MotionModal } from './motion/MotionPrimitives';
 import { BrandLogo } from './branding/BrandLogo';
 import { AppIcon } from './branding/AppIcon';
 import { TenantLogo } from './branding/TenantLogo';
 import { PWAInstallButton } from './branding/PWAInstallButton';
 import { SearchableDropdown } from './shared/SearchableDropdown';
+
+function formatTenantRoleLabel(role: string): string {
+  switch (role) {
+    case 'tenant_super_admin':
+      return 'Super Admin';
+    case 'admin':
+      return 'Admin';
+    case 'finance':
+      return 'Finance';
+    case 'pengelola':
+      return 'Pengelola';
+    case 'investor':
+      return 'Investor';
+    case 'anggota':
+      return 'Anggota';
+    default:
+      return role
+        .split('_')
+        .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : ''))
+        .join(' ');
+  }
+}
+
+function formatPlatformRoleSubtitle(role?: string): string {
+  switch (role) {
+    case 'founder':
+      return 'Founder · Platform Owner';
+    case 'platform_admin':
+      return 'Platform Admin';
+    case 'support_admin':
+      return 'Support Admin';
+    default:
+      return 'Workspace Member';
+  }
+}
+
+function formatPlanLabel(planId: string | undefined, plans: SubscriptionPlan[]): string | null {
+  if (!planId) return null;
+  const matched = plans.find((p) => p.planId === planId);
+  const raw = (matched?.name || planId)
+    .replace(/^FARMO\s+/i, '')
+    .replace(/^plan_/i, '')
+    .trim();
+  if (!raw) return null;
+  return raw
+    .split(/[\s_-]+/)
+    .map((word) => (word ? word[0].toUpperCase() + word.slice(1).toLowerCase() : ''))
+    .join(' ');
+}
 
 interface AuthOnboardingViewProps {
   authReady: boolean;
@@ -157,25 +217,35 @@ export function AuthOnboardingView({
 
   if (userEmail && authReady && isAccountDeactivated) {
     return (
-      <div className="min-h-screen bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF] flex flex-col">
-        <header className="border-b border-[#E2E8E3] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17]">
-          <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-6">
-            <BrandLogo variant="lockup" size="sm" className="shrink-0" />
-            <button
+      <div className="min-h-screen bg-[#F8FAF9] dark:bg-[#07130E] text-[#111C17] dark:text-[#EDF3EF] flex flex-col">
+        <header className="w-full bg-white/95 dark:bg-[#0D1E17]/95 backdrop-blur-xl border-b border-[#E5ECE7] dark:border-[#1B3529] rounded-b-[20px] shadow-[0_4px_20px_-6px_rgba(10,49,38,0.08)]">
+          <div className="max-w-6xl mx-auto px-5 sm:px-8 h-16 sm:h-[72px] flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <AppIcon size="sm" className="rounded-xl shadow-[0_2px_8px_rgba(10,49,38,0.16)]" />
+              <div className="min-w-0">
+                <div className="text-sm sm:text-[15px] font-bold tracking-tight text-[#0A3126] dark:text-[#EAF3ED] leading-tight truncate">
+                  FARMO HUB
+                </div>
+                <div className="text-[11px] sm:text-xs text-[#617569] dark:text-[#8FA89A] leading-tight truncate">
+                  Integrated Mushroom System
+                </div>
+              </div>
+            </div>
+            <MotionButton
               type="button"
               onClick={onSignOut}
-              className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+              className="px-4 py-2 text-xs font-semibold rounded-xl border border-[#DCE5DF] dark:border-[#244435] bg-white dark:bg-[#10241C] text-[#0A3126] dark:text-[#EAF3ED] hover:bg-[#F2F6F3] dark:hover:bg-[#173227] transition-colors whitespace-nowrap shrink-0"
             >
               Keluar
-            </button>
+            </MotionButton>
           </div>
         </header>
         <main className="flex-1 flex items-center justify-center p-6">
-          <div className="max-w-md w-full bg-white dark:bg-[#0D1E17] border border-red-200 dark:border-red-900/60 rounded-2xl p-8 text-center space-y-4 shadow-sm">
+          <div className="max-w-md w-full bg-white/95 dark:bg-[#0D1E17]/95 border border-red-200/80 dark:border-red-900/60 rounded-[28px] p-8 text-center space-y-4 shadow-[0_24px_64px_-20px_rgba(10,49,38,0.12)]">
             <div className="w-12 h-12 rounded-2xl bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400 flex items-center justify-center mx-auto">
               <Ban className="w-6 h-6" />
             </div>
-            <h1 className="text-xl font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">
+            <h1 className="text-xl font-bold text-[#0A3126] dark:text-[#EAF3ED]">
               Akun Platform Dinonaktifkan
             </h1>
             <p className="text-sm text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
@@ -185,13 +255,13 @@ export function AuthOnboardingView({
             <p className="text-xs text-[#6B7E72] dark:text-[#849B8D]">
               Hubungi Founder atau Platform Administrator jika Anda memerlukan aktivasi kembali.
             </p>
-            <button
+            <MotionButton
               type="button"
               onClick={onSignOut}
-              className="w-full px-4 py-2.5 text-xs font-semibold rounded-xl bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
+              className="w-full px-4 py-2.5 text-xs font-semibold rounded-xl bg-[#0A3126] text-white hover:bg-[#134A3B] transition-colors"
             >
               Keluar dari Akun
-            </button>
+            </MotionButton>
           </div>
         </main>
       </div>
@@ -199,344 +269,406 @@ export function AuthOnboardingView({
   }
 
   if (userEmail && authReady) {
+    const quotaLabel = !canRegisterTenant
+      ? localPendingReq && !localOwnedTenant
+        ? 'Kuota: 1/1 Permohonan Diproses'
+        : 'Kuota: 1/1 Tenant Aktif'
+      : 'Kuota: 0/1 Tenant';
+
+    const quotaDotClass = !canRegisterTenant
+      ? localPendingReq && !localOwnedTenant
+        ? 'bg-[#C48B45]'
+        : 'bg-[#1D9A64]'
+      : 'bg-[#6D9773]';
+
     return (
-      <div className="min-h-screen bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF]">
-        <header className="border-b border-[#E2E8E3] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17]">
-          <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-6">
-            <BrandLogo variant="lockup" size="sm" className="shrink-0" />
-            <div className="hidden md:flex items-center gap-4 text-xs text-[#5B6D62] dark:text-[#96AEA0]">
-              <span>{userEmail}</span>
-              <span aria-hidden="true">·</span>
-              <span>{platformUser?.platformRole === 'founder' ? 'Founder / Platform Owner' : 'Workspace Member'}</span>
+      <div className="min-h-screen flex flex-col bg-[#F8FAF9] dark:bg-[#07130E] bg-[radial-gradient(ellipse_at_top,_rgba(109,151,115,0.09)_0%,_rgba(248,250,249,0)_62%)] dark:bg-[radial-gradient(ellipse_at_top,_rgba(109,151,115,0.10)_0%,_rgba(7,19,14,0)_62%)] text-[#111C17] dark:text-[#EDF3EF]">
+        {/* Minimalist macOS-inspired Rounded Top Navbar */}
+        <header className="sticky top-0 z-30 w-full bg-white/95 dark:bg-[#0D1E17]/95 backdrop-blur-xl border-b border-[#E5ECE7] dark:border-[#1B3529] rounded-b-[20px] shadow-[0_6px_24px_-10px_rgba(10,49,38,0.09)]">
+          <div className="max-w-6xl mx-auto px-5 sm:px-8 h-16 sm:h-[72px] flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <AppIcon
+                size="sm"
+                className="rounded-xl shadow-[0_2px_10px_rgba(10,49,38,0.18)]"
+              />
+              <div className="min-w-0">
+                <div className="text-sm sm:text-[15px] font-bold tracking-tight text-[#0A3126] dark:text-[#EAF3ED] leading-tight truncate">
+                  FARMO HUB
+                </div>
+                <div className="text-[11px] sm:text-xs text-[#617569] dark:text-[#8FA89A] leading-tight truncate">
+                  Integrated Mushroom System
+                </div>
+              </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+
+            <div className="flex items-center gap-3 sm:gap-4 shrink-0">
+              <div className="hidden sm:block text-right leading-tight">
+                <div className="text-[13px] font-semibold text-[#0A3126] dark:text-[#EAF3ED]">
+                  {userEmail}
+                </div>
+                <div className="text-[11px] text-[#617569] dark:text-[#8FA89A] mt-0.5">
+                  {formatPlatformRoleSubtitle(platformUser?.platformRole)}
+                </div>
+              </div>
               <PWAInstallButton compact />
-              <button
+              <MotionButton
                 type="button"
                 onClick={onSignOut}
-                className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] whitespace-nowrap shrink-0"
+                className="px-4 py-2 text-xs font-semibold rounded-xl border border-[#DCE5DF] dark:border-[#244435] bg-white dark:bg-[#10241C] text-[#0A3126] dark:text-[#EAF3ED] shadow-[0_1px_2px_rgba(10,49,38,0.04)] hover:bg-[#F2F6F3] dark:hover:bg-[#173227] transition-colors whitespace-nowrap shrink-0"
               >
                 Keluar
-              </button>
+              </MotionButton>
             </div>
           </div>
         </header>
 
-        <main className="max-w-5xl mx-auto px-6 py-10 space-y-8">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <p className="text-xs font-medium text-[#6D9773]">Pemilihan Workspace Multi-Tenant</p>
-              <h1 className="text-2xl font-bold text-[#0C3B2E] dark:text-[#EAF3ED] mt-1">
-                Pilih Lingkungan Kerja Perusahaan Anda
-              </h1>
-              <p className="text-sm text-[#5B6D62] dark:text-[#96AEA0] mt-1">
-                Setiap tenant memiliki isolasi data, investor, transaksi, dan laporan yang terpisah.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (!canRegisterTenant) {
-                  onNotify(
-                    registrationBlockedReason ||
-                      'Satu akun Google hanya boleh mendaftarkan satu tenant sebagai Super Admin utama.',
-                    'error',
-                  );
-                  return;
-                }
-                setContactEmail(userEmail);
-                setShowRegisterModal(true);
-              }}
-              disabled={!canRegisterTenant}
-              title={
-                canRegisterTenant
-                  ? 'Daftarkan perusahaan baru'
-                  : registrationBlockedReason || 'Kuota pendaftaran 1 akun = 1 tenant sudah terpakai'
-              }
-              className={`px-4 py-2.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                canRegisterTenant
-                  ? 'bg-[#BB8A52] text-white hover:bg-[#A67843]'
-                  : 'bg-[#E2E8E3] dark:bg-[#1B3529] text-[#6B7E72] dark:text-[#7E9689] cursor-not-allowed'
-              }`}
-            >
-              {canRegisterTenant ? 'Daftarkan Perusahaan Baru' : 'Kuota 1 Tenant Terpakai'}
-            </button>
-          </div>
+        {/* Centered Floating Workspace Selection Container */}
+        <main className="flex-1 flex items-center justify-center px-4 sm:px-6 py-10 sm:py-14">
+          <section
+            aria-label="Pemilihan Workspace Multi-Tenant"
+            className="w-full max-w-[740px] rounded-[28px] bg-white/92 dark:bg-[#0D1E17]/95 backdrop-blur-xl border border-[#E4ECE7] dark:border-[#1B3529] shadow-[0_24px_64px_-20px_rgba(10,49,38,0.12),0_4px_16px_-4px_rgba(10,49,38,0.05)] dark:shadow-[0_24px_64px_-20px_rgba(0,0,0,0.55)] p-6 sm:p-9"
+          >
+            {/* Header & Quota Pill */}
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-[#6B7E72] dark:text-[#8CA697]">
+                  Pemilihan Workspace Multi-Tenant
+                </p>
+                <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-[#0A3126] dark:text-[#EAF3ED] mt-1 leading-tight">
+                  Pilih Workspace
+                </h1>
+                <p className="text-[13px] sm:text-sm text-[#5B6D62] dark:text-[#96AEA0] mt-1.5 leading-relaxed">
+                  Pilih lingkungan kerja untuk mulai mengelola operasional Anda.
+                </p>
+              </div>
 
-          {!canRegisterTenant && registrationBlockedReason && (
-            <div className="rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] px-4 py-3.5 flex items-start gap-3 text-xs text-[#4B5F54] dark:text-[#A4B9AC]">
-              <Info className="w-4 h-4 text-[#BB8A52] shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
-                  Kebijakan Satu Akun Google = Satu Tenant
+              <div className="flex flex-wrap items-center gap-2 sm:pt-4 shrink-0">
+                <div
+                  title={registrationBlockedReason || 'Status kuota pendaftaran tenant akun Anda'}
+                  className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-medium bg-[#EFF4F1] dark:bg-[#132920] border border-[#DCE5DF] dark:border-[#234133] text-[#1F3A2F] dark:text-[#CBE0D3] whitespace-nowrap"
+                >
+                  <span className={`w-2 h-2 rounded-full shrink-0 ${quotaDotClass}`} aria-hidden="true" />
+                  <span>{quotaLabel}</span>
                 </div>
-                <p>{registrationBlockedReason}</p>
-                <p className="text-[11px] text-[#6B7E72] dark:text-[#849B8D]">
-                  Anda tetap dapat diundang dan mengakses tenant perusahaan lain sesuai peran yang diberikan, namun tidak dapat mendaftarkan tenant kedua sebagai Super Admin utama.
-                </p>
-              </div>
-            </div>
-          )}
 
-          {isPlatformStaff && (
-            <PanelCard
-              title="FARMO HUB Control Center"
-              subtitle="Konsol tata kelola SaaS untuk Founder, manajemen paket, dan tenant"
-              action={
-                <button
-                  type="button"
-                  onClick={onEnterFounderCenter}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors whitespace-nowrap"
-                >
-                  Buka Control Center
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              }
-            >
-              <div className="flex items-center gap-4 text-xs text-[#5B6D62] dark:text-[#96AEA0]">
-                <ShieldCheck className="w-4 h-4 text-[#6D9773] shrink-0" />
-                <span>
-                  Peran Platform: <strong className="text-[#0C3B2E] dark:text-[#EAF3ED]">{platformUser?.platformRole}</strong> ·
-                  Akses data bisnis privat pelanggan tetap terlindungi oleh persetujuan dukungan & isolasi tenant.
-                </span>
-              </div>
-            </PanelCard>
-          )}
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            {memberships.map((m) => {
-              const t = tenantsMap[m.tenantId];
-              const tenantStatus = t?.status || 'active';
-              const isOperational = (tenantStatus === 'active' || tenantStatus === 'trial') && !t?.deleted;
-              const statusLabel =
-                tenantStatus === 'active'
-                  ? 'Aktif'
-                  : tenantStatus === 'trial'
-                    ? 'Trial'
-                    : tenantStatus === 'inactive'
-                      ? 'Nonaktif'
-                      : tenantStatus === 'deleted'
-                        ? 'Dihapus'
-                        : tenantStatus === 'suspended'
-                          ? 'Ditangguhkan'
-                          : tenantStatus;
-              const statusTone = isOperational
-                ? 'text-[#0C3B2E] dark:text-[#86C390]'
-                : tenantStatus === 'deleted'
-                  ? 'text-red-600 dark:text-red-400'
-                  : 'text-[#BB8A52]';
-
-              return (
-                <MotionCard
-                  key={m.id}
-                  interactive={isOperational}
-                  className={`bg-white dark:bg-[#0D1E17] border rounded-xl p-5 flex flex-col justify-between gap-4 ${
-                    isOperational
-                      ? 'border-[#E2E8E3] dark:border-[#1B3529]'
-                      : 'border-amber-200 dark:border-amber-900/50 opacity-85'
-                  }`}
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <TenantLogo
-                          tenantName={t?.name || m.tenantId}
-                          logoUrl={tenantLogosMap?.[m.tenantId]}
-                          size="md"
-                        />
-                        <h3 className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED] truncate">
-                          {t?.name || m.tenantId}
-                        </h3>
-                      </div>
-                      <span className={`text-xs font-semibold uppercase shrink-0 ${statusTone}`}>
-                        {statusLabel}
-                      </span>
-                    </div>
-                    <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#5B6D62] dark:text-[#96AEA0]">
-                      <span>ID: {m.tenantId}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>Peran: {m.role}</span>
-                      {t?.planId && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>Paket: {t.planId.replace('plan_', '').toUpperCase()}</span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  {isOperational ? (
-                    <MotionButton
-                      type="button"
-                      onClick={() => onSelectTenant(m.tenantId)}
-                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
-                    >
-                      Masuk ke Dashboard
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </MotionButton>
-                  ) : (
-                    <div className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium rounded-lg bg-[#F1F5F2] dark:bg-[#13261E] text-[#6B7E72] dark:text-[#8EA698] border border-[#DCE5DF] dark:border-[#234133]">
-                      <Lock className="w-3.5 h-3.5" />
-                      Akses Operasional Ditutup ({statusLabel})
-                    </div>
-                  )}
-                </MotionCard>
-              );
-            })}
-          </div>
-
-          {memberships.length === 0 && (
-            <PanelCard
-              title="Belum Terhubung ke Workspace"
-              subtitle="Daftarkan perusahaan Anda untuk memulai uji coba gratis atau tunggu persetujuan undangan admin."
-            >
-              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-                <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0]">
-                  Mode registrasi aktif saat ini:{' '}
-                  <strong className="text-[#0C3B2E] dark:text-[#EAF3ED]">
-                    {platformSettings?.registrationMode === 'automatic'
-                      ? 'Aktivasi Otomatis (Langsung Trial)'
-                      : 'Persetujuan Founder (Approval Required)'}
-                  </strong>
-                </p>
                 {canRegisterTenant && (
-                  <button
+                  <MotionButton
                     type="button"
                     onClick={() => {
                       setContactEmail(userEmail);
                       setShowRegisterModal(true);
                     }}
-                    className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240]"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[#0A3126] text-white hover:bg-[#134A3B] shadow-[0_4px_12px_-4px_rgba(10,49,38,0.4)] transition-colors whitespace-nowrap"
                   >
-                    Daftar Perusahaan Sekarang
-                  </button>
+                    <Plus className="w-3.5 h-3.5" />
+                    Daftarkan Perusahaan
+                  </MotionButton>
                 )}
               </div>
-            </PanelCard>
-          )}
+            </div>
 
-          {pendingRequests.length > 0 && (
-            <PanelCard title="Status Permohonan Tenant Anda">
-              <div className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
-                {pendingRequests.map((req) => (
-                  <div key={req.id} className="py-3 flex items-center justify-between gap-4 text-xs">
-                    <div>
-                      <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
-                        {req.companyName}
+            {/* Mobile Account Identity Line */}
+            <div className="sm:hidden mt-4 pt-3 border-t border-[#EDF2EF] dark:border-[#162D23] flex items-center justify-between gap-2 text-[11px] text-[#617569] dark:text-[#8FA89A]">
+              <span className="font-medium text-[#0A3126] dark:text-[#EAF3ED] truncate">{userEmail}</span>
+              <span className="shrink-0">{formatPlatformRoleSubtitle(platformUser?.platformRole)}</span>
+            </div>
+
+            {/* Workspace Cards Stack */}
+            <div className="mt-7 space-y-4">
+              {memberships.map((m) => {
+                const t = tenantsMap[m.tenantId];
+                const tenantStatus = t?.status || 'active';
+                const isOperational = (tenantStatus === 'active' || tenantStatus === 'trial') && !t?.deleted;
+
+                const statusLabel =
+                  tenantStatus === 'active'
+                    ? 'AKTIF'
+                    : tenantStatus === 'trial'
+                      ? 'TRIAL'
+                      : tenantStatus === 'inactive'
+                        ? 'NONAKTIF'
+                        : tenantStatus === 'deleted'
+                          ? 'DIHAPUS'
+                          : tenantStatus === 'suspended'
+                            ? 'DITANGGUHKAN'
+                            : tenantStatus.toUpperCase();
+
+                const statusBadgeStyle =
+                  tenantStatus === 'active'
+                    ? 'bg-[#E7F6EE] dark:bg-[#123626] text-[#157A4C] dark:text-[#6EE7B7]'
+                    : tenantStatus === 'trial'
+                      ? 'bg-[#EAF3FF] dark:bg-[#132B45] text-[#1D5FA7] dark:text-[#7CC4FA]'
+                      : tenantStatus === 'deleted'
+                        ? 'bg-[#FDECEC] dark:bg-[#3A1717] text-[#B91C1C] dark:text-[#FCA5A5]'
+                        : 'bg-[#FDF3E7] dark:bg-[#3A2812] text-[#A96820] dark:text-[#F5B971]';
+
+                const statusDotStyle =
+                  tenantStatus === 'active'
+                    ? 'bg-[#16A34A]'
+                    : tenantStatus === 'trial'
+                      ? 'bg-[#2563EB]'
+                      : tenantStatus === 'deleted'
+                        ? 'bg-[#DC2626]'
+                        : 'bg-[#D97706]';
+
+                const planLabel = formatPlanLabel(t?.planId, plans);
+                const roleLabel = formatTenantRoleLabel(m.role);
+
+                return (
+                  <MotionCard
+                    key={m.id}
+                    interactive={isOperational}
+                    className={`rounded-2xl bg-white dark:bg-[#10241C] border p-4 sm:p-5 transition-all ${
+                      isOperational
+                        ? 'border-[#E6EEE9] dark:border-[#1E3B2E] shadow-[0_8px_28px_-12px_rgba(10,49,38,0.11),0_2px_6px_-2px_rgba(10,49,38,0.04)] hover:shadow-[0_14px_34px_-12px_rgba(10,49,38,0.16)]'
+                        : 'border-amber-200/80 dark:border-amber-900/50 opacity-85 shadow-sm'
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="flex items-center gap-4 min-w-0">
+                        <TenantLogo
+                          tenantName={t?.name || m.tenantId}
+                          logoUrl={tenantLogosMap?.[m.tenantId]}
+                          size="md"
+                          className="w-12 h-12 rounded-xl border-[#E2EAE4] dark:border-[#244435] shadow-[0_2px_8px_rgba(10,49,38,0.06)]"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <h2 className="text-base sm:text-[17px] font-bold tracking-tight text-[#0A3126] dark:text-[#EAF3ED] truncate">
+                              {t?.name || m.tenantId}
+                            </h2>
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold tracking-wide shrink-0 ${statusBadgeStyle}`}
+                            >
+                              <span className={`w-1.5 h-1.5 rounded-full ${statusDotStyle}`} aria-hidden="true" />
+                              {statusLabel}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#617569] dark:text-[#8FA89A]">
+                            {planLabel && (
+                              <>
+                                <span>{planLabel}</span>
+                                <span aria-hidden="true" className="text-[#B4C3BA] dark:text-[#3A5A4B]">•</span>
+                              </>
+                            )}
+                            <span>{roleLabel}</span>
+                            <span aria-hidden="true" className="text-[#B4C3BA] dark:text-[#3A5A4B]">•</span>
+                            <span className="font-mono text-[11.5px]">{m.tenantId}</span>
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-[#5B6D62] dark:text-[#96AEA0]">
-                        {req.businessType} · Paket {req.planId}
+
+                      <div className="shrink-0">
+                        {isOperational ? (
+                          <MotionButton
+                            type="button"
+                            onClick={() => onSelectTenant(m.tenantId)}
+                            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs sm:text-[13px] font-semibold rounded-xl bg-[#0A3126] text-white hover:bg-[#134A3B] shadow-[0_8px_18px_-8px_rgba(10,49,38,0.55)] transition-colors whitespace-nowrap"
+                          >
+                            Masuk ke Dashboard
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </MotionButton>
+                        ) : (
+                          <div className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium rounded-xl bg-[#F3F6F4] dark:bg-[#142920] text-[#6B7E72] dark:text-[#8EA698] border border-[#DCE5DF] dark:border-[#234133] whitespace-nowrap">
+                            <Lock className="w-3.5 h-3.5" />
+                            Akses Ditutup ({statusLabel})
+                          </div>
+                        )}
                       </div>
                     </div>
-                    <span className="font-medium uppercase text-[#BB8A52]">{req.status}</span>
-                  </div>
-                ))}
-              </div>
-            </PanelCard>
-          )}
+                  </MotionCard>
+                );
+              })}
 
-          {showRegisterModal && canRegisterTenant && (
-            <PanelCard
-              title="Registrasi Perusahaan / Farm Baru"
-              subtitle="Formulir pengajuan tenant baru pada platform FARMO HUB"
-              action={
-                <button
-                  type="button"
-                  onClick={() => setShowRegisterModal(false)}
-                  className="text-xs text-[#5B6D62] hover:text-[#0C3B2E]"
-                >
-                  Tutup
-                </button>
-              }
-            >
-              <form onSubmit={handleSubmitRegistration} className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium mb-1">Nama Perusahaan / Farm *</label>
-                  <input
-                    required
-                    value={companyName}
-                    onChange={(e) => setCompanyName(e.target.value)}
-                    placeholder="Contoh: Koperasi Jamur Makmur"
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
-                  />
+              {/* Empty State when user has no workspace memberships yet */}
+              {memberships.length === 0 && (
+                <div className="rounded-2xl bg-[#F7FAF8] dark:bg-[#0B1A14] border border-dashed border-[#CFDCD4] dark:border-[#234133] p-6 text-center space-y-3">
+                  <div className="w-11 h-11 rounded-xl bg-[#E8F0EB] dark:bg-[#152D22] text-[#0A3126] dark:text-[#9FD3AD] flex items-center justify-center mx-auto">
+                    <Building2 className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1">
+                    <h2 className="text-sm font-bold text-[#0A3126] dark:text-[#EAF3ED]">
+                      Belum Terhubung ke Workspace
+                    </h2>
+                    <p className="text-xs text-[#617569] dark:text-[#8FA89A] max-w-md mx-auto leading-relaxed">
+                      Daftarkan perusahaan Anda untuk mulai menggunakan FARMO HUB, atau tunggu undangan dari admin perusahaan Anda. Mode aktif:{' '}
+                      <strong className="text-[#0A3126] dark:text-[#EAF3ED]">
+                        {platformSettings?.registrationMode === 'automatic'
+                          ? 'Aktivasi Otomatis'
+                          : 'Persetujuan Founder'}
+                      </strong>
+                      .
+                    </p>
+                  </div>
+                  {canRegisterTenant && (
+                    <div className="pt-1">
+                      <MotionButton
+                        type="button"
+                        onClick={() => {
+                          setContactEmail(userEmail);
+                          setShowRegisterModal(true);
+                        }}
+                        className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold rounded-xl bg-[#0A3126] text-white hover:bg-[#134A3B] shadow-[0_8px_18px_-8px_rgba(10,49,38,0.45)] transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Daftar Perusahaan Sekarang
+                      </MotionButton>
+                    </div>
+                  )}
                 </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1">Email Bisnis *</label>
-                  <input
-                    required
-                    type="email"
-                    value={contactEmail}
-                    onChange={(e) => setContactEmail(e.target.value)}
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
-                  />
+              )}
+
+              {/* Secondary Card — FARMO HUB Control Center (for Platform Staff) */}
+              {isPlatformStaff && (
+                <div className="rounded-2xl bg-[#F7FAF8] dark:bg-[#0B1A14] border border-[#E4ECE7] dark:border-[#1B3529] p-4 sm:p-5 transition-colors hover:border-[#D2DFD7] dark:hover:border-[#274B3A]">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="flex items-center gap-4 min-w-0">
+                      <div className="w-11 h-11 rounded-xl bg-[#E8F0EB] dark:bg-[#152D22] text-[#0A3126] dark:text-[#9FD3AD] flex items-center justify-center shrink-0">
+                        <SlidersHorizontal className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <h2 className="text-sm sm:text-[15px] font-bold tracking-tight text-[#0A3126] dark:text-[#EAF3ED] leading-snug">
+                          FARMO HUB Control Center
+                        </h2>
+                        <p className="text-xs text-[#617569] dark:text-[#8FA89A] mt-0.5 leading-relaxed">
+                          Konsol tata kelola SaaS, manajemen paket &amp; tenant
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="shrink-0">
+                      <MotionButton
+                        type="button"
+                        onClick={onEnterFounderCenter}
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs sm:text-[13px] font-semibold rounded-xl bg-white dark:bg-[#10241C] text-[#0A3126] dark:text-[#EAF3ED] border border-[#D8E2DC] dark:border-[#244435] shadow-[0_1px_3px_rgba(10,49,38,0.05)] hover:bg-[#EFF4F1] dark:hover:bg-[#173227] transition-colors whitespace-nowrap"
+                      >
+                        Buka Console
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </MotionButton>
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1">Nomor Kontak / WhatsApp</label>
-                  <input
-                    value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    placeholder="+62 812..."
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1">Jenis Usaha Budidaya</label>
-                  <input
-                    value={businessType}
-                    onChange={(e) => setBusinessType(e.target.value)}
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
-                  />
-                </div>
-                <div className="md:col-span-2">
-                  <label className="block text-xs font-medium mb-1">Alamat Lengkap Farm</label>
-                  <input
-                    value={address}
-                    onChange={(e) => setAddress(e.target.value)}
-                    placeholder="Kabupaten, Provinsi"
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
-                  />
-                </div>
-                <div className="md:col-span-2">
-                  <label className="block text-xs font-medium mb-1">Pilih Paket Langganan</label>
-                  <SearchableDropdown
-                    value={selectedPlanId}
-                    onChange={(val) => setSelectedPlanId(val)}
-                    options={
-                      plans.length > 0
-                        ? plans.map((p) => ({
-                            value: p.planId,
-                            label: `${p.name} — ${formatIdr(p.monthlyPrice)}/bulan (Trial ${p.trialDays} hari)`,
-                          }))
-                        : [
-                            { value: 'plan_starter', label: 'FARMO STARTER' },
-                            { value: 'plan_professional', label: 'FARMO PROFESSIONAL' },
-                            { value: 'plan_enterprise', label: 'FARMO ENTERPRISE' },
-                          ]
-                    }
-                    placeholder="Pilih paket langganan..."
-                    searchPlaceholder="Cari paket langganan..."
-                    ariaLabel="Pilih Paket Langganan"
-                  />
-                </div>
-                <div className="md:col-span-2 flex justify-end gap-3 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowRegisterModal(false)}
-                    className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D4DFD7] dark:border-[#244435]"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="px-5 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] disabled:opacity-50"
-                  >
-                    {submitting ? 'Memproses...' : 'Kirim Pendaftaran Perusahaan'}
-                  </button>
-                </div>
-              </form>
-            </PanelCard>
-          )}
+              )}
+            </div>
+
+            {/* Compact Single-Line Policy Footer Note */}
+            <div className="mt-6 pt-5 border-t border-[#EDF2EF] dark:border-[#162D23] flex items-start sm:items-center gap-2 text-xs text-[#617569] dark:text-[#8FA89A]">
+              <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 sm:mt-0 text-[#617569] dark:text-[#8FA89A]" />
+              <span>
+                Kebijakan: 1 akun Google hanya dapat mendaftarkan 1 tenant sebagai Super Admin utama.
+              </span>
+            </div>
+          </section>
         </main>
+
+        {/* Tenant Registration Modal (opened cleanly on demand when user has quota) */}
+        <MotionModal
+          open={showRegisterModal && canRegisterTenant}
+          title="Registrasi Perusahaan / Farm Baru"
+          subtitle="Formulir pengajuan tenant baru pada platform FARMO HUB"
+          onClose={() => setShowRegisterModal(false)}
+          maxWidthClass="max-w-xl"
+        >
+          <form onSubmit={handleSubmitRegistration} className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
+                Nama Perusahaan / Farm *
+              </label>
+              <input
+                required
+                value={companyName}
+                onChange={(e) => setCompanyName(e.target.value)}
+                placeholder="Contoh: Koperasi Jamur Makmur"
+                className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-[#0A3126]/20"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
+                Email Bisnis *
+              </label>
+              <input
+                required
+                type="email"
+                value={contactEmail}
+                onChange={(e) => setContactEmail(e.target.value)}
+                className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-[#0A3126]/20"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
+                Nomor Kontak / WhatsApp
+              </label>
+              <input
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="+62 812..."
+                className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-[#0A3126]/20"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
+                Jenis Usaha Budidaya
+              </label>
+              <input
+                value={businessType}
+                onChange={(e) => setBusinessType(e.target.value)}
+                className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-[#0A3126]/20"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
+                Alamat Lengkap Farm
+              </label>
+              <input
+                value={address}
+                onChange={(e) => setAddress(e.target.value)}
+                placeholder="Kabupaten, Provinsi"
+                className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-[#0A3126]/20"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
+                Pilih Paket Langganan
+              </label>
+              <SearchableDropdown
+                value={selectedPlanId}
+                onChange={(val) => setSelectedPlanId(val)}
+                options={
+                  plans.length > 0
+                    ? plans.map((p) => ({
+                        value: p.planId,
+                        label: `${p.name} — ${formatIdr(p.monthlyPrice)}/bulan (Trial ${p.trialDays} hari)`,
+                      }))
+                    : [
+                        { value: 'plan_starter', label: 'FARMO STARTER' },
+                        { value: 'plan_professional', label: 'FARMO PROFESSIONAL' },
+                        { value: 'plan_enterprise', label: 'FARMO ENTERPRISE' },
+                      ]
+                }
+                placeholder="Pilih paket langganan..."
+                searchPlaceholder="Cari paket langganan..."
+                ariaLabel="Pilih Paket Langganan"
+              />
+            </div>
+            <div className="md:col-span-2 flex justify-end gap-2.5 pt-3 border-t border-[#EDF2EF] dark:border-[#183025]">
+              <button
+                type="button"
+                onClick={() => setShowRegisterModal(false)}
+                className="px-4 py-2 text-xs font-medium rounded-xl border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#F2F6F3] dark:hover:bg-[#152B21] transition-colors"
+              >
+                Batal
+              </button>
+              <MotionButton
+                type="submit"
+                motionState={submitting ? 'loading' : 'idle'}
+                loadingLabel="Memproses..."
+                className="px-5 py-2 text-xs font-semibold rounded-xl bg-[#0A3126] text-white hover:bg-[#134A3B] transition-colors"
+              >
+                Kirim Pendaftaran Perusahaan
+              </MotionButton>
+            </div>
+          </form>
+        </MotionModal>
       </div>
     );
   }
