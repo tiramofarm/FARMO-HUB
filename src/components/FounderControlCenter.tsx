@@ -11,9 +11,31 @@ import {
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { ArrowLeft, Check, Megaphone, Shield, Users } from 'lucide-react';
+import {
+  ArrowLeft,
+  Ban,
+  Check,
+  CheckCircle2,
+  Megaphone,
+  Pencil,
+  Shield,
+  ShieldCheck,
+  Trash2,
+  Users,
+} from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { approveTenantRequest, logPlatformAudit } from '../services/bootstrapService';
+import { FOUNDER_EMAIL, logPlatformAudit, TIRAMO_TENANT_ID } from '../services/bootstrapService';
+import {
+  approveTenantRequestViaApi,
+  changePlatformUserStatusViaApi,
+  changeTenantStatusViaApi,
+  createPlatformUserViaApi,
+  rejectTenantRequestViaApi,
+  softDeletePlatformUserViaApi,
+  softDeleteTenantViaApi,
+  updatePlatformUserViaApi,
+  updateTenantViaApi,
+} from '../services/governanceService';
 import { formatIdr, generateDocId } from '../lib/formatters';
 import { safeNumber } from '../lib/firestoreSanitize';
 import type {
@@ -21,19 +43,28 @@ import type {
   PlatformAnnouncement,
   PlatformBackupTelemetry,
   PlatformPayment,
+  PlatformRole,
   PlatformSetting,
   PlatformUser,
   SubscriptionPlan,
   SupportTicket,
   Tenant,
   TenantRequest,
-  TenantStatus,
 } from '../types/farmo';
 import { KpiMetric, PanelCard } from './ui/Primitives';
 import { AppIcon } from './branding/AppIcon';
 import { LoadingIndicator } from './branding/LoadingIndicator';
 import { formatBytes } from '../services/backupService';
 import { SearchableDropdown } from './shared/SearchableDropdown';
+import {
+  EditPlatformUserModal,
+  EditTenantModal,
+  PlatformUserActionConfirmModal,
+  RowActionMenu,
+  TenantSoftDeleteModal,
+  TenantStatusConfirmModal,
+  type RowActionItem,
+} from './governance/GovernanceModals';
 
 interface FounderControlCenterProps {
   user: User;
@@ -79,8 +110,28 @@ export function FounderControlCenter({
   const [staffEmail, setStaffEmail] = useState('');
   const [staffName, setStaffName] = useState('');
   const [staffRole, setStaffRole] = useState<'platform_admin' | 'support_admin'>('support_admin');
+  const [staffSearch, setStaffSearch] = useState('');
+  const [staffStatusFilter, setStaffStatusFilter] = useState<'all' | 'active' | 'inactive' | 'deleted'>('all');
+  const [tenantStatusFilter, setTenantStatusFilter] = useState<'all' | 'operational' | 'inactive' | 'deleted'>('all');
+
+  // Governance Modals state
+  const [editingTenant, setEditingTenant] = useState<Tenant | null>(null);
+  const [tenantStatusConfirm, setTenantStatusConfirm] = useState<{
+    tenant: Tenant;
+    action: 'activate' | 'deactivate';
+  } | null>(null);
+  const [deletingTenant, setDeletingTenant] = useState<Tenant | null>(null);
+
+  const [editingPlatformUser, setEditingPlatformUser] = useState<PlatformUser | null>(null);
+  const [platformUserConfirm, setPlatformUserConfirm] = useState<{
+    user: PlatformUser;
+    action: 'activate' | 'deactivate' | 'delete';
+  } | null>(null);
 
   const isFounder = platformUser.platformRole === 'founder';
+  const isPlatformAdminOrFounder =
+    platformUser.platformRole === 'founder' || platformUser.platformRole === 'platform_admin';
+  const callerIsPrimaryFounder = (user.email || '').trim().toLowerCase() === FOUNDER_EMAIL;
 
   const loadAllPlatformData = async () => {
     setLoading(true);
@@ -178,44 +229,97 @@ export function FounderControlCenter({
     };
   }, [tenants, plans, requests, tickets]);
 
-  const handleChangeTenantStatus = async (tenant: Tenant, newStatus: TenantStatus) => {
+  const refreshAuditLogsOnly = async () => {
     try {
-      await updateDoc(doc(db, 'tenants', tenant.tenantId), {
-        status: newStatus,
-        updatedAt: serverTimestamp(),
-      });
-      await logPlatformAudit({
-        actorUid: user.uid,
-        actorEmail: user.email ?? '',
-        action: 'CHANGE_TENANT_STATUS',
-        module: 'Tenant Management',
-        targetId: tenant.tenantId,
-        beforeSummary: `Status: ${tenant.status}`,
-        afterSummary: `Status: ${newStatus}`,
-        reason: 'Updated via Founder Control Center',
-      });
-      onNotify(`Status tenant ${tenant.name} diperbarui menjadi ${newStatus}.`);
-      void loadAllPlatformData();
+      const auditSnap = await getDocs(query(collection(db, 'platform_audit_logs'), limit(80)));
+      setAuditLogs(auditSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+    } catch {
+      // Ignore silent refresh errors
+    }
+  };
+
+  const handleUpdateTenant = async (payload: {
+    tenantId: string;
+    name: string;
+    email: string;
+    phone: string;
+    address: string;
+    businessType: string;
+    planId: string;
+    billingCycle: 'monthly' | 'annual';
+    trialEndsAt: string;
+    subscriptionEndsAt: string;
+    reason: string;
+  }) => {
+    try {
+      const res = await updateTenantViaApi(payload);
+      setTenants((prev) =>
+        prev.map((t) => (t.tenantId === payload.tenantId ? { ...t, ...res.tenant } : t)),
+      );
+      onNotify(`Data tenant "${res.tenant.name}" berhasil diperbarui.`);
+      void refreshAuditLogsOnly();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `tenants/${tenant.tenantId}`);
+      onNotify(err instanceof Error ? err.message : 'Gagal memperbarui tenant.', 'error');
+      throw err;
+    }
+  };
+
+  const handleConfirmTenantStatus = async (
+    tenant: Tenant,
+    action: 'activate' | 'deactivate',
+    reason: string,
+  ) => {
+    try {
+      const res = await changeTenantStatusViaApi({
+        tenantId: tenant.tenantId,
+        action,
+        reason: reason || undefined,
+      });
+      setTenants((prev) =>
+        prev.map((t) => (t.tenantId === tenant.tenantId ? { ...t, ...res.tenant } : t)),
+      );
+      onNotify(
+        action === 'activate'
+          ? `Tenant "${tenant.name}" berhasil diaktifkan.`
+          : `Tenant "${tenant.name}" dinonaktifkan. Seluruh akses operasional telah ditutup.`,
+      );
+      void refreshAuditLogsOnly();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal mengubah status tenant.', 'error');
+      throw err;
+    }
+  };
+
+  const handleConfirmSoftDeleteTenant = async (payload: {
+    tenantId: string;
+    confirmTenantName: string;
+    confirmPhrase: string;
+    reason: string;
+  }) => {
+    try {
+      const res = await softDeleteTenantViaApi(payload);
+      setTenants((prev) =>
+        prev.map((t) => (t.tenantId === payload.tenantId ? { ...t, ...res.tenant } : t)),
+      );
+      onNotify(
+        `Tenant "${res.tenant.name}" berhasil dihapus (Soft Delete). ${res.suspendedMemberships} keanggotaan aktif ditangguhkan.`,
+      );
+      void refreshAuditLogsOnly();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal menghapus tenant.', 'error');
+      throw err;
     }
   };
 
   const handleApproveRequest = async (req: TenantRequest) => {
     try {
-      await approveTenantRequest({
-        requestId: req.id,
-        companyName: req.companyName,
-        email: req.email,
-        phone: req.phone,
-        address: req.address,
-        businessType: req.businessType,
-        planId: req.planId,
-        requesterUid: req.requesterUid,
-        reviewer: user,
-      });
-      onNotify(`Tenant ${req.companyName} disetujui dan workspace dibuat.`);
-      void loadAllPlatformData();
+      const res = await approveTenantRequestViaApi(req.id);
+      setRequests((prev) =>
+        prev.map((r) => (r.id === req.id ? { ...r, status: 'approved', reviewedBy: user.uid } : r)),
+      );
+      setTenants((prev) => [res.tenant, ...prev]);
+      onNotify(`Tenant "${req.companyName}" disetujui dan workspace berhasil dibuat.`);
+      void refreshAuditLogsOnly();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Gagal menyetujui permohonan.', 'error');
     }
@@ -223,15 +327,14 @@ export function FounderControlCenter({
 
   const handleRejectRequest = async (req: TenantRequest) => {
     try {
-      await updateDoc(doc(db, 'tenant_requests', req.id), {
-        status: 'rejected',
-        reviewedBy: user.uid,
-        updatedAt: serverTimestamp(),
-      });
-      onNotify(`Permohonan ${req.companyName} ditolak.`);
-      void loadAllPlatformData();
+      await rejectTenantRequestViaApi(req.id, 'Ditolak oleh administrator platform');
+      setRequests((prev) =>
+        prev.map((r) => (r.id === req.id ? { ...r, status: 'rejected', reviewedBy: user.uid } : r)),
+      );
+      onNotify(`Permohonan "${req.companyName}" ditolak dan kunci registrasi pending dilepas.`);
+      void refreshAuditLogsOnly();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `tenant_requests/${req.id}`);
+      onNotify(err instanceof Error ? err.message : 'Gagal menolak permohonan.', 'error');
     }
   };
 
@@ -291,33 +394,67 @@ export function FounderControlCenter({
     e.preventDefault();
     if (!staffUid.trim() || !staffEmail.trim() || !staffName.trim()) return;
     try {
-      await setDoc(doc(db, 'platform_users', staffUid.trim()), {
+      const res = await createPlatformUserViaApi({
         uid: staffUid.trim(),
         email: staffEmail.trim().toLowerCase(),
         displayName: staffName.trim(),
         platformRole: staffRole,
-        active: true,
-        mfaEnabled: true,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
-      await logPlatformAudit({
-        actorUid: user.uid,
-        actorEmail: user.email ?? '',
-        action: 'ADD_PLATFORM_STAFF',
-        module: 'Platform Staff',
-        targetId: staffUid.trim(),
-        beforeSummary: 'none',
-        afterSummary: `${staffEmail} (${staffRole})`,
-        reason: 'Added by Founder',
-      });
+      setStaff((prev) => [res.user, ...prev]);
       setStaffUid('');
       setStaffEmail('');
       setStaffName('');
-      onNotify('Staf platform berhasil ditambahkan.');
-      void loadAllPlatformData();
+      onNotify(`Staf platform "${res.user.displayName}" berhasil ditambahkan.`);
+      void refreshAuditLogsOnly();
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `platform_users/${staffUid}`);
+      onNotify(err instanceof Error ? err.message : 'Gagal menambahkan staf platform.', 'error');
+    }
+  };
+
+  const handleUpdatePlatformUser = async (payload: {
+    uid: string;
+    displayName: string;
+    platformRole: PlatformRole;
+    mfaEnabled: boolean;
+    reason: string;
+  }) => {
+    try {
+      const res = await updatePlatformUserViaApi(payload);
+      setStaff((prev) => prev.map((s) => (s.uid === payload.uid ? { ...s, ...res.user } : s)));
+      onNotify(`Data pengguna platform "${res.user.displayName}" berhasil diperbarui.`);
+      void refreshAuditLogsOnly();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal memperbarui pengguna platform.', 'error');
+      throw err;
+    }
+  };
+
+  const handleConfirmPlatformUserAction = async (
+    targetUser: PlatformUser,
+    action: 'activate' | 'deactivate' | 'delete',
+    reason: string,
+  ) => {
+    try {
+      const res =
+        action === 'delete'
+          ? await softDeletePlatformUserViaApi({ uid: targetUser.uid, reason })
+          : await changePlatformUserStatusViaApi({
+              uid: targetUser.uid,
+              action,
+              reason: reason || undefined,
+            });
+      setStaff((prev) => prev.map((s) => (s.uid === targetUser.uid ? { ...s, ...res.user } : s)));
+      onNotify(
+        action === 'activate'
+          ? `Pengguna "${targetUser.displayName}" berhasil diaktifkan.`
+          : action === 'delete'
+            ? `Pengguna "${targetUser.displayName}" dihapus (Soft Delete). Riwayat audit tetap terjaga.`
+            : `Pengguna "${targetUser.displayName}" dinonaktifkan. Hak akses segera dicabut.`,
+      );
+      void refreshAuditLogsOnly();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal memproses aksi pengguna platform.', 'error');
+      throw err;
     }
   };
 
@@ -358,12 +495,226 @@ export function FounderControlCenter({
     }
   };
 
-  const filteredTenants = tenants.filter(
-    (t) =>
-      t.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      t.tenantId.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      t.email.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  const filteredTenants = tenants.filter((t) => {
+    const q = searchTerm.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      t.name.toLowerCase().includes(q) ||
+      t.tenantId.toLowerCase().includes(q) ||
+      t.email.toLowerCase().includes(q) ||
+      t.ownerEmail.toLowerCase().includes(q);
+    if (!matchesSearch) return false;
+    if (tenantStatusFilter === 'operational') {
+      return (t.status === 'active' || t.status === 'trial') && !t.deleted;
+    }
+    if (tenantStatusFilter === 'inactive') {
+      return (t.status === 'inactive' || t.status === 'suspended' || t.status === 'past_due') && !t.deleted;
+    }
+    if (tenantStatusFilter === 'deleted') {
+      return t.status === 'deleted' || t.deleted === true;
+    }
+    return true;
+  });
+
+  const filteredStaff = staff.filter((s) => {
+    const q = staffSearch.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      s.displayName.toLowerCase().includes(q) ||
+      s.email.toLowerCase().includes(q) ||
+      s.uid.toLowerCase().includes(q) ||
+      s.platformRole.toLowerCase().includes(q);
+    if (!matchesSearch) return false;
+    if (staffStatusFilter === 'active') return s.active === true && !s.deleted;
+    if (staffStatusFilter === 'inactive') return s.active === false && !s.deleted;
+    if (staffStatusFilter === 'deleted') return s.deleted === true;
+    return true;
+  });
+
+  const renderTenantStatusBadge = (t: Tenant) => {
+    if (t.status === 'deleted' || t.deleted) {
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900/60">
+          Dihapus
+        </span>
+      );
+    }
+    if (t.status === 'active') {
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-[#0C3B2E] dark:text-[#86C390] border border-emerald-200 dark:border-emerald-900/60">
+          Aktif
+        </span>
+      );
+    }
+    if (t.status === 'trial') {
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-900/60">
+          Trial
+        </span>
+      );
+    }
+    if (t.status === 'inactive' || t.status === 'suspended') {
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
+          {t.status === 'inactive' ? 'Nonaktif' : 'Ditangguhkan'}
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold uppercase bg-[#EFF3F0] dark:bg-[#152B21] text-[#4B5F54] dark:text-[#9CB2A5]">
+        {t.status}
+      </span>
+    );
+  };
+
+  const buildTenantActions = (t: Tenant): RowActionItem[] => {
+    const isProtected = t.tenantId === TIRAMO_TENANT_ID;
+    const isDeleted = t.status === 'deleted' || t.deleted === true;
+    const isActive = t.status === 'active';
+    const isInactive = t.status === 'inactive' || t.status === 'suspended';
+
+    return [
+      {
+        key: 'edit',
+        label: 'Edit Informasi',
+        icon: <Pencil className="w-3.5 h-3.5" />,
+        disabled: !isPlatformAdminOrFounder || isDeleted,
+        disabledReason: isDeleted
+          ? 'Tenant yang sudah dihapus tidak dapat diedit.'
+          : 'Hanya Founder / Platform Admin yang dapat mengedit tenant.',
+        onClick: () => setEditingTenant(t),
+      },
+      {
+        key: 'activate',
+        label: 'Aktifkan Tenant',
+        icon: <CheckCircle2 className="w-3.5 h-3.5" />,
+        tone: 'positive',
+        disabled: !isPlatformAdminOrFounder || isActive || isDeleted,
+        disabledReason: isDeleted
+          ? 'Tenant berstatus soft delete.'
+          : isActive
+            ? 'Tenant sudah berstatus Aktif.'
+            : 'Izin tidak mencukupi.',
+        onClick: () => setTenantStatusConfirm({ tenant: t, action: 'activate' }),
+      },
+      {
+        key: 'deactivate',
+        label: 'Nonaktifkan Tenant',
+        icon: <Ban className="w-3.5 h-3.5" />,
+        tone: 'warning',
+        disabled: !isPlatformAdminOrFounder || isProtected || isInactive || isDeleted,
+        disabledReason: isProtected
+          ? 'Tenant utama platform (Tiramo Farm) dilindungi.'
+          : isDeleted
+            ? 'Tenant sudah berstatus dihapus.'
+            : isInactive
+              ? 'Tenant sudah berstatus Nonaktif.'
+              : 'Izin tidak mencukupi.',
+        onClick: () => setTenantStatusConfirm({ tenant: t, action: 'deactivate' }),
+      },
+      {
+        key: 'delete',
+        label: 'Hapus (Soft Delete)',
+        icon: <Trash2 className="w-3.5 h-3.5" />,
+        tone: 'danger',
+        dividerBefore: true,
+        disabled: !isPlatformAdminOrFounder || isProtected || isDeleted,
+        disabledReason: isProtected
+          ? 'Tenant utama platform (Tiramo Farm) tidak boleh dihapus.'
+          : isDeleted
+            ? 'Tenant sudah berstatus dihapus.'
+            : 'Izin tidak mencukupi.',
+        onClick: () => setDeletingTenant(t),
+      },
+    ];
+  };
+
+  const buildPlatformUserActions = (s: PlatformUser): RowActionItem[] => {
+    const isSelf = s.uid === user.uid;
+    const isPrimaryFounder = s.email.trim().toLowerCase() === FOUNDER_EMAIL;
+    const isTargetFounder = s.platformRole === 'founder';
+    const isDeleted = s.deleted === true;
+
+    const platformAdminBlocked =
+      !isFounder && (isTargetFounder || s.platformRole === 'platform_admin');
+    const canEdit =
+      isPlatformAdminOrFounder &&
+      !isDeleted &&
+      (isSelf || (!isPrimaryFounder && !platformAdminBlocked && (!isTargetFounder || callerIsPrimaryFounder)));
+    const canToggleStatus =
+      isPlatformAdminOrFounder &&
+      !isDeleted &&
+      !isSelf &&
+      !isPrimaryFounder &&
+      !platformAdminBlocked &&
+      (!isTargetFounder || callerIsPrimaryFounder);
+    const canDelete =
+      isPlatformAdminOrFounder &&
+      !isDeleted &&
+      !isSelf &&
+      !isPrimaryFounder &&
+      !isTargetFounder &&
+      !platformAdminBlocked;
+
+    return [
+      {
+        key: 'edit',
+        label: 'Edit Pengguna',
+        icon: <Pencil className="w-3.5 h-3.5" />,
+        disabled: !canEdit,
+        disabledReason: isDeleted
+          ? 'Pengguna sudah berstatus soft delete.'
+          : isPrimaryFounder
+            ? 'Primary Super Admin dilindungi sistem.'
+            : 'Izin tidak mencukupi untuk mengedit akun ini.',
+        onClick: () => setEditingPlatformUser(s),
+      },
+      {
+        key: 'activate',
+        label: 'Aktifkan Akun',
+        icon: <CheckCircle2 className="w-3.5 h-3.5" />,
+        tone: 'positive',
+        disabled: !canToggleStatus || s.active === true,
+        disabledReason: s.active
+          ? 'Akun sudah aktif.'
+          : isDeleted
+            ? 'Akun berstatus soft delete.'
+            : 'Akun dilindungi atau izin tidak mencukupi.',
+        onClick: () => setPlatformUserConfirm({ user: s, action: 'activate' }),
+      },
+      {
+        key: 'deactivate',
+        label: 'Nonaktifkan Akun',
+        icon: <Ban className="w-3.5 h-3.5" />,
+        tone: 'warning',
+        disabled: !canToggleStatus || s.active === false,
+        disabledReason: isPrimaryFounder
+          ? 'Primary Super Admin tidak dapat dinonaktifkan.'
+          : isSelf
+            ? 'Tidak dapat menonaktifkan akun sendiri.'
+            : !s.active
+              ? 'Akun sudah nonaktif.'
+              : 'Izin tidak mencukupi (least privilege).',
+        onClick: () => setPlatformUserConfirm({ user: s, action: 'deactivate' }),
+      },
+      {
+        key: 'delete',
+        label: 'Hapus (Soft Delete)',
+        icon: <Trash2 className="w-3.5 h-3.5" />,
+        tone: 'danger',
+        dividerBefore: true,
+        disabled: !canDelete,
+        disabledReason: isPrimaryFounder || isTargetFounder
+          ? 'Akun Founder / Super Admin Utama dilindungi dan tidak boleh dihapus.'
+          : isSelf
+            ? 'Tidak dapat menghapus akun Anda sendiri.'
+            : isDeleted
+              ? 'Pengguna sudah dihapus.'
+              : 'Izin tidak mencukupi.',
+        onClick: () => setPlatformUserConfirm({ user: s, action: 'delete' }),
+      },
+    ];
+  };
 
   return (
     <div className="min-h-screen bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF]">
@@ -524,13 +875,39 @@ export function FounderControlCenter({
 
                 <PanelCard
                   title="Daftar Perusahaan (Tenants)"
+                  subtitle="Aksi tata kelola: Edit, Aktifkan, Nonaktifkan, dan Soft Delete dengan verifikasi berlapis"
                   action={
-                    <input
-                      value={searchTerm}
-                      onChange={(e) => setSearchTerm(e.target.value)}
-                      placeholder="Cari nama / ID tenant..."
-                      className="px-3 py-1.5 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
-                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-flex items-center rounded-lg border border-[#D4DFD7] dark:border-[#244435] p-0.5 text-[11px]">
+                        {(
+                          [
+                            ['all', 'Semua'],
+                            ['operational', 'Aktif/Trial'],
+                            ['inactive', 'Nonaktif'],
+                            ['deleted', 'Dihapus'],
+                          ] as const
+                        ).map(([fKey, fLabel]) => (
+                          <button
+                            key={fKey}
+                            type="button"
+                            onClick={() => setTenantStatusFilter(fKey)}
+                            className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                              tenantStatusFilter === fKey
+                                ? 'bg-[#0C3B2E] text-white'
+                                : 'text-[#5B6D62] dark:text-[#96AEA0] hover:text-[#0C3B2E]'
+                            }`}
+                          >
+                            {fLabel}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        value={searchTerm}
+                        onChange={(e) => setSearchTerm(e.target.value)}
+                        placeholder="Cari nama / ID / email..."
+                        className="px-3 py-1.5 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                      />
+                    </div>
                   }
                 >
                   <div className="overflow-x-auto">
@@ -538,7 +915,7 @@ export function FounderControlCenter({
                       <thead>
                         <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
                           <th className="py-2.5 pr-4">Perusahaan</th>
-                          <th className="py-2.5 pr-4">Paket</th>
+                          <th className="py-2.5 pr-4">Paket &amp; Siklus</th>
                           <th className="py-2.5 pr-4">Status</th>
                           <th className="py-2.5 pr-4 text-right">Anggota</th>
                           <th className="py-2.5 pr-4 text-right">AI Token</th>
@@ -546,38 +923,51 @@ export function FounderControlCenter({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
-                        {filteredTenants.map((t) => (
-                          <tr key={t.tenantId}>
-                            <td className="py-3 pr-4">
-                              <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">{t.name}</div>
-                              <div className="text-[#5B6D62]">{t.tenantId} · {t.ownerEmail}</div>
-                            </td>
-                            <td className="py-3 pr-4 uppercase font-mono">{t.planId.replace('plan_', '')}</td>
-                            <td className="py-3 pr-4 uppercase font-medium">{t.status}</td>
-                            <td className="py-3 pr-4 text-right font-mono">{t.memberCount}</td>
-                            <td className="py-3 pr-4 text-right font-mono">{t.aiTokensUsed}</td>
-                            <td className="py-3 text-right space-x-2">
-                              {t.status !== 'active' && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleChangeTenantStatus(t, 'active')}
-                                  className="px-2.5 py-1 rounded border border-[#6D9773] text-[#0C3B2E] dark:text-[#86C390]"
-                                >
-                                  Aktifkan
-                                </button>
-                              )}
-                              {t.status !== 'suspended' && t.tenantId !== 'tiramo_farm' && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleChangeTenantStatus(t, 'suspended')}
-                                  className="px-2.5 py-1 rounded border border-red-300 text-red-700"
-                                >
-                                  Tangguhkan
-                                </button>
-                              )}
+                        {filteredTenants.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="py-8 text-center text-[#5B6D62]">
+                              Tidak ada tenant yang sesuai dengan filter saat ini.
                             </td>
                           </tr>
-                        ))}
+                        ) : (
+                          filteredTenants.map((t) => (
+                            <tr
+                              key={t.tenantId}
+                              className={t.status === 'deleted' || t.deleted ? 'opacity-65' : undefined}
+                            >
+                              <td className="py-3 pr-4">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                                    {t.name}
+                                  </span>
+                                  {t.tenantId === TIRAMO_TENANT_ID && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#EDF5EF] dark:bg-[#143024] text-[#0C3B2E] dark:text-[#86C390]">
+                                      <ShieldCheck className="w-3 h-3" />
+                                      Utama
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[#5B6D62] dark:text-[#96AEA0]">
+                                  {t.tenantId} · {t.ownerEmail}
+                                </div>
+                              </td>
+                              <td className="py-3 pr-4">
+                                <div className="uppercase font-mono font-medium">
+                                  {t.planId.replace('plan_', '')}
+                                </div>
+                                <div className="text-[11px] text-[#5B6D62] capitalize">
+                                  {t.billingCycle}
+                                </div>
+                              </td>
+                              <td className="py-3 pr-4">{renderTenantStatusBadge(t)}</td>
+                              <td className="py-3 pr-4 text-right font-mono">{t.memberCount}</td>
+                              <td className="py-3 pr-4 text-right font-mono">{t.aiTokensUsed}</td>
+                              <td className="py-3 text-right">
+                                <RowActionMenu label="Tata Kelola" items={buildTenantActions(t)} />
+                              </td>
+                            </tr>
+                          ))
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -846,20 +1236,126 @@ export function FounderControlCenter({
                   </form>
                 </PanelCard>
 
-                <PanelCard title="Daftar Pengguna Platform" className="lg:col-span-2">
-                  <div className="divide-y divide-[#EBF0EC] dark:divide-[#183025] text-xs">
-                    {staff.map((s) => (
-                      <div key={s.uid} className="py-3 flex items-center justify-between gap-4">
-                        <div className="flex items-center gap-3">
-                          <Users className="w-4 h-4 text-[#6D9773]" />
-                          <div>
-                            <div className="font-semibold">{s.displayName}</div>
-                            <div className="text-[#5B6D62]">{s.email} · {s.uid}</div>
-                          </div>
-                        </div>
-                        <span className="font-mono uppercase font-medium">{s.platformRole}</span>
+                <PanelCard
+                  title="Data Pengguna Platform"
+                  subtitle="Kelola peran, aktivasi, dan soft delete pengguna platform dengan proteksi Primary Super Admin"
+                  className="lg:col-span-2"
+                  action={
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-flex items-center rounded-lg border border-[#D4DFD7] dark:border-[#244435] p-0.5 text-[11px]">
+                        {(
+                          [
+                            ['all', 'Semua'],
+                            ['active', 'Aktif'],
+                            ['inactive', 'Nonaktif'],
+                            ['deleted', 'Dihapus'],
+                          ] as const
+                        ).map(([fKey, fLabel]) => (
+                          <button
+                            key={fKey}
+                            type="button"
+                            onClick={() => setStaffStatusFilter(fKey)}
+                            className={`px-2 py-1 rounded-md font-medium transition-colors ${
+                              staffStatusFilter === fKey
+                                ? 'bg-[#0C3B2E] text-white'
+                                : 'text-[#5B6D62] dark:text-[#96AEA0] hover:text-[#0C3B2E]'
+                            }`}
+                          >
+                            {fLabel}
+                          </button>
+                        ))}
                       </div>
-                    ))}
+                      <input
+                        value={staffSearch}
+                        onChange={(e) => setStaffSearch(e.target.value)}
+                        placeholder="Cari nama / email / peran..."
+                        className="px-3 py-1.5 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                      />
+                    </div>
+                  }
+                >
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead>
+                        <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
+                          <th className="py-2.5 pr-4">Pengguna</th>
+                          <th className="py-2.5 pr-4">Peran</th>
+                          <th className="py-2.5 pr-4">Status</th>
+                          <th className="py-2.5 text-right">Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
+                        {filteredStaff.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="py-8 text-center text-[#5B6D62]">
+                              Tidak ada pengguna platform sesuai filter.
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredStaff.map((s) => {
+                            const isPrimaryFounder =
+                              s.email.trim().toLowerCase() === FOUNDER_EMAIL;
+                            const isDeleted = s.deleted === true;
+                            return (
+                              <tr key={s.uid} className={isDeleted ? 'opacity-65' : undefined}>
+                                <td className="py-3 pr-4">
+                                  <div className="flex items-center gap-2.5">
+                                    <Users className="w-4 h-4 text-[#6D9773] shrink-0" />
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                                          {s.displayName}
+                                        </span>
+                                        {isPrimaryFounder && (
+                                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#EDF5EF] dark:bg-[#143024] text-[#0C3B2E] dark:text-[#86C390]">
+                                            <ShieldCheck className="w-3 h-3" />
+                                            Dilindungi
+                                          </span>
+                                        )}
+                                        {s.uid === user.uid && (
+                                          <span className="text-[10px] font-medium text-[#6D9773]">
+                                            (Anda)
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="text-[#5B6D62] dark:text-[#96AEA0] truncate">
+                                        {s.email} · <span className="font-mono text-[11px]">{s.uid}</span>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="py-3 pr-4">
+                                  <span className="font-mono uppercase font-medium text-[#0C3B2E] dark:text-[#C5E4CC]">
+                                    {s.platformRole}
+                                  </span>
+                                </td>
+                                <td className="py-3 pr-4">
+                                  {isDeleted ? (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900/60">
+                                      Dihapus
+                                    </span>
+                                  ) : s.active ? (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-[#0C3B2E] dark:text-[#86C390] border border-emerald-200 dark:border-emerald-900/60">
+                                      Aktif
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
+                                      Nonaktif
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3 text-right">
+                                  <RowActionMenu
+                                    label="Kelola"
+                                    items={buildPlatformUserActions(s)}
+                                  />
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
                   </div>
                 </PanelCard>
               </div>
@@ -987,28 +1483,55 @@ export function FounderControlCenter({
             )}
 
             {tab === 'audit' && (
-              <PanelCard title="Platform Audit Log" subtitle="Log perubahan tata kelola yang bersifat immutable">
+              <PanelCard title="Platform Audit Log" subtitle="Log perubahan tata kelola yang bersifat immutable dan tercatat otomatis">
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-left">
                     <thead>
                       <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
+                        <th className="py-2 pr-4">Waktu</th>
                         <th className="py-2 pr-4">Aktor</th>
-                        <th className="py-2 pr-4">Modul</th>
-                        <th className="py-2 pr-4">Aksi</th>
+                        <th className="py-2 pr-4">Modul / Aksi</th>
                         <th className="py-2 pr-4">Target</th>
-                        <th className="py-2">Ringkasan</th>
+                        <th className="py-2 pr-4">Perubahan</th>
+                        <th className="py-2">Alasan</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
-                      {auditLogs.map((l) => (
-                        <tr key={String(l.id)}>
-                          <td className="py-2.5 pr-4">{String(l.actorEmail)}</td>
-                          <td className="py-2.5 pr-4">{String(l.module)}</td>
-                          <td className="py-2.5 pr-4 font-mono">{String(l.action)}</td>
-                          <td className="py-2.5 pr-4 font-mono">{String(l.targetId)}</td>
-                          <td className="py-2.5 text-[#5B6D62]">{String(l.afterSummary)}</td>
-                        </tr>
-                      ))}
+                      {auditLogs.map((l) => {
+                        const rawTs = l.createdAt as { toDate?: () => Date } | string | undefined;
+                        const tsLabel =
+                          rawTs && typeof rawTs === 'object' && typeof rawTs.toDate === 'function'
+                            ? rawTs.toDate().toLocaleString('id-ID')
+                            : typeof rawTs === 'string'
+                              ? new Date(rawTs).toLocaleString('id-ID')
+                              : '—';
+                        return (
+                          <tr key={String(l.id)}>
+                            <td className="py-2.5 pr-4 whitespace-nowrap text-[11px] text-[#5B6D62]">
+                              {tsLabel}
+                            </td>
+                            <td className="py-2.5 pr-4">{String(l.actorEmail || '')}</td>
+                            <td className="py-2.5 pr-4">
+                              <div className="font-mono font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                                {String(l.action || '')}
+                              </div>
+                              <div className="text-[11px] text-[#5B6D62]">{String(l.module || '')}</div>
+                            </td>
+                            <td className="py-2.5 pr-4 font-mono">{String(l.targetId || '')}</td>
+                            <td className="py-2.5 pr-4 text-[#5B6D62] max-w-xs">
+                              <div className="truncate" title={String(l.beforeSummary || '')}>
+                                Sebelum: {String(l.beforeSummary || '—')}
+                              </div>
+                              <div className="truncate text-[#0C3B2E] dark:text-[#C5E4CC]" title={String(l.afterSummary || '')}>
+                                Sesudah: {String(l.afterSummary || '—')}
+                              </div>
+                            </td>
+                            <td className="py-2.5 text-[#5B6D62] max-w-xs truncate" title={String(l.reason || '')}>
+                              {String(l.reason || '—')}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1017,6 +1540,44 @@ export function FounderControlCenter({
           </>
         )}
       </div>
+
+      {/* Governance Modals — Tenant & Platform Staff */}
+      <EditTenantModal
+        tenant={editingTenant}
+        plans={plans}
+        onClose={() => setEditingTenant(null)}
+        onSubmit={handleUpdateTenant}
+      />
+
+      <TenantStatusConfirmModal
+        target={tenantStatusConfirm}
+        onClose={() => setTenantStatusConfirm(null)}
+        onConfirm={handleConfirmTenantStatus}
+      />
+
+      <TenantSoftDeleteModal
+        tenant={deletingTenant}
+        onClose={() => setDeletingTenant(null)}
+        onRequestDeactivateFirst={(t) =>
+          setTenantStatusConfirm({ tenant: t, action: 'deactivate' })
+        }
+        onConfirmDelete={handleConfirmSoftDeleteTenant}
+      />
+
+      <EditPlatformUserModal
+        targetUser={editingPlatformUser}
+        callerRole={platformUser.platformRole}
+        callerIsPrimaryFounder={callerIsPrimaryFounder}
+        isSelf={editingPlatformUser?.uid === user.uid}
+        onClose={() => setEditingPlatformUser(null)}
+        onSubmit={handleUpdatePlatformUser}
+      />
+
+      <PlatformUserActionConfirmModal
+        target={platformUserConfirm}
+        onClose={() => setPlatformUserConfirm(null)}
+        onConfirm={handleConfirmPlatformUserAction}
+      />
     </div>
   );
 }

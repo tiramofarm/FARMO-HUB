@@ -11,6 +11,8 @@ import { createBackupRouter } from './serverBackup';
 import { createAccountingRouter } from './serverAccounting';
 import { createMasterDataRouter } from './serverMasterData';
 import { createCrudRouter } from './serverCrud';
+import { createGovernanceRouter, PRIMARY_FOUNDER_EMAIL } from './serverGovernance';
+import { isTenantOperationalDoc } from './serverFirestoreRest';
 
 dotenv.config();
 
@@ -39,6 +41,7 @@ const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 interface AuthenticatedRequest extends Request {
   authUser?: DecodedIdToken;
   idToken?: string;
+  platformUser?: Record<string, unknown> | null;
 }
 
 // Track interaction session ownership per user+tenant
@@ -78,6 +81,25 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
     }
     req.authUser = decoded;
     req.idToken = token;
+
+    // Immediately enforce deactivated / soft-deleted platform account revocation on every API call
+    const isPrimaryFounder = String(decoded.email || '').trim().toLowerCase() === PRIMARY_FOUNDER_EMAIL;
+    if (!isPrimaryFounder) {
+      try {
+        const platformUser = await fetchFirestoreDoc(`platform_users/${decoded.uid}`, token);
+        req.platformUser = platformUser;
+        if (platformUser && (platformUser.active === false || platformUser.deleted === true)) {
+          res.status(403).json({
+            code: 'ACCOUNT_DEACTIVATED',
+            error: 'Akun Anda telah dinonaktifkan oleh administrator platform. Akses ditolak.',
+          });
+          return;
+        }
+      } catch {
+        // First-time user before platform_users doc exists
+      }
+    }
+
     next();
   } catch (err) {
     res.status(401).json({ error: 'Invalid or expired Firebase ID token.' });
@@ -206,6 +228,16 @@ async function startServer() {
     })
   );
 
+  app.use(
+    '/api/governance',
+    createGovernanceRouter({
+      projectId: firebaseConfig.projectId,
+      firestoreBase: FIRESTORE_BASE,
+      validIdRegex: VALID_ID_REGEX,
+      requireAuth,
+    })
+  );
+
   // FARMO AI: Permission-aware, tenant-isolated Gemini analysis endpoint
   app.post('/api/farmo-ai/analyze', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const uid = req.authUser!.uid;
@@ -252,8 +284,11 @@ async function startServer() {
         res.status(404).json({ error: 'Tenant tidak ditemukan.' });
         return;
       }
-      if (['suspended', 'cancelled', 'expired'].includes(String(tenant.status))) {
-        res.status(403).json({ error: `Status tenant (${tenant.status}) tidak mengizinkan akses AI.` });
+      if (!isTenantOperationalDoc(tenant)) {
+        res.status(403).json({
+          code: 'TENANT_INACTIVE',
+          error: `Status tenant (${String(tenant.status || 'nonaktif')}) tidak mengizinkan akses AI.`,
+        });
         return;
       }
 

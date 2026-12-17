@@ -237,3 +237,75 @@ export async function commitFirestoreWrites(
     }
   }
 }
+
+export interface SimpleWhereFilter {
+  field: string;
+  op: 'EQUAL' | 'NOT_EQUAL' | 'IN';
+  value: unknown;
+}
+
+/**
+ * Runs a single-collection structuredQuery via Firestore REST API v1.
+ */
+export async function runFirestoreQuery(
+  firestoreBase: string,
+  collectionId: string,
+  filters: SimpleWhereFilter[],
+  idToken: string,
+  limitCount = 200,
+): Promise<Record<string, unknown>[]> {
+  const queryUrl = `${firestoreBase}:runQuery`;
+  const fieldFilters = filters.map((f) => ({
+    fieldFilter: {
+      field: { fieldPath: f.field },
+      op: f.op,
+      value: toFirestoreValue(f.value),
+    },
+  }));
+  const where =
+    fieldFilters.length === 0
+      ? undefined
+      : fieldFilters.length === 1
+        ? fieldFilters[0]
+        : { compositeFilter: { op: 'AND', filters: fieldFilters } };
+
+  const structuredQuery: Record<string, unknown> = {
+    from: [{ collectionId }],
+    limit: limitCount,
+  };
+  if (where) structuredQuery.where = where;
+
+  const resp = await fetch(queryUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ structuredQuery }),
+  });
+
+  if (resp.status === 403 || resp.status === 404) return [];
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`Firestore runQuery ${collectionId} (${resp.status}): ${errText}`);
+  }
+  const rows = (await resp.json()) as Array<{
+    document?: { name?: string; fields?: Record<string, Record<string, unknown>> };
+  }>;
+  const docs: Record<string, unknown>[] = [];
+  for (const row of rows) {
+    if (row.document) {
+      docs.push(decodeFirestoreDoc(row.document));
+    }
+  }
+  return docs;
+}
+
+export const OPERATIONAL_TENANT_STATUSES = new Set(['active', 'trial']);
+
+export function isTenantOperationalDoc(tenant: Record<string, unknown> | null): boolean {
+  if (!tenant) return false;
+  if (tenant.deleted === true) return false;
+  return OPERATIONAL_TENANT_STATUSES.has(String(tenant.status || ''));
+}
+

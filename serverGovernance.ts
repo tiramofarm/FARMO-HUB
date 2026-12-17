@@ -1,0 +1,1669 @@
+import express, { NextFunction, Request, Response } from 'express';
+import crypto from 'crypto';
+import { DecodedIdToken } from 'firebase-admin/auth';
+import {
+  commitFirestoreWrites,
+  fetchFirestoreCollection,
+  fetchFirestoreDoc,
+  FirestoreWrite,
+  runFirestoreQuery,
+  toFields,
+} from './serverFirestoreRest';
+
+export interface GovernanceRouterDeps {
+  projectId: string;
+  firestoreBase: string;
+  validIdRegex: RegExp;
+  requireAuth: (req: GovernanceAuthedRequest, res: Response, next: NextFunction) => Promise<void> | void;
+}
+
+export interface GovernanceAuthedRequest extends Request {
+  authUser?: DecodedIdToken;
+  idToken?: string;
+  platformUser?: Record<string, unknown> | null;
+}
+
+export const PRIMARY_FOUNDER_EMAIL = 'tiramofarm@gmail.com';
+export const PRIMARY_PROTECTED_TENANT_ID = 'tiramo_farm';
+
+const VALID_PLATFORM_ROLES = new Set(['founder', 'platform_admin', 'support_admin', 'none']);
+const VALID_BILLING_CYCLES = new Set(['monthly', 'annual']);
+
+function dbDocPath(deps: GovernanceRouterDeps, relativeDocPath: string): string {
+  const dbId = deps.firestoreBase.split('/databases/')[1].split('/documents')[0];
+  return `projects/${deps.projectId}/databases/${dbId}/documents/${relativeDocPath}`;
+}
+
+function str(val: unknown, maxLen = 200): string {
+  return String(val ?? '').trim().slice(0, maxLen);
+}
+
+function sanitizeTenantSlug(companyName: string): string {
+  const slug = companyName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  const suffix = crypto.randomBytes(2).toString('hex');
+  return `${slug || 'farm'}_${suffix}`;
+}
+
+function buildAuditWrite(
+  deps: GovernanceRouterDeps,
+  params: {
+    actorUid: string;
+    actorEmail: string;
+    action: string;
+    module: string;
+    targetId: string;
+    beforeSummary: string;
+    afterSummary: string;
+    reason: string;
+  },
+): { write: FirestoreWrite; logId: string } {
+  const logId = `paud_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const write: FirestoreWrite = {
+    update: {
+      name: dbDocPath(deps, `platform_audit_logs/${logId}`),
+      fields: toFields({
+        actorUid: str(params.actorUid, 128),
+        actorEmail: str(params.actorEmail, 200),
+        action: str(params.action, 80),
+        module: str(params.module, 80),
+        targetId: str(params.targetId, 128),
+        beforeSummary: str(params.beforeSummary, 500),
+        afterSummary: str(params.afterSummary, 500),
+        reason: str(params.reason, 300),
+      }),
+    },
+    updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
+  };
+  return { write, logId };
+}
+
+function isBootstrappedFounderEmail(email?: string | null): boolean {
+  return String(email || '').trim().toLowerCase() === PRIMARY_FOUNDER_EMAIL;
+}
+
+export function resolveCallerPlatformRole(
+  authUser: DecodedIdToken,
+  platformUserDoc: Record<string, unknown> | null,
+): 'founder' | 'platform_admin' | 'support_admin' | 'none' {
+  if (isBootstrappedFounderEmail(authUser.email)) return 'founder';
+  if (!platformUserDoc) return 'none';
+  if (platformUserDoc.active !== true || platformUserDoc.deleted === true) return 'none';
+  const role = String(platformUserDoc.platformRole || 'none');
+  if (role === 'founder' || role === 'platform_admin' || role === 'support_admin') {
+    return role;
+  }
+  return 'none';
+}
+
+export function canManagePlatformTarget(
+  callerRole: 'founder' | 'platform_admin' | 'support_admin' | 'none',
+  callerEmail: string,
+  callerUid: string,
+  target: { uid: string; email: string; platformRole: string },
+  desiredRole?: string,
+): { allowed: boolean; reason?: string } {
+  if (callerRole !== 'founder' && callerRole !== 'platform_admin') {
+    return { allowed: false, reason: 'Hanya Founder atau Platform Admin yang diizinkan mengelola pengguna platform.' };
+  }
+  if (target.uid === callerUid) {
+    return { allowed: false, reason: 'Anda tidak dapat mengubah status, peran, atau menghapus akun Anda sendiri.' };
+  }
+  if (isBootstrappedFounderEmail(target.email)) {
+    return {
+      allowed: false,
+      reason: 'Primary Super Admin (Founder Utama) dilindungi sistem dan tidak dapat dinonaktifkan, diturunkan perannya, atau dihapus.',
+    };
+  }
+  if (target.platformRole === 'founder' && !isBootstrappedFounderEmail(callerEmail)) {
+    return {
+      allowed: false,
+      reason: 'Hanya Founder Utama yang dapat mengelola akun dengan peran Founder.',
+    };
+  }
+  if (callerRole === 'platform_admin') {
+    if (target.platformRole === 'founder' || target.platformRole === 'platform_admin') {
+      return {
+        allowed: false,
+        reason: 'Platform Admin tidak memiliki izin untuk mengubah akun Founder atau sesama Platform Admin (least privilege).',
+      };
+    }
+    if (desiredRole && !['support_admin', 'none'].includes(desiredRole)) {
+      return {
+        allowed: false,
+        reason: 'Platform Admin hanya dapat menetapkan peran Support Admin atau None.',
+      };
+    }
+  }
+  return { allowed: true };
+}
+
+export function createGovernanceRouter(deps: GovernanceRouterDeps) {
+  const router = express.Router();
+
+  async function requirePlatformAdmin(req: GovernanceAuthedRequest, res: Response) {
+    const authUser = req.authUser!;
+    const idToken = req.idToken!;
+    const platformUserDoc =
+      req.platformUser !== undefined
+        ? req.platformUser
+        : await fetchFirestoreDoc(deps.firestoreBase, `platform_users/${authUser.uid}`, idToken);
+    const callerRole = resolveCallerPlatformRole(authUser, platformUserDoc);
+    if (callerRole !== 'founder' && callerRole !== 'platform_admin') {
+      res.status(403).json({ error: 'Akses ditolak: Hak akses Platform Admin atau Founder diperlukan.' });
+      return null;
+    }
+    return {
+      uid: authUser.uid,
+      email: authUser.email || '',
+      role: callerRole,
+      isPrimaryFounder: isBootstrappedFounderEmail(authUser.email),
+      idToken,
+    };
+  }
+
+  async function checkSingleTenantEligibility(uid: string, idToken: string): Promise<{
+    eligible: boolean;
+    reason?: string;
+    existingTenantId?: string;
+    existingTenantName?: string;
+    pendingRequestId?: string;
+    pendingCompanyName?: string;
+    lockDoc?: Record<string, unknown> | null;
+  }> {
+    // 1. Deterministic lock document check
+    const lockDoc = await fetchFirestoreDoc(deps.firestoreBase, `tenant_owner_locks/${uid}`, idToken);
+    if (lockDoc) {
+      const lockStatus = String(lockDoc.status || 'active');
+      const lockedTenantId = String(lockDoc.tenantId || '');
+      const lockedReqId = String(lockDoc.requestId || '');
+      if (lockStatus === 'pending') {
+        return {
+          eligible: false,
+          pendingRequestId: lockedReqId,
+          lockDoc,
+          reason:
+            'Akun Google ini sudah memiliki permohonan pendaftaran tenant yang sedang menunggu persetujuan. Satu akun Google hanya boleh mendaftarkan satu tenant.',
+        };
+      }
+      if (lockedTenantId) {
+        const existingTenant = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${lockedTenantId}`, idToken);
+        return {
+          eligible: false,
+          existingTenantId: lockedTenantId,
+          existingTenantName: existingTenant ? String(existingTenant.name || lockedTenantId) : lockedTenantId,
+          lockDoc,
+          reason: `Akun Google ini sudah terdaftar sebagai Super Admin utama pada tenant "${existingTenant ? String(existingTenant.name || lockedTenantId) : lockedTenantId}". Satu akun Google hanya boleh memiliki satu tenant.`,
+        };
+      }
+      return {
+        eligible: false,
+        lockDoc,
+        reason: 'Akun Google ini telah menggunakan kuota pendaftaran satu tenant.',
+      };
+    }
+
+    // 2. Legacy tenants ownership check (tenants where ownerUid == uid)
+    const ownedTenants = await runFirestoreQuery(
+      deps.firestoreBase,
+      'tenants',
+      [{ field: 'ownerUid', op: 'EQUAL', value: uid }],
+      idToken,
+      5,
+    );
+    if (ownedTenants.length > 0) {
+      const first = ownedTenants[0];
+      const existingTenantId = String(first.tenantId || first.id || '');
+      const existingTenantName = String(first.name || existingTenantId);
+      return {
+        eligible: false,
+        existingTenantId,
+        existingTenantName,
+        reason: `Akun Google ini sudah terdaftar sebagai Super Admin utama pada tenant "${existingTenantName}". Satu akun Google hanya boleh mendaftarkan satu tenant.`,
+      };
+    }
+
+    // 3. Legacy pending tenant_requests check (requests where requesterUid == uid && status == 'pending')
+    const userRequests = await runFirestoreQuery(
+      deps.firestoreBase,
+      'tenant_requests',
+      [{ field: 'requesterUid', op: 'EQUAL', value: uid }],
+      idToken,
+      10,
+    );
+    const pendingReq = userRequests.find((r) => r.status === 'pending');
+    if (pendingReq) {
+      return {
+        eligible: false,
+        pendingRequestId: String(pendingReq.id || ''),
+        pendingCompanyName: String(pendingReq.companyName || ''),
+        reason: `Akun Google ini sudah memiliki permohonan pendaftaran tenant "${String(pendingReq.companyName || '')}" yang masih diproses.`,
+      };
+    }
+
+    return { eligible: true };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. GET /api/governance/registration-eligibility
+  // ---------------------------------------------------------------------------
+  router.get('/registration-eligibility', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const uid = req.authUser!.uid;
+      const idToken = req.idToken!;
+      const result = await checkSingleTenantEligibility(uid, idToken);
+      res.json({
+        eligible: result.eligible,
+        reason: result.reason || null,
+        existingTenantId: result.existingTenantId || null,
+        existingTenantName: result.existingTenantName || null,
+        pendingRequestId: result.pendingRequestId || null,
+        pendingCompanyName: result.pendingCompanyName || null,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memeriksa kelayakan registrasi tenant.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 2. POST /api/governance/tenants/register (Single Tenant Registration Policy)
+  // ---------------------------------------------------------------------------
+  router.post('/tenants/register', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const authUser = req.authUser!;
+      const idToken = req.idToken!;
+      const body = req.body as {
+        companyName?: string;
+        email?: string;
+        phone?: string;
+        address?: string;
+        businessType?: string;
+        planId?: string;
+      };
+
+      const companyName = str(body.companyName, 120);
+      const email = str(body.email || authUser.email, 200).toLowerCase();
+      const phone = str(body.phone, 40);
+      const address = str(body.address, 300);
+      const businessType = str(body.businessType || 'Budidaya Jamur', 80);
+      const planId = str(body.planId || 'plan_starter', 64);
+
+      if (companyName.length < 2) {
+        res.status(400).json({ error: 'Nama perusahaan / farm minimal 2 karakter.' });
+        return;
+      }
+      if (!email || !email.includes('@')) {
+        res.status(400).json({ error: 'Email bisnis tidak valid.' });
+        return;
+      }
+      if (!deps.validIdRegex.test(planId)) {
+        res.status(400).json({ error: 'Paket langganan tidak valid.' });
+        return;
+      }
+
+      // Enforce Single Tenant Registration Policy
+      const eligibility = await checkSingleTenantEligibility(authUser.uid, idToken);
+      if (!eligibility.eligible) {
+        res.status(409).json({
+          code: 'DUPLICATE_TENANT_REGISTRATION',
+          error:
+            eligibility.reason ||
+            'Akun Google ini sudah terdaftar sebagai pemilik tenant. Satu akun Google hanya boleh mendaftarkan satu tenant.',
+          existingTenantId: eligibility.existingTenantId || null,
+          existingTenantName: eligibility.existingTenantName || null,
+          pendingRequestId: eligibility.pendingRequestId || null,
+        });
+        return;
+      }
+
+      const settingsDoc = await fetchFirestoreDoc(deps.firestoreBase, 'platform_settings/global', idToken);
+      const registrationMode =
+        settingsDoc && settingsDoc.registrationMode === 'automatic' ? 'automatic' : 'approval_required';
+
+      const ownerEmail = str(authUser.email || email, 200).toLowerCase();
+      const displayName = str(authUser.name || ownerEmail.split('@')[0] || 'Super Admin', 120);
+
+      if (registrationMode === 'automatic') {
+        const tenantId = sanitizeTenantSlug(companyName);
+        const trialEndsAt = new Date(Date.now() + 14 * 86400 * 1000).toISOString().slice(0, 10);
+        const subscriptionEndsAt = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
+        const membershipId = `${tenantId}_${authUser.uid}`;
+
+        const lockWrite: FirestoreWrite = {
+          update: {
+            name: dbDocPath(deps, `tenant_owner_locks/${authUser.uid}`),
+            fields: toFields({
+              ownerUid: authUser.uid,
+              ownerEmail,
+              tenantId,
+              requestId: '',
+              status: 'active',
+            }),
+          },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+          currentDocument: { exists: false },
+        };
+
+        const tenantWrite: FirestoreWrite = {
+          update: {
+            name: dbDocPath(deps, `tenants/${tenantId}`),
+            fields: toFields({
+              tenantId,
+              name: companyName,
+              email,
+              phone,
+              address,
+              businessType,
+              status: 'trial',
+              planId,
+              billingCycle: 'monthly',
+              ownerUid: authUser.uid,
+              ownerEmail,
+              storageUsedMb: 0,
+              aiTokensUsed: 0,
+              memberCount: 1,
+              trialEndsAt,
+              subscriptionEndsAt,
+            }),
+          },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+          currentDocument: { exists: false },
+        };
+
+        const membershipWrite: FirestoreWrite = {
+          update: {
+            name: dbDocPath(deps, `tenant_memberships/${membershipId}`),
+            fields: toFields({
+              membershipId,
+              tenantId,
+              uid: authUser.uid,
+              email: ownerEmail,
+              displayName,
+              role: 'tenant_super_admin',
+              investorId: '',
+              status: 'active',
+              invitedBy: 'self_registration',
+            }),
+          },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+          currentDocument: { exists: false },
+        };
+
+        const { write: auditWrite } = buildAuditWrite(deps, {
+          actorUid: authUser.uid,
+          actorEmail: ownerEmail,
+          action: 'tenant_self_registered',
+          module: 'onboarding',
+          targetId: tenantId,
+          beforeSummary: 'none',
+          afterSummary: `${companyName} (${planId}, status=trial)`,
+          reason: 'Self-service automatic tenant registration (1-account-1-tenant verified)',
+        });
+
+        await commitFirestoreWrites(deps.firestoreBase, idToken, [
+          lockWrite,
+          tenantWrite,
+          membershipWrite,
+          auditWrite,
+        ]);
+
+        res.status(201).json({
+          mode: 'automatic',
+          tenantId,
+          message: `Tenant "${companyName}" berhasil dibuat dan langsung aktif dalam masa trial 14 hari.`,
+        });
+        return;
+      }
+
+      // approval_required mode
+      const requestId = `req_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const lockWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `tenant_owner_locks/${authUser.uid}`),
+          fields: toFields({
+            ownerUid: authUser.uid,
+            ownerEmail,
+            tenantId: '',
+            requestId,
+            status: 'pending',
+          }),
+        },
+        updateTransforms: [
+          { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+          { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+        ],
+        currentDocument: { exists: false },
+      };
+
+      const reqWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `tenant_requests/${requestId}`),
+          fields: toFields({
+            companyName,
+            email,
+            phone,
+            address,
+            businessType,
+            planId,
+            requesterUid: authUser.uid,
+            status: 'pending',
+            reviewedBy: '',
+          }),
+        },
+        updateTransforms: [
+          { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+          { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+        ],
+        currentDocument: { exists: false },
+      };
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: authUser.uid,
+        actorEmail: ownerEmail,
+        action: 'tenant_request_submitted',
+        module: 'onboarding',
+        targetId: requestId,
+        beforeSummary: 'none',
+        afterSummary: `${companyName} (${planId}, status=pending)`,
+        reason: 'Tenant onboarding application submitted (1-account-1-tenant verified)',
+      });
+
+      await commitFirestoreWrites(deps.firestoreBase, idToken, [lockWrite, reqWrite, auditWrite]);
+
+      res.status(201).json({
+        mode: 'approval_required',
+        requestId,
+        message: 'Permohonan pendaftaran perusahaan terkirim dan menunggu persetujuan Founder.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mendaftarkan tenant.';
+      if (msg.includes('ALREADY_EXISTS') || msg.includes('409') || msg.includes('PERMISSION_DENIED')) {
+        res.status(409).json({
+          code: 'DUPLICATE_TENANT_REGISTRATION',
+          error:
+            'Pendaftaran ditolak: Akun Google ini sudah terdaftar memiliki tenant atau memiliki permohonan aktif.',
+        });
+        return;
+      }
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 3. POST /api/governance/tenants/approve-request
+  // ---------------------------------------------------------------------------
+  router.post('/tenants/approve-request', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      const { requestId } = req.body as { requestId?: string };
+      if (!requestId || !deps.validIdRegex.test(requestId)) {
+        res.status(400).json({ error: 'requestId tidak valid.' });
+        return;
+      }
+
+      const reqDoc = await fetchFirestoreDoc(deps.firestoreBase, `tenant_requests/${requestId}`, admin.idToken);
+      if (!reqDoc) {
+        res.status(404).json({ error: 'Permohonan tenant tidak ditemukan.' });
+        return;
+      }
+      if (reqDoc.status !== 'pending') {
+        res.status(409).json({ error: `Permohonan ini sudah berstatus "${String(reqDoc.status)}".` });
+        return;
+      }
+
+      const requesterUid = str(reqDoc.requesterUid, 128);
+      const companyName = str(reqDoc.companyName, 120);
+      const email = str(reqDoc.email, 200);
+      const phone = str(reqDoc.phone, 40);
+      const address = str(reqDoc.address, 300);
+      const businessType = str(reqDoc.businessType || 'Budidaya Jamur', 80);
+      const planId = str(reqDoc.planId || 'plan_starter', 64);
+
+      // Re-verify requester does not already own another tenant
+      const existingOwned = await runFirestoreQuery(
+        deps.firestoreBase,
+        'tenants',
+        [{ field: 'ownerUid', op: 'EQUAL', value: requesterUid }],
+        admin.idToken,
+        5,
+      );
+      if (existingOwned.length > 0) {
+        res.status(409).json({
+          code: 'DUPLICATE_TENANT_OWNER',
+          error: `Persetujuan ditolak: Akun ${email} sudah memiliki tenant (${String(existingOwned[0].name || existingOwned[0].tenantId)}).`,
+        });
+        return;
+      }
+
+      const existingLock = await fetchFirestoreDoc(
+        deps.firestoreBase,
+        `tenant_owner_locks/${requesterUid}`,
+        admin.idToken,
+      );
+      if (existingLock && existingLock.status !== 'pending' && String(existingLock.tenantId || '') !== '') {
+        res.status(409).json({
+          code: 'DUPLICATE_TENANT_OWNER',
+          error: `Persetujuan ditolak: Akun Google pemohon sudah terkunci pada tenant ${String(existingLock.tenantId)}.`,
+        });
+        return;
+      }
+
+      const tenantId = sanitizeTenantSlug(companyName);
+      const trialEndsAt = new Date(Date.now() + 14 * 86400 * 1000).toISOString().slice(0, 10);
+      const subscriptionEndsAt = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
+      const membershipId = `${tenantId}_${requesterUid}`;
+
+      const lockWrite: FirestoreWrite = existingLock
+        ? {
+            update: {
+              name: dbDocPath(deps, `tenant_owner_locks/${requesterUid}`),
+              fields: toFields({
+                tenantId,
+                requestId,
+                status: 'active',
+              }),
+            },
+            updateMask: { fieldPaths: ['tenantId', 'requestId', 'status'] },
+            updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+            currentDocument: { exists: true },
+          }
+        : {
+            update: {
+              name: dbDocPath(deps, `tenant_owner_locks/${requesterUid}`),
+              fields: toFields({
+                ownerUid: requesterUid,
+                ownerEmail: email,
+                tenantId,
+                requestId,
+                status: 'active',
+              }),
+            },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+            currentDocument: { exists: false },
+          };
+
+      const tenantWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `tenants/${tenantId}`),
+          fields: toFields({
+            tenantId,
+            name: companyName,
+            email,
+            phone,
+            address,
+            businessType,
+            status: 'trial',
+            planId,
+            billingCycle: 'monthly',
+            ownerUid: requesterUid,
+            ownerEmail: email,
+            storageUsedMb: 0,
+            aiTokensUsed: 0,
+            memberCount: 1,
+            trialEndsAt,
+            subscriptionEndsAt,
+          }),
+        },
+        updateTransforms: [
+          { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+          { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+        ],
+        currentDocument: { exists: false },
+      };
+
+      const membershipWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `tenant_memberships/${membershipId}`),
+          fields: toFields({
+            membershipId,
+            tenantId,
+            uid: requesterUid,
+            email,
+            displayName: email.split('@')[0] || 'Tenant Owner',
+            role: 'tenant_super_admin',
+            investorId: '',
+            status: 'active',
+            invitedBy: admin.uid,
+          }),
+        },
+        updateTransforms: [
+          { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+          { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+        ],
+        currentDocument: { exists: false },
+      };
+
+      const reqUpdateWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `tenant_requests/${requestId}`),
+          fields: toFields({
+            status: 'approved',
+            reviewedBy: admin.uid,
+          }),
+        },
+        updateMask: { fieldPaths: ['status', 'reviewedBy'] },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: true },
+      };
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        action: 'approve_tenant_request',
+        module: 'onboarding',
+        targetId: tenantId,
+        beforeSummary: `request:${requestId} status=pending`,
+        afterSummary: `tenant:${tenantId} (${companyName}) status=trial`,
+        reason: 'Approved customer tenant onboarding request',
+      });
+
+      await commitFirestoreWrites(deps.firestoreBase, admin.idToken, [
+        lockWrite,
+        tenantWrite,
+        membershipWrite,
+        reqUpdateWrite,
+        auditWrite,
+      ]);
+
+      res.json({
+        ok: true,
+        tenantId,
+        tenant: {
+          id: tenantId,
+          tenantId,
+          name: companyName,
+          email,
+          phone,
+          address,
+          businessType,
+          status: 'trial',
+          planId,
+          billingCycle: 'monthly',
+          ownerUid: requesterUid,
+          ownerEmail: email,
+          storageUsedMb: 0,
+          aiTokensUsed: 0,
+          memberCount: 1,
+          trialEndsAt,
+          subscriptionEndsAt,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menyetujui permohonan tenant.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4. POST /api/governance/tenants/reject-request
+  // ---------------------------------------------------------------------------
+  router.post('/tenants/reject-request', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      const { requestId, reason } = req.body as { requestId?: string; reason?: string };
+      if (!requestId || !deps.validIdRegex.test(requestId)) {
+        res.status(400).json({ error: 'requestId tidak valid.' });
+        return;
+      }
+
+      const reqDoc = await fetchFirestoreDoc(deps.firestoreBase, `tenant_requests/${requestId}`, admin.idToken);
+      if (!reqDoc) {
+        res.status(404).json({ error: 'Permohonan tenant tidak ditemukan.' });
+        return;
+      }
+      if (reqDoc.status !== 'pending') {
+        res.status(409).json({ error: `Permohonan ini sudah berstatus "${String(reqDoc.status)}".` });
+        return;
+      }
+
+      const requesterUid = str(reqDoc.requesterUid, 128);
+      const writes: FirestoreWrite[] = [
+        {
+          update: {
+            name: dbDocPath(deps, `tenant_requests/${requestId}`),
+            fields: toFields({
+              status: 'rejected',
+              reviewedBy: admin.uid,
+            }),
+          },
+          updateMask: { fieldPaths: ['status', 'reviewedBy'] },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+          currentDocument: { exists: true },
+        },
+      ];
+
+      // Release pending owner lock so a rejected applicant can submit a corrected registration later
+      const existingLock = await fetchFirestoreDoc(
+        deps.firestoreBase,
+        `tenant_owner_locks/${requesterUid}`,
+        admin.idToken,
+      );
+      if (existingLock && existingLock.status === 'pending') {
+        writes.push({
+          delete: dbDocPath(deps, `tenant_owner_locks/${requesterUid}`),
+        });
+      }
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        action: 'reject_tenant_request',
+        module: 'onboarding',
+        targetId: requestId,
+        beforeSummary: `company=${String(reqDoc.companyName || '')} status=pending`,
+        afterSummary: 'status=rejected (pending lock released)',
+        reason: str(reason || 'Ditolak oleh administrator platform', 300),
+      });
+      writes.push(auditWrite);
+
+      await commitFirestoreWrites(deps.firestoreBase, admin.idToken, writes);
+      res.json({ ok: true, requestId, status: 'rejected' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menolak permohonan tenant.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 5. POST /api/governance/tenants/update (EDIT Tenant)
+  // ---------------------------------------------------------------------------
+  router.post('/tenants/update', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      const body = req.body as {
+        tenantId?: string;
+        name?: string;
+        email?: string;
+        phone?: string;
+        address?: string;
+        businessType?: string;
+        planId?: string;
+        billingCycle?: 'monthly' | 'annual';
+        trialEndsAt?: string;
+        subscriptionEndsAt?: string;
+        reason?: string;
+      };
+
+      const tenantId = str(body.tenantId, 80);
+      if (!tenantId || !deps.validIdRegex.test(tenantId)) {
+        res.status(400).json({ error: 'tenantId tidak valid.' });
+        return;
+      }
+
+      const existing = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${tenantId}`, admin.idToken);
+      if (!existing) {
+        res.status(404).json({ error: 'Data tenant tidak ditemukan.' });
+        return;
+      }
+
+      const name = str(body.name ?? existing.name, 120);
+      const email = str(body.email ?? existing.email, 200).toLowerCase();
+      const phone = str(body.phone ?? existing.phone, 40);
+      const address = str(body.address ?? existing.address, 300);
+      const businessType = str(body.businessType ?? existing.businessType, 80);
+      const planId = str(body.planId ?? existing.planId, 64);
+      const billingCycle = str(body.billingCycle ?? existing.billingCycle, 20);
+      const trialEndsAt = str(body.trialEndsAt ?? existing.trialEndsAt, 40);
+      const subscriptionEndsAt = str(body.subscriptionEndsAt ?? existing.subscriptionEndsAt, 40);
+
+      if (name.length < 2) {
+        res.status(400).json({ error: 'Nama tenant minimal 2 karakter.' });
+        return;
+      }
+      if (!email || !email.includes('@')) {
+        res.status(400).json({ error: 'Format email tenant tidak valid.' });
+        return;
+      }
+      if (!deps.validIdRegex.test(planId)) {
+        res.status(400).json({ error: 'planId tidak valid.' });
+        return;
+      }
+      if (!VALID_BILLING_CYCLES.has(billingCycle)) {
+        res.status(400).json({ error: 'Siklus penagihan harus monthly atau annual.' });
+        return;
+      }
+
+      const patch = {
+        name,
+        email,
+        phone,
+        address,
+        businessType,
+        planId,
+        billingCycle,
+        trialEndsAt,
+        subscriptionEndsAt,
+      };
+
+      const tenantWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `tenants/${tenantId}`),
+          fields: toFields(patch),
+        },
+        updateMask: { fieldPaths: Object.keys(patch) },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: true },
+      };
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        action: 'update_tenant_profile',
+        module: 'tenants',
+        targetId: tenantId,
+        beforeSummary: `name=${String(existing.name || '')}; plan=${String(existing.planId || '')}; cycle=${String(existing.billingCycle || '')}`,
+        afterSummary: `name=${name}; plan=${planId}; cycle=${billingCycle}`,
+        reason: str(body.reason || 'Pembaruan informasi tenant via Governance Control Center', 300),
+      });
+
+      await commitFirestoreWrites(deps.firestoreBase, admin.idToken, [tenantWrite, auditWrite]);
+
+      res.json({
+        ok: true,
+        tenant: {
+          ...existing,
+          ...patch,
+          id: tenantId,
+          tenantId,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memperbarui data tenant.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 6. POST /api/governance/tenants/status (AKTIFKAN / NONAKTIFKAN Tenant)
+  // ---------------------------------------------------------------------------
+  router.post('/tenants/status', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      const body = req.body as {
+        tenantId?: string;
+        action?: 'activate' | 'deactivate';
+        reason?: string;
+      };
+
+      const tenantId = str(body.tenantId, 80);
+      const action = body.action;
+      if (!tenantId || !deps.validIdRegex.test(tenantId)) {
+        res.status(400).json({ error: 'tenantId tidak valid.' });
+        return;
+      }
+      if (action !== 'activate' && action !== 'deactivate') {
+        res.status(400).json({ error: 'Aksi status harus activate atau deactivate.' });
+        return;
+      }
+
+      const existing = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${tenantId}`, admin.idToken);
+      if (!existing) {
+        res.status(404).json({ error: 'Tenant tidak ditemukan.' });
+        return;
+      }
+
+      const currentStatus = String(existing.status || '');
+      if (action === 'deactivate' && tenantId === PRIMARY_PROTECTED_TENANT_ID) {
+        res.status(403).json({
+          error: 'Tenant utama platform (Tiramo Farm) dilindungi dan tidak dapat dinonaktifkan.',
+        });
+        return;
+      }
+      if (currentStatus === 'deleted' || existing.deleted === true) {
+        res.status(409).json({
+          error: 'Tenant yang sudah dihapus (soft delete) tidak dapat diubah status operasionalnya secara langsung.',
+        });
+        return;
+      }
+
+      const nextStatus = action === 'activate' ? 'active' : 'inactive';
+      if (currentStatus === nextStatus) {
+        res.json({
+          ok: true,
+          tenant: { ...existing, id: tenantId, tenantId, status: nextStatus },
+          message: `Tenant sudah berstatus ${nextStatus}.`,
+        });
+        return;
+      }
+
+      const tenantWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `tenants/${tenantId}`),
+          fields: toFields({ status: nextStatus }),
+        },
+        updateMask: { fieldPaths: ['status'] },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: true },
+      };
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        action: action === 'activate' ? 'activate_tenant' : 'deactivate_tenant',
+        module: 'tenants',
+        targetId: tenantId,
+        beforeSummary: `name=${String(existing.name || '')}; status=${currentStatus}`,
+        afterSummary: `name=${String(existing.name || '')}; status=${nextStatus}`,
+        reason: str(
+          body.reason ||
+            (action === 'activate'
+              ? 'Aktivasi tenant melalui Tata Kelola Control Center'
+              : 'Penonaktifan tenant melalui Tata Kelola Control Center'),
+          300,
+        ),
+      });
+
+      await commitFirestoreWrites(deps.firestoreBase, admin.idToken, [tenantWrite, auditWrite]);
+
+      res.json({
+        ok: true,
+        tenant: {
+          ...existing,
+          id: tenantId,
+          tenantId,
+          status: nextStatus,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal mengubah status tenant.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 7. GET /api/governance/tenants/:tenantId/dependencies (Pre-Delete Check)
+  // ---------------------------------------------------------------------------
+  router.get('/tenants/:tenantId/dependencies', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      const tenantId = str(req.params.tenantId, 80);
+      if (!tenantId || !deps.validIdRegex.test(tenantId)) {
+        res.status(400).json({ error: 'tenantId tidak valid.' });
+        return;
+      }
+
+      const tenant = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${tenantId}`, admin.idToken);
+      if (!tenant) {
+        res.status(404).json({ error: 'Tenant tidak ditemukan.' });
+        return;
+      }
+
+      const memberships = await runFirestoreQuery(
+        deps.firestoreBase,
+        'tenant_memberships',
+        [{ field: 'tenantId', op: 'EQUAL', value: tenantId }],
+        admin.idToken,
+        200,
+      );
+      const activeMembersCount = memberships.filter((m) => m.status === 'active').length;
+      const totalMembersCount = memberships.length;
+      const isProtected = tenantId === PRIMARY_PROTECTED_TENANT_ID;
+      const status = String(tenant.status || '');
+      const alreadyDeleted = status === 'deleted' || tenant.deleted === true;
+
+      const blockingReasons: string[] = [];
+      if (isProtected) {
+        blockingReasons.push('Tenant utama platform (Tiramo Farm) dilindungi secara permanen dan tidak boleh dihapus.');
+      }
+      if (alreadyDeleted) {
+        blockingReasons.push('Tenant ini sudah berada dalam status dihapus (soft delete).');
+      }
+      if (status === 'active' || status === 'trial') {
+        blockingReasons.push(
+          'Tenant masih berstatus Aktif / Trial. Nonaktifkan tenant terlebih dahulu sebelum melakukan penghapusan (soft delete).',
+        );
+      }
+
+      res.json({
+        tenantId,
+        tenantName: String(tenant.name || tenantId),
+        status,
+        isProtected,
+        alreadyDeleted,
+        activeMembersCount,
+        totalMembersCount,
+        canDelete: blockingReasons.length === 0,
+        blockingReasons,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memeriksa dependensi tenant.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 8. POST /api/governance/tenants/delete (Soft Delete Tenant with Safeguards)
+  // ---------------------------------------------------------------------------
+  router.post('/tenants/delete', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      const body = req.body as {
+        tenantId?: string;
+        confirmTenantName?: string;
+        confirmPhrase?: string;
+        reason?: string;
+      };
+
+      const tenantId = str(body.tenantId, 80);
+      const confirmTenantName = str(body.confirmTenantName, 120);
+      const confirmPhrase = str(body.confirmPhrase, 40).toUpperCase();
+      const reason = str(body.reason, 300);
+
+      if (!tenantId || !deps.validIdRegex.test(tenantId)) {
+        res.status(400).json({ error: 'tenantId tidak valid.' });
+        return;
+      }
+      if (tenantId === PRIMARY_PROTECTED_TENANT_ID) {
+        res.status(403).json({ error: 'Tenant utama platform (Tiramo Farm) dilindungi dan tidak boleh dihapus.' });
+        return;
+      }
+      if (reason.length < 5) {
+        res.status(400).json({ error: 'Alasan penghapusan wajib diisi minimal 5 karakter untuk catatan audit.' });
+        return;
+      }
+      if (confirmPhrase !== 'HAPUS') {
+        res.status(400).json({ error: 'Ketik kata konfirmasi "HAPUS" untuk melanjutkan soft delete.' });
+        return;
+      }
+
+      const existing = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${tenantId}`, admin.idToken);
+      if (!existing) {
+        res.status(404).json({ error: 'Tenant tidak ditemukan.' });
+        return;
+      }
+      const tenantName = String(existing.name || tenantId);
+      if (confirmTenantName.toLowerCase() !== tenantName.trim().toLowerCase()) {
+        res.status(400).json({
+          error: `Nama konfirmasi tidak cocok. Harap ketik persis: "${tenantName}".`,
+        });
+        return;
+      }
+
+      const currentStatus = String(existing.status || '');
+      if (currentStatus === 'deleted' || existing.deleted === true) {
+        res.status(409).json({ error: 'Tenant ini sudah dalam status dihapus.' });
+        return;
+      }
+      if (currentStatus === 'active' || currentStatus === 'trial') {
+        res.status(409).json({
+          error:
+            'Penghapusan diblokir: Tenant masih aktif/trial. Harap NONAKTIFKAN tenant terlebih dahulu sebelum melakukan soft delete.',
+        });
+        return;
+      }
+
+      const deletedAt = new Date().toISOString();
+      const writes: FirestoreWrite[] = [
+        {
+          update: {
+            name: dbDocPath(deps, `tenants/${tenantId}`),
+            fields: toFields({
+              status: 'deleted',
+              deleted: true,
+              deletedAt,
+              deletedBy: admin.uid,
+              deletionReason: reason,
+            }),
+          },
+          updateMask: { fieldPaths: ['status', 'deleted', 'deletedAt', 'deletedBy', 'deletionReason'] },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+          currentDocument: { exists: true },
+        },
+      ];
+
+      // Suspend active memberships for this tenant so revoked users immediately lose membership status
+      const memberships = await runFirestoreQuery(
+        deps.firestoreBase,
+        'tenant_memberships',
+        [{ field: 'tenantId', op: 'EQUAL', value: tenantId }],
+        admin.idToken,
+        200,
+      );
+      let suspendedCount = 0;
+      for (const m of memberships) {
+        const memId = str(m.membershipId || m.id, 200);
+        if (!memId || !deps.validIdRegex.test(memId)) continue;
+        if (m.status !== 'suspended') {
+          suspendedCount += 1;
+          writes.push({
+            update: {
+              name: dbDocPath(deps, `tenant_memberships/${memId}`),
+              fields: toFields({ status: 'suspended' }),
+            },
+            updateMask: { fieldPaths: ['status'] },
+            updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+            currentDocument: { exists: true },
+          });
+        }
+      }
+
+      // Mark owner lock as deleted while keeping the 1-account-1-tenant history intact
+      const ownerUid = str(existing.ownerUid, 128);
+      if (ownerUid && deps.validIdRegex.test(ownerUid)) {
+        const ownerLock = await fetchFirestoreDoc(
+          deps.firestoreBase,
+          `tenant_owner_locks/${ownerUid}`,
+          admin.idToken,
+        );
+        if (ownerLock) {
+          writes.push({
+            update: {
+              name: dbDocPath(deps, `tenant_owner_locks/${ownerUid}`),
+              fields: toFields({ status: 'deleted' }),
+            },
+            updateMask: { fieldPaths: ['status'] },
+            updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+            currentDocument: { exists: true },
+          });
+        }
+      }
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        action: 'soft_delete_tenant',
+        module: 'tenants',
+        targetId: tenantId,
+        beforeSummary: `name=${tenantName}; status=${currentStatus}; activeMembers=${suspendedCount}`,
+        afterSummary: `status=deleted; deleted=true; suspendedMembers=${suspendedCount}`,
+        reason,
+      });
+      writes.push(auditWrite);
+
+      await commitFirestoreWrites(deps.firestoreBase, admin.idToken, writes);
+
+      res.json({
+        ok: true,
+        tenant: {
+          ...existing,
+          id: tenantId,
+          tenantId,
+          status: 'deleted',
+          deleted: true,
+          deletedAt,
+          deletedBy: admin.uid,
+          deletionReason: reason,
+        },
+        suspendedMemberships: suspendedCount,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menghapus tenant (soft delete).' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9. POST /api/governance/platform-users/create
+  // ---------------------------------------------------------------------------
+  router.post('/platform-users/create', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      if (admin.role !== 'founder') {
+        res.status(403).json({ error: 'Hanya Founder yang dapat mendaftarkan staf platform baru.' });
+        return;
+      }
+
+      const body = req.body as {
+        uid?: string;
+        email?: string;
+        displayName?: string;
+        platformRole?: 'platform_admin' | 'support_admin' | 'none';
+      };
+
+      const uid = str(body.uid, 128);
+      const email = str(body.email, 200).toLowerCase();
+      const displayName = str(body.displayName || email.split('@')[0], 120);
+      const platformRole = str(body.platformRole || 'support_admin', 40);
+
+      if (!uid || !deps.validIdRegex.test(uid)) {
+        res.status(400).json({ error: 'Firebase UID tidak valid (hanya huruf, angka, _ atau -).' });
+        return;
+      }
+      if (!email || !email.includes('@')) {
+        res.status(400).json({ error: 'Format email pengguna platform tidak valid.' });
+        return;
+      }
+      if (!['platform_admin', 'support_admin', 'none'].includes(platformRole)) {
+        res.status(400).json({ error: 'Peran staf baru harus platform_admin, support_admin, atau none.' });
+        return;
+      }
+
+      const existing = await fetchFirestoreDoc(deps.firestoreBase, `platform_users/${uid}`, admin.idToken);
+      if (existing) {
+        res.status(409).json({ error: 'Pengguna dengan Firebase UID tersebut sudah terdaftar.' });
+        return;
+      }
+
+      const userWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `platform_users/${uid}`),
+          fields: toFields({
+            uid,
+            email,
+            displayName,
+            platformRole,
+            active: true,
+            mfaEnabled: false,
+            deleted: false,
+          }),
+        },
+        updateTransforms: [
+          { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+          { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+        ],
+        currentDocument: { exists: false },
+      };
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        action: 'create_platform_staff',
+        module: 'platform_users',
+        targetId: uid,
+        beforeSummary: 'none',
+        afterSummary: `${email} (${displayName}) role=${platformRole} active=true`,
+        reason: 'Penambahan staf platform melalui Control Center',
+      });
+
+      await commitFirestoreWrites(deps.firestoreBase, admin.idToken, [userWrite, auditWrite]);
+
+      res.status(201).json({
+        ok: true,
+        user: {
+          uid,
+          email,
+          displayName,
+          platformRole,
+          active: true,
+          mfaEnabled: false,
+          deleted: false,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menambahkan staf platform.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 10. POST /api/governance/platform-users/update (EDIT Platform User)
+  // ---------------------------------------------------------------------------
+  router.post('/platform-users/update', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      const body = req.body as {
+        uid?: string;
+        displayName?: string;
+        platformRole?: 'founder' | 'platform_admin' | 'support_admin' | 'none';
+        mfaEnabled?: boolean;
+        reason?: string;
+      };
+
+      const uid = str(body.uid, 128);
+      if (!uid || !deps.validIdRegex.test(uid)) {
+        res.status(400).json({ error: 'UID pengguna tidak valid.' });
+        return;
+      }
+
+      const existing = await fetchFirestoreDoc(deps.firestoreBase, `platform_users/${uid}`, admin.idToken);
+      if (!existing) {
+        res.status(404).json({ error: 'Pengguna platform tidak ditemukan.' });
+        return;
+      }
+
+      const existingEmail = String(existing.email || '');
+      const existingRole = String(existing.platformRole || 'none');
+      const displayName = str(body.displayName ?? existing.displayName, 120);
+      const platformRole = str(body.platformRole ?? existingRole, 40);
+      const mfaEnabled = typeof body.mfaEnabled === 'boolean' ? body.mfaEnabled : Boolean(existing.mfaEnabled);
+
+      if (displayName.length < 1) {
+        res.status(400).json({ error: 'Nama tampilan tidak boleh kosong.' });
+        return;
+      }
+      if (!VALID_PLATFORM_ROLES.has(platformRole)) {
+        res.status(400).json({ error: 'Peran platform tidak valid.' });
+        return;
+      }
+
+      // Allow self profile update ONLY for displayName & mfaEnabled (never role)
+      if (uid === admin.uid) {
+        if (platformRole !== existingRole) {
+          res.status(403).json({ error: 'Anda tidak dapat mengubah peran platform akun Anda sendiri.' });
+          return;
+        }
+        const selfPatch = { displayName, mfaEnabled };
+        const userWrite: FirestoreWrite = {
+          update: {
+            name: dbDocPath(deps, `platform_users/${uid}`),
+            fields: toFields(selfPatch),
+          },
+          updateMask: { fieldPaths: ['displayName', 'mfaEnabled'] },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+          currentDocument: { exists: true },
+        };
+        const { write: auditWrite } = buildAuditWrite(deps, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          action: 'update_platform_user',
+          module: 'platform_users',
+          targetId: uid,
+          beforeSummary: `name=${String(existing.displayName || '')}; mfa=${Boolean(existing.mfaEnabled)}`,
+          afterSummary: `name=${displayName}; mfa=${mfaEnabled}`,
+          reason: str(body.reason || 'Pembaruan profil staf platform', 300),
+        });
+        await commitFirestoreWrites(deps.firestoreBase, admin.idToken, [userWrite, auditWrite]);
+        res.json({ ok: true, user: { ...existing, ...selfPatch, uid } });
+        return;
+      }
+
+      const perm = canManagePlatformTarget(
+        admin.role,
+        admin.email,
+        admin.uid,
+        { uid, email: existingEmail, platformRole: existingRole },
+        platformRole,
+      );
+      if (!perm.allowed) {
+        res.status(403).json({ error: perm.reason });
+        return;
+      }
+
+      // Only Primary Founder may promote to founder
+      if (platformRole === 'founder' && !admin.isPrimaryFounder) {
+        res.status(403).json({ error: 'Hanya Founder Utama yang dapat menetapkan peran Founder.' });
+        return;
+      }
+
+      // If demoting a founder, ensure at least one active founder remains
+      if (existingRole === 'founder' && platformRole !== 'founder') {
+        const allUsers = await fetchFirestoreCollection(deps.firestoreBase, 'platform_users', admin.idToken, 200);
+        const otherActiveFounders = allUsers.filter(
+          (u) =>
+            String(u.uid || u.id) !== uid &&
+            u.platformRole === 'founder' &&
+            u.active === true &&
+            u.deleted !== true,
+        );
+        if (otherActiveFounders.length === 0) {
+          res.status(403).json({
+            error: 'Tidak dapat menurunkan peran Founder terakhir yang aktif. Sistem harus memiliki minimal satu Founder aktif.',
+          });
+          return;
+        }
+      }
+
+      const patch = { displayName, platformRole, mfaEnabled };
+      const userWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `platform_users/${uid}`),
+          fields: toFields(patch),
+        },
+        updateMask: { fieldPaths: Object.keys(patch) },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: true },
+      };
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        action: 'update_platform_user',
+        module: 'platform_users',
+        targetId: uid,
+        beforeSummary: `email=${existingEmail}; name=${String(existing.displayName || '')}; role=${existingRole}; mfa=${Boolean(existing.mfaEnabled)}`,
+        afterSummary: `email=${existingEmail}; name=${displayName}; role=${platformRole}; mfa=${mfaEnabled}`,
+        reason: str(body.reason || 'Pembaruan data pengguna platform via Control Center', 300),
+      });
+
+      await commitFirestoreWrites(deps.firestoreBase, admin.idToken, [userWrite, auditWrite]);
+
+      res.json({
+        ok: true,
+        user: {
+          ...existing,
+          ...patch,
+          uid,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memperbarui pengguna platform.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 11. POST /api/governance/platform-users/status (AKTIFKAN / NONAKTIFKAN)
+  // ---------------------------------------------------------------------------
+  router.post('/platform-users/status', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      const body = req.body as {
+        uid?: string;
+        action?: 'activate' | 'deactivate';
+        reason?: string;
+      };
+
+      const uid = str(body.uid, 128);
+      const action = body.action;
+      if (!uid || !deps.validIdRegex.test(uid)) {
+        res.status(400).json({ error: 'UID pengguna tidak valid.' });
+        return;
+      }
+      if (action !== 'activate' && action !== 'deactivate') {
+        res.status(400).json({ error: 'Aksi status harus activate atau deactivate.' });
+        return;
+      }
+
+      const existing = await fetchFirestoreDoc(deps.firestoreBase, `platform_users/${uid}`, admin.idToken);
+      if (!existing) {
+        res.status(404).json({ error: 'Pengguna platform tidak ditemukan.' });
+        return;
+      }
+
+      const existingEmail = String(existing.email || '');
+      const existingRole = String(existing.platformRole || 'none');
+
+      const perm = canManagePlatformTarget(admin.role, admin.email, admin.uid, {
+        uid,
+        email: existingEmail,
+        platformRole: existingRole,
+      });
+      if (!perm.allowed) {
+        res.status(403).json({ error: perm.reason });
+        return;
+      }
+
+      if (existing.deleted === true) {
+        res.status(409).json({
+          error: 'Pengguna ini telah dihapus (soft delete). Riwayat dipertahankan untuk audit.',
+        });
+        return;
+      }
+
+      const nextActive = action === 'activate';
+      if (!nextActive && existingRole === 'founder') {
+        const allUsers = await fetchFirestoreCollection(deps.firestoreBase, 'platform_users', admin.idToken, 200);
+        const otherActiveFounders = allUsers.filter(
+          (u) =>
+            String(u.uid || u.id) !== uid &&
+            u.platformRole === 'founder' &&
+            u.active === true &&
+            u.deleted !== true,
+        );
+        if (otherActiveFounders.length === 0) {
+          res.status(403).json({
+            error: 'Tidak dapat menonaktifkan Founder terakhir yang aktif.',
+          });
+          return;
+        }
+      }
+
+      const userWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `platform_users/${uid}`),
+          fields: toFields({ active: nextActive }),
+        },
+        updateMask: { fieldPaths: ['active'] },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: true },
+      };
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        action: nextActive ? 'activate_platform_user' : 'deactivate_platform_user',
+        module: 'platform_users',
+        targetId: uid,
+        beforeSummary: `email=${existingEmail}; role=${existingRole}; active=${Boolean(existing.active)}`,
+        afterSummary: `email=${existingEmail}; role=${existingRole}; active=${nextActive}`,
+        reason: str(
+          body.reason ||
+            (nextActive
+              ? 'Aktivasi akun pengguna platform'
+              : 'Penonaktifan akun pengguna platform — akses segera dicabut'),
+          300,
+        ),
+      });
+
+      await commitFirestoreWrites(deps.firestoreBase, admin.idToken, [userWrite, auditWrite]);
+
+      res.json({
+        ok: true,
+        user: {
+          ...existing,
+          uid,
+          active: nextActive,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal mengubah status pengguna platform.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 12. POST /api/governance/platform-users/delete (Soft Delete Platform User)
+  // ---------------------------------------------------------------------------
+  router.post('/platform-users/delete', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      const body = req.body as {
+        uid?: string;
+        reason?: string;
+      };
+
+      const uid = str(body.uid, 128);
+      const reason = str(body.reason, 300);
+      if (!uid || !deps.validIdRegex.test(uid)) {
+        res.status(400).json({ error: 'UID pengguna tidak valid.' });
+        return;
+      }
+      if (reason.length < 3) {
+        res.status(400).json({ error: 'Alasan penghapusan wajib diisi minimal 3 karakter untuk jejak audit.' });
+        return;
+      }
+
+      const existing = await fetchFirestoreDoc(deps.firestoreBase, `platform_users/${uid}`, admin.idToken);
+      if (!existing) {
+        res.status(404).json({ error: 'Pengguna platform tidak ditemukan.' });
+        return;
+      }
+
+      const existingEmail = String(existing.email || '');
+      const existingRole = String(existing.platformRole || 'none');
+
+      if (existingRole === 'founder') {
+        res.status(403).json({
+          error: 'Akun dengan peran Founder / Super Admin Utama tidak boleh dihapus. Lindungi akses utama sistem.',
+        });
+        return;
+      }
+
+      const perm = canManagePlatformTarget(admin.role, admin.email, admin.uid, {
+        uid,
+        email: existingEmail,
+        platformRole: existingRole,
+      });
+      if (!perm.allowed) {
+        res.status(403).json({ error: perm.reason });
+        return;
+      }
+
+      if (existing.deleted === true) {
+        res.status(409).json({ error: 'Pengguna ini sudah berstatus dihapus (soft delete).' });
+        return;
+      }
+
+      const deletedAt = new Date().toISOString();
+      const patch = {
+        active: false,
+        deleted: true,
+        deletedAt,
+        deletedBy: admin.uid,
+        platformRole: 'none',
+      };
+
+      const userWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `platform_users/${uid}`),
+          fields: toFields(patch),
+        },
+        updateMask: { fieldPaths: Object.keys(patch) },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: true },
+      };
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        action: 'soft_delete_platform_user',
+        module: 'platform_users',
+        targetId: uid,
+        beforeSummary: `email=${existingEmail}; role=${existingRole}; active=${Boolean(existing.active)}`,
+        afterSummary: `email=${existingEmail}; role=none; active=false; deleted=true`,
+        reason,
+      });
+
+      await commitFirestoreWrites(deps.firestoreBase, admin.idToken, [userWrite, auditWrite]);
+
+      res.json({
+        ok: true,
+        user: {
+          ...existing,
+          ...patch,
+          uid,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menghapus pengguna platform.' });
+    }
+  });
+
+  return router;
+}

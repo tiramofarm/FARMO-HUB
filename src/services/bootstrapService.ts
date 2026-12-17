@@ -7,14 +7,14 @@ import {
   query,
   serverTimestamp,
   setDoc,
-  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { generateDocId, sanitizeId } from '../lib/formatters';
-import type { PlatformUser, SubscriptionPlan, Tenant, TenantMembership, TenantRole } from '../types/farmo';
+import { generateDocId } from '../lib/formatters';
+import type { PlatformUser, SubscriptionPlan, TenantMembership } from '../types/farmo';
+import { approveTenantRequestViaApi, registerTenantViaApi } from './governanceService';
 
 export const FOUNDER_EMAIL = 'tiramofarm@gmail.com';
 export const TIRAMO_TENANT_ID = 'tiramo_farm';
@@ -222,12 +222,28 @@ async function ensurePlatformDefaultsAndTiramoTenant(user: User) {
     await batch.commit();
   }
 
-  // 2. Ensure Tiramo Farm Tenant #1 exists
+  // 2. Ensure Tiramo Farm Tenant #1 & Founder Single-Tenant Owner Lock exist
   const tiramoRef = doc(db, 'tenants', TIRAMO_TENANT_ID);
   const tiramoSnap = await getDoc(tiramoRef);
+  const ownerLockRef = doc(db, 'tenant_owner_locks', user.uid);
+  const ownerLockSnap = await getDoc(ownerLockRef);
+
   if (!tiramoSnap.exists()) {
     const batch = writeBatch(db);
     const endIso = new Date(Date.now() + 365 * 86400_000).toISOString().slice(0, 10);
+
+    if (!ownerLockSnap.exists()) {
+      batch.set(ownerLockRef, {
+        ownerUid: user.uid,
+        ownerEmail: FOUNDER_EMAIL,
+        tenantId: TIRAMO_TENANT_ID,
+        requestId: '',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
     batch.set(tiramoRef, {
       tenantId: TIRAMO_TENANT_ID,
       name: 'Tiramo Farm',
@@ -265,6 +281,16 @@ async function ensurePlatformDefaultsAndTiramoTenant(user: User) {
     });
 
     await batch.commit();
+  } else if (!ownerLockSnap.exists()) {
+    await setDoc(ownerLockRef, {
+      ownerUid: user.uid,
+      ownerEmail: FOUNDER_EMAIL,
+      tenantId: TIRAMO_TENANT_ID,
+      requestId: '',
+      status: 'active',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   }
 
   // 3. Seed Tiramo Farm Initial Master Data & Initial 4 Investors (once via sentinel)
@@ -372,77 +398,16 @@ export async function registerTenantApplication(params: {
   businessType: string;
   planId: string;
   registrationMode: 'approval_required' | 'automatic';
-}): Promise<{ mode: 'automatic' | 'approval_required'; tenantId?: string }> {
-  const { user, companyName, email, phone, address, businessType, planId, registrationMode } = params;
-
-  if (registrationMode === 'automatic') {
-    const tenantId = `${sanitizeId(companyName)}_${Date.now().toString(36)}`;
-    const trialEnd = new Date(Date.now() + 14 * 86400_000).toISOString().slice(0, 10);
-    const batch = writeBatch(db);
-
-    const tenantPayload: Omit<Tenant, 'id'> = {
-      tenantId,
-      name: companyName.trim().slice(0, 120),
-      email: email.trim().slice(0, 200),
-      phone: phone.trim().slice(0, 40),
-      address: address.trim().slice(0, 300),
-      businessType: businessType.trim().slice(0, 80),
-      status: 'trial',
-      planId,
-      billingCycle: 'monthly',
-      ownerUid: user.uid,
-      ownerEmail: user.email ?? email,
-      storageUsedMb: 0,
-      aiTokensUsed: 0,
-      memberCount: 1,
-      trialEndsAt: trialEnd,
-      subscriptionEndsAt: trialEnd,
-    };
-
-    batch.set(doc(db, 'tenants', tenantId), {
-      ...tenantPayload,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    const memId = `${tenantId}_${user.uid}`;
-    batch.set(doc(db, 'tenant_memberships', memId), {
-      membershipId: memId,
-      tenantId,
-      uid: user.uid,
-      email: user.email ?? email,
-      displayName: user.displayName || companyName,
-      role: 'tenant_super_admin' as TenantRole,
-      investorId: '',
-      status: 'active',
-      invitedBy: user.uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    await batch.commit();
-    return { mode: 'automatic', tenantId };
-  }
-
-  const reqId = generateDocId('treq');
-  try {
-    await setDoc(doc(db, 'tenant_requests', reqId), {
-      companyName: companyName.trim().slice(0, 120),
-      email: email.trim().slice(0, 200),
-      phone: phone.trim().slice(0, 40),
-      address: address.trim().slice(0, 300),
-      businessType: businessType.trim().slice(0, 80),
-      planId,
-      requesterUid: user.uid,
-      status: 'pending',
-      reviewedBy: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    return { mode: 'approval_required' };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `tenant_requests/${reqId}`);
-  }
+}): Promise<{ mode: 'automatic' | 'approval_required'; tenantId?: string; message?: string }> {
+  const { companyName, email, phone, address, businessType, planId } = params;
+  return registerTenantViaApi({
+    companyName,
+    email,
+    phone,
+    address,
+    businessType,
+    planId,
+  });
 }
 
 export async function approveTenantRequest(params: {
@@ -456,64 +421,6 @@ export async function approveTenantRequest(params: {
   requesterUid: string;
   reviewer: User;
 }) {
-  const tenantId = `${sanitizeId(params.companyName)}_${Date.now().toString(36)}`;
-  const trialEnd = new Date(Date.now() + 14 * 86400_000).toISOString().slice(0, 10);
-  const batch = writeBatch(db);
-
-  batch.update(doc(db, 'tenant_requests', params.requestId), {
-    status: 'approved',
-    reviewedBy: params.reviewer.uid,
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(doc(db, 'tenants', tenantId), {
-    tenantId,
-    name: params.companyName,
-    email: params.email,
-    phone: params.phone,
-    address: params.address,
-    businessType: params.businessType,
-    status: 'trial',
-    planId: params.planId,
-    billingCycle: 'monthly',
-    ownerUid: params.requesterUid,
-    ownerEmail: params.email,
-    storageUsedMb: 0,
-    aiTokensUsed: 0,
-    memberCount: 1,
-    trialEndsAt: trialEnd,
-    subscriptionEndsAt: trialEnd,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  const memId = `${tenantId}_${params.requesterUid}`;
-  batch.set(doc(db, 'tenant_memberships', memId), {
-    membershipId: memId,
-    tenantId,
-    uid: params.requesterUid,
-    email: params.email,
-    displayName: params.companyName,
-    role: 'tenant_super_admin',
-    investorId: '',
-    status: 'active',
-    invitedBy: params.reviewer.uid,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  await batch.commit();
-
-  await logPlatformAudit({
-    actorUid: params.reviewer.uid,
-    actorEmail: params.reviewer.email ?? '',
-    action: 'APPROVE_TENANT_REQUEST',
-    module: 'Tenant Onboarding',
-    targetId: tenantId,
-    beforeSummary: `Request ${params.requestId} pending`,
-    afterSummary: `Tenant ${params.companyName} (${tenantId}) created on trial`,
-    reason: 'Approved by Founder/Platform Admin',
-  });
-
-  return tenantId;
+  const result = await approveTenantRequestViaApi(params.requestId);
+  return result.tenantId;
 }

@@ -6,6 +6,7 @@ import {
   fetchFirestoreCollection,
   fetchFirestoreDoc,
   FirestoreWrite,
+  isTenantOperationalDoc,
   toFields,
 } from './serverFirestoreRest';
 
@@ -829,6 +830,14 @@ export function createCrudRouter(deps: CrudRouterDeps) {
     const membership = await fetchFirestoreDoc(deps.firestoreBase, `tenant_memberships/${tenantId}_${uid}`, idToken);
     if (!membership || membership.status !== 'active' || membership.tenantId !== tenantId) {
       res.status(403).json({ error: 'Akses ditolak: Anda bukan anggota aktif tenant ini.' });
+      return null;
+    }
+    const tenant = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${tenantId}`, idToken);
+    if (!isTenantOperationalDoc(tenant)) {
+      res.status(403).json({
+        code: 'TENANT_INACTIVE',
+        error: 'Akses ditolak: Tenant sedang nonaktif, ditangguhkan, atau telah dihapus.',
+      });
       return null;
     }
     const role = String(membership.role || '');

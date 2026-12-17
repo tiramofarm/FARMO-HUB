@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { collection, doc, getDoc, getDocs, limit, query, where } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, limit, onSnapshot, query, where } from 'firebase/firestore';
 import {
   Bell,
   Menu,
@@ -14,6 +14,10 @@ import {
   fetchUserMemberships,
   registerTenantApplication,
 } from './services/bootstrapService';
+import {
+  fetchRegistrationEligibility,
+  type RegistrationEligibilityResult,
+} from './services/governanceService';
 import { listTenantDocs } from './services/tenantDataService';
 import { computeFinancialSummary } from './lib/financialEngine';
 import { createDefaultPeriodFilter } from './lib/periodFilterEngine';
@@ -201,19 +205,43 @@ function AppWorkspace({
   const [backupHistory, setBackupHistory] = useState<BackupHistoryRecord[]>([]);
   const scheduledRunGuardRef = React.useRef<string>('');
 
+  const [registrationEligibility, setRegistrationEligibility] =
+    useState<RegistrationEligibilityResult | null>(null);
+
   const loadBootstrapContext = useCallback(async (u: User) => {
     setBootstrapError(null);
     setSplashPhaseLabel('Memverifikasi profil pengguna & konfigurasi SaaS...');
     const pUser = await bootstrapUserAndPlatform(u);
     setPlatformUser(pUser);
 
+    // Block deactivated or soft-deleted platform accounts immediately
+    if (pUser.active === false || pUser.deleted === true) {
+      setMemberships([]);
+      setTenantsMap({});
+      setTenantLogosMap({});
+      setPendingRequests([]);
+      setRegistrationEligibility({
+        eligible: false,
+        reason: 'Akun Anda sedang dinonaktifkan oleh administrator platform.',
+        existingTenantId: null,
+        existingTenantName: null,
+        pendingRequestId: null,
+        pendingCompanyName: null,
+      });
+      setActiveTenantId(null);
+      setViewMode('auth');
+      setBootstrapDone(true);
+      return;
+    }
+
     setSplashPhaseLabel('Memuat keanggotaan perusahaan & hak akses tenant...');
-    const [plansSnap, settingsSnap, annSnap, userMemberships, reqSnap] = await Promise.all([
+    const [plansSnap, settingsSnap, annSnap, userMemberships, reqSnap, eligibilityRes] = await Promise.all([
       getDocs(query(collection(db, 'subscription_plans'), limit(10))),
       getDoc(doc(db, 'platform_settings', 'global')),
       getDocs(query(collection(db, 'platform_announcements'), limit(10))),
       fetchUserMemberships(u.uid),
       getDocs(query(collection(db, 'tenant_requests'), where('requesterUid', '==', u.uid), limit(10))),
+      fetchRegistrationEligibility().catch(() => null),
     ]);
 
     setPlans(plansSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SubscriptionPlan, 'id'>) })));
@@ -221,6 +249,7 @@ function AppWorkspace({
     setAnnouncements(annSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformAnnouncement, 'id'>) })));
     setMemberships(userMemberships);
     setPendingRequests(reqSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantRequest, 'id'>) })));
+    setRegistrationEligibility(eligibilityRes);
 
     setSplashPhaseLabel('Menyiapkan workspace tenant Anda...');
     const tMap: Record<string, Tenant> = {};
@@ -228,11 +257,13 @@ function AppWorkspace({
     for (const m of userMemberships) {
       const tSnap = await getDoc(doc(db, 'tenants', m.tenantId));
       if (tSnap.exists()) {
-        tMap[m.tenantId] = { id: tSnap.id, ...(tSnap.data() as Omit<Tenant, 'id'>) };
-      }
-      if (m.role !== 'investor') {
-        const logoUrl = await fetchTenantLogoUrl(m.tenantId);
-        if (logoUrl) logosMap[m.tenantId] = logoUrl;
+        const tData = { id: tSnap.id, ...(tSnap.data() as Omit<Tenant, 'id'>) };
+        tMap[m.tenantId] = tData;
+        const isOperational = (tData.status === 'active' || tData.status === 'trial') && !tData.deleted;
+        if (m.role !== 'investor' && isOperational) {
+          const logoUrl = await fetchTenantLogoUrl(m.tenantId);
+          if (logoUrl) logosMap[m.tenantId] = logoUrl;
+        }
       }
     }
     setTenantsMap(tMap);
@@ -259,6 +290,7 @@ function AppWorkspace({
         setMemberships([]);
         setTenantsMap({});
         setTenantLogosMap({});
+        setRegistrationEligibility(null);
         setBootstrapDone(true);
         setBootstrapError(null);
         setViewMode('auth');
@@ -269,6 +301,73 @@ function AppWorkspace({
     });
     return unsub;
   }, [loadBootstrapContext, notify, setUser]);
+
+  // Live session security watcher: immediately revoke access if platform user is deactivated, deleted, or demoted
+  useEffect(() => {
+    if (!user || !user.emailVerified) return;
+    const unsub = onSnapshot(
+      doc(db, 'platform_users', user.uid),
+      (snap) => {
+        if (!snap.exists()) return;
+        const liveUser = snap.data() as PlatformUser;
+        setPlatformUser(liveUser);
+
+        if (liveUser.active === false || liveUser.deleted === true) {
+          setActiveTenantId(null);
+          setViewMode('auth');
+          notify(
+            'Akun Anda telah dinonaktifkan oleh administrator platform. Semua akses aktif segera dicabut.',
+            'error',
+          );
+          return;
+        }
+
+        const isStaff = ['founder', 'platform_admin', 'support_admin'].includes(liveUser.platformRole);
+        setViewMode((prev) => {
+          if (prev === 'founder_center' && !isStaff) {
+            notify('Hak akses Control Center Anda telah dicabut oleh administrator platform.', 'error');
+            return 'auth';
+          }
+          return prev;
+        });
+      },
+      () => {
+        // Ignore transient offline errors
+      },
+    );
+    return unsub;
+  }, [user, notify]);
+
+  // Live tenant operational watcher: immediately eject members if active tenant is deactivated or soft-deleted
+  useEffect(() => {
+    if (viewMode !== 'tenant_workspace' || !activeTenantId || !user) return;
+    const unsub = onSnapshot(
+      doc(db, 'tenants', activeTenantId),
+      (snap) => {
+        if (!snap.exists()) {
+          setActiveTenantId(null);
+          setViewMode('auth');
+          notify('Workspace tenant tidak ditemukan atau telah dihapus.', 'error');
+          return;
+        }
+        const liveTenant = { id: snap.id, ...(snap.data() as Omit<Tenant, 'id'>) };
+        setTenantsMap((prev) => ({ ...prev, [activeTenantId]: liveTenant }));
+        const operational = (liveTenant.status === 'active' || liveTenant.status === 'trial') && !liveTenant.deleted;
+        if (!operational) {
+          setActiveTenantId(null);
+          setViewMode('auth');
+          notify(
+            `Akses ke "${liveTenant.name}" dihentikan karena status tenant saat ini: ${liveTenant.status.toUpperCase()}.`,
+            'error',
+          );
+        }
+      },
+      () => {
+        // Ignore transient offline errors
+      },
+    );
+    return unsub;
+  }, [viewMode, activeTenantId, user, notify]);
 
   const showColdStartSplash =
     !hasCompletedInitialSplash &&
@@ -623,6 +722,7 @@ function AppWorkspace({
         <AuthOnboardingView
           authReady={authReady}
           userEmail={user?.email ?? null}
+          userUid={user?.uid ?? null}
           platformUser={platformUser}
           memberships={memberships}
           tenantsMap={tenantsMap}
@@ -630,36 +730,60 @@ function AppWorkspace({
           plans={plans}
           platformSettings={platformSettings}
           pendingRequests={pendingRequests}
+          registrationEligibility={registrationEligibility}
           onSelectTenant={(tid) => {
+            const targetTenant = tenantsMap[tid];
+            if (targetTenant && ((targetTenant.status !== 'active' && targetTenant.status !== 'trial') || targetTenant.deleted)) {
+              notify(
+                `Tenant "${targetTenant.name}" sedang berstatus ${targetTenant.status.toUpperCase()} dan tidak dapat diakses.`,
+                'error',
+              );
+              return;
+            }
             setActiveTenantId(tid);
             setViewMode('tenant_workspace');
             setActiveRoute({ main: 'dashboard' });
           }}
-          onEnterFounderCenter={() => setViewMode('founder_center')}
+          onEnterFounderCenter={() => {
+            if (!platformUser || !platformUser.active || platformUser.deleted) {
+              notify('Akun Anda tidak memiliki akses aktif ke Control Center.', 'error');
+              return;
+            }
+            setViewMode('founder_center');
+          }}
           onRegisterTenant={async (data) => {
             if (!user) return;
-            const res = await registerTenantApplication({
-              user,
-              ...data,
-              registrationMode: platformSettings?.registrationMode || 'approval_required',
-            });
-            await loadBootstrapContext(user);
-            if (res.mode === 'automatic' && res.tenantId) {
-              notify('Perusahaan berhasil diaktifkan dengan masa uji coba (Trial).');
-              setActiveTenantId(res.tenantId);
-              setViewMode('tenant_workspace');
-            } else {
-              notify('Permohonan pendaftaran perusahaan dikirim untuk persetujuan Founder.');
+            try {
+              const res = await registerTenantApplication({
+                user,
+                ...data,
+                registrationMode: platformSettings?.registrationMode || 'approval_required',
+              });
+              await loadBootstrapContext(user);
+              if (res.mode === 'automatic' && res.tenantId) {
+                notify(res.message || 'Perusahaan berhasil diaktifkan dengan masa uji coba (Trial).');
+                setActiveTenantId(res.tenantId);
+                setViewMode('tenant_workspace');
+              } else {
+                notify(res.message || 'Permohonan pendaftaran perusahaan dikirim untuk persetujuan Founder.');
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'Pendaftaran perusahaan ditolak.';
+              notify(msg, 'error');
+              throw err;
             }
           }}
           onSignOut={() => void logOut()}
           onNotify={notify}
         />
-      ) : viewMode === 'founder_center' && platformUser ? (
+      ) : viewMode === 'founder_center' && platformUser && platformUser.active && !platformUser.deleted ? (
         <FounderControlCenter
           user={user}
           platformUser={platformUser}
-          onExitToWorkspace={() => setViewMode('auth')}
+          onExitToWorkspace={() => {
+            if (user) void loadBootstrapContext(user);
+            setViewMode('auth');
+          }}
           onNotify={notify}
         />
       ) : activeTenant && activeMembership ? (

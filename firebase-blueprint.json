@@ -11,10 +11,28 @@
         "platformRole": { "type": "string", "enum": ["founder", "platform_admin", "support_admin", "none"] },
         "active": { "type": "boolean" },
         "mfaEnabled": { "type": "boolean" },
+        "deleted": { "type": "boolean" },
+        "deletedAt": { "type": "string", "maxLength": 40 },
+        "deletedBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "displayName", "platformRole", "active", "createdAt", "updatedAt"]
+    },
+    "TenantOwnerLock": {
+      "title": "TenantOwnerLock",
+      "description": "Deterministic uniqueness lock enforcing one Google UID to at most one owned tenant registration.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "tenantId": { "type": "string", "maxLength": 80 },
+        "requestId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "active", "deleted"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "ownerEmail", "tenantId", "requestId", "status", "createdAt", "updatedAt"]
     },
     "SubscriptionPlan": {
       "title": "SubscriptionPlan",
@@ -50,7 +68,7 @@
         "phone": { "type": "string", "maxLength": 40 },
         "address": { "type": "string", "maxLength": 300 },
         "businessType": { "type": "string", "maxLength": 80 },
-        "status": { "type": "string", "enum": ["pending", "trial", "active", "past_due", "suspended", "cancelled", "expired"] },
+        "status": { "type": "string", "enum": ["pending", "trial", "active", "inactive", "past_due", "suspended", "deleted", "cancelled", "expired"] },
         "planId": { "type": "string", "minLength": 2, "maxLength": 64 },
         "billingCycle": { "type": "string", "enum": ["monthly", "annual"] },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -60,6 +78,10 @@
         "memberCount": { "type": "number" },
         "trialEndsAt": { "type": "string" },
         "subscriptionEndsAt": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedAt": { "type": "string", "maxLength": 40 },
+        "deletedBy": { "type": "string", "maxLength": 128 },
+        "deletionReason": { "type": "string", "maxLength": 300 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -167,6 +189,10 @@
     "/tenant_requests/{requestId}": {
       "schema": { "$ref": "#/entities/TenantRequest" },
       "description": "Tenant onboarding applications"
+    },
+    "/tenant_owner_locks/{ownerUid}": {
+      "schema": { "$ref": "#/entities/TenantOwnerLock" },
+      "description": "Single-tenant-per-Google-account uniqueness lock"
     },
     "/platform_settings/{settingId}": {
       "schema": { "$ref": "#/entities/PlatformSetting" },

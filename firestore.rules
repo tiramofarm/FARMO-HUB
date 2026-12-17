@@ -37,12 +37,24 @@ service cloud.firestore {
       return /databases/$(database)/documents/platform_users/$(uid);
     }
 
+    function isActivePlatformAccount() {
+      return isVerifiedUser() && (
+        isBootstrappedFounder() ||
+        !exists(platformUserPath(request.auth.uid)) ||
+        (
+          get(platformUserPath(request.auth.uid)).data.active == true &&
+          (!('deleted' in get(platformUserPath(request.auth.uid)).data) || get(platformUserPath(request.auth.uid)).data.deleted != true)
+        )
+      );
+    }
+
     function isFounder() {
       return isBootstrappedFounder() || (
         isVerifiedUser() &&
         exists(platformUserPath(request.auth.uid)) &&
         get(platformUserPath(request.auth.uid)).data.platformRole == 'founder' &&
-        get(platformUserPath(request.auth.uid)).data.active == true
+        get(platformUserPath(request.auth.uid)).data.active == true &&
+        (!('deleted' in get(platformUserPath(request.auth.uid)).data) || get(platformUserPath(request.auth.uid)).data.deleted != true)
       );
     }
 
@@ -51,7 +63,8 @@ service cloud.firestore {
         isVerifiedUser() &&
         exists(platformUserPath(request.auth.uid)) &&
         get(platformUserPath(request.auth.uid)).data.platformRole == 'platform_admin' &&
-        get(platformUserPath(request.auth.uid)).data.active == true
+        get(platformUserPath(request.auth.uid)).data.active == true &&
+        (!('deleted' in get(platformUserPath(request.auth.uid)).data) || get(platformUserPath(request.auth.uid)).data.deleted != true)
       );
     }
 
@@ -59,7 +72,8 @@ service cloud.firestore {
       return isVerifiedUser() &&
         exists(platformUserPath(request.auth.uid)) &&
         get(platformUserPath(request.auth.uid)).data.platformRole == 'support_admin' &&
-        get(platformUserPath(request.auth.uid)).data.active == true;
+        get(platformUserPath(request.auth.uid)).data.active == true &&
+        (!('deleted' in get(platformUserPath(request.auth.uid)).data) || get(platformUserPath(request.auth.uid)).data.deleted != true);
     }
 
     function isPlatformStaff() {
@@ -67,17 +81,35 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // Tenant Membership & Support Grant Helpers
+    // Tenant Membership, Operational Gate & Support Grant Helpers
     // -------------------------------------------------------------------------
+    function tenantPath(tenantId) {
+      return /databases/$(database)/documents/tenants/$(tenantId);
+    }
+
+    function ownerLockPath(uid) {
+      return /databases/$(database)/documents/tenant_owner_locks/$(uid);
+    }
+
+    function isTenantOperational(tenantId) {
+      return exists(tenantPath(tenantId)) &&
+        get(tenantPath(tenantId)).data.status in ['active', 'trial'] &&
+        (!('deleted' in get(tenantPath(tenantId)).data) || get(tenantPath(tenantId)).data.deleted != true);
+    }
+
     function membershipPath(tenantId, uid) {
       return /databases/$(database)/documents/tenant_memberships/$(tenantId + '_' + uid);
     }
 
-    function hasActiveMembership(tenantId) {
-      return isVerifiedUser() &&
+    function hasMembershipRecord(tenantId) {
+      return isActivePlatformAccount() &&
         exists(membershipPath(tenantId, request.auth.uid)) &&
         get(membershipPath(tenantId, request.auth.uid)).data.status == 'active' &&
         get(membershipPath(tenantId, request.auth.uid)).data.tenantId == tenantId;
+    }
+
+    function hasActiveMembership(tenantId) {
+      return hasMembershipRecord(tenantId) && isTenantOperational(tenantId);
     }
 
     function tenantRole(tenantId) {
@@ -98,6 +130,7 @@ service cloud.firestore {
 
     function hasActiveSupportGrant(tenantId) {
       return isPlatformStaff() &&
+        isTenantOperational(tenantId) &&
         exists(supportGrantPath(tenantId, request.auth.uid)) &&
         get(supportGrantPath(tenantId, request.auth.uid)).data.active == true &&
         get(supportGrantPath(tenantId, request.auth.uid)).data.tenantId == tenantId &&
@@ -109,13 +142,28 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     function isValidPlatformUser(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'platformRole', 'active', 'mfaEnabled', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'displayName', 'platformRole', 'active', 'mfaEnabled', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'platformRole', 'active', 'mfaEnabled', 'deleted', 'deletedAt', 'deletedBy', 'createdAt', 'updatedAt']) &&
         isValidId(data.uid) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
         data.platformRole in ['founder', 'platform_admin', 'support_admin', 'none'] &&
         data.active is bool &&
         data.mfaEnabled is bool &&
+        (!('deleted' in data) || data.deleted is bool) &&
+        (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 40)) &&
+        (!('deletedBy' in data) || (data.deletedBy is string && data.deletedBy.size() <= 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTenantOwnerLock(data) {
+      return data.keys().hasAll(['ownerUid', 'ownerEmail', 'tenantId', 'requestId', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'ownerEmail', 'tenantId', 'requestId', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerUid) &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200 &&
+        data.tenantId is string && data.tenantId.size() <= 80 &&
+        data.requestId is string && data.requestId.size() <= 128 &&
+        data.status in ['pending', 'active', 'deleted'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -143,14 +191,14 @@ service cloud.firestore {
 
     function isValidTenant(data) {
       return data.keys().hasAll(['tenantId', 'name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'ownerUid', 'ownerEmail', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'trialEndsAt', 'subscriptionEndsAt', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['tenantId', 'name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'ownerUid', 'ownerEmail', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'trialEndsAt', 'subscriptionEndsAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'ownerUid', 'ownerEmail', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'trialEndsAt', 'subscriptionEndsAt', 'deleted', 'deletedAt', 'deletedBy', 'deletionReason', 'createdAt', 'updatedAt']) &&
         isValidId(data.tenantId) &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
         data.phone is string && data.phone.size() <= 40 &&
         data.address is string && data.address.size() <= 300 &&
         data.businessType is string && data.businessType.size() <= 80 &&
-        data.status in ['pending', 'trial', 'active', 'past_due', 'suspended', 'cancelled', 'expired'] &&
+        data.status in ['pending', 'trial', 'active', 'inactive', 'past_due', 'suspended', 'deleted', 'cancelled', 'expired'] &&
         isValidId(data.planId) &&
         data.billingCycle in ['monthly', 'annual'] &&
         isValidId(data.ownerUid) &&
@@ -160,6 +208,10 @@ service cloud.firestore {
         data.memberCount is number && data.memberCount >= 1 &&
         data.trialEndsAt is string && data.trialEndsAt.size() <= 40 &&
         data.subscriptionEndsAt is string && data.subscriptionEndsAt.size() <= 40 &&
+        (!('deleted' in data) || data.deleted is bool) &&
+        (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 40)) &&
+        (!('deletedBy' in data) || (data.deletedBy is string && data.deletedBy.size() <= 128)) &&
+        (!('deletionReason' in data) || (data.deletionReason is string && data.deletionReason.size() <= 300)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -352,19 +404,56 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          (uid == request.auth.uid && isBootstrappedFounder() && incoming().platformRole == 'founder') ||
+          (uid == request.auth.uid && isBootstrappedFounder() && incoming().platformRole == 'founder' && incoming().active == true) ||
           (uid == request.auth.uid && incoming().platformRole == 'none' && incoming().active == true) ||
           (isFounder() && incoming().platformRole in ['platform_admin', 'support_admin', 'none'])
         );
-      allow update: if isVerifiedUser() && isValidId(uid) && isValidPlatformUser(incoming()) &&
+      allow update: if isActivePlatformAccount() && isValidId(uid) && isValidPlatformUser(incoming()) &&
         incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          (request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'mfaEnabled', 'updatedAt'])) ||
-          (isFounder() && existing().platformRole != 'founder' && incoming().diff(existing()).affectedKeys().hasOnly(['platformRole', 'active', 'displayName', 'updatedAt']))
+          (
+            request.auth.uid == uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'mfaEnabled', 'updatedAt'])
+          ) ||
+          (
+            isFounder() &&
+            request.auth.uid != uid &&
+            existing().email != 'tiramofarm@gmail.com' &&
+            (existing().platformRole != 'founder' || isBootstrappedFounder()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'platformRole', 'active', 'mfaEnabled', 'deleted', 'deletedAt', 'deletedBy', 'updatedAt'])
+          ) ||
+          (
+            isPlatformAdmin() &&
+            request.auth.uid != uid &&
+            existing().email != 'tiramofarm@gmail.com' &&
+            existing().platformRole in ['support_admin', 'none'] &&
+            incoming().platformRole in ['support_admin', 'none'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'platformRole', 'active', 'mfaEnabled', 'deleted', 'deletedAt', 'deletedBy', 'updatedAt'])
+          )
         );
       allow delete: if false;
+    }
+
+    match /tenant_owner_locks/{ownerUid} {
+      allow get: if isActivePlatformAccount() && isValidId(ownerUid) && (request.auth.uid == ownerUid || isPlatformAdmin());
+      allow list: if isPlatformAdmin();
+      allow create: if isActivePlatformAccount() && isValidId(ownerUid) && isValidTenantOwnerLock(incoming()) &&
+        incoming().ownerUid == ownerUid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (request.auth.uid == ownerUid && incoming().status in ['pending', 'active']) ||
+          isPlatformAdmin()
+        );
+      allow update: if isPlatformAdmin() && isValidId(ownerUid) && isValidTenantOwnerLock(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['tenantId', 'requestId', 'status', 'updatedAt']);
+      allow delete: if isPlatformAdmin() && isValidId(ownerUid) && existing().status == 'pending';
     }
 
     match /subscription_plans/{planId} {
@@ -410,13 +499,15 @@ service cloud.firestore {
     }
 
     match /tenant_requests/{requestId} {
-      allow get: if isVerifiedUser() && isValidId(requestId) && (existing().requesterUid == request.auth.uid || isPlatformAdmin());
-      allow list: if isVerifiedUser() && (isPlatformAdmin() || resource.data.requesterUid == request.auth.uid);
-      allow create: if isVerifiedUser() && isValidId(requestId) && isValidTenantRequest(incoming()) &&
+      allow get: if isActivePlatformAccount() && isValidId(requestId) && (existing().requesterUid == request.auth.uid || isPlatformAdmin());
+      allow list: if isActivePlatformAccount() && (isPlatformAdmin() || resource.data.requesterUid == request.auth.uid);
+      allow create: if isActivePlatformAccount() && isValidId(requestId) && isValidTenantRequest(incoming()) &&
         incoming().requesterUid == request.auth.uid &&
         incoming().status == 'pending' &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        !exists(ownerLockPath(request.auth.uid)) &&
+        existsAfter(ownerLockPath(request.auth.uid));
       allow update: if isPlatformAdmin() && isValidId(requestId) && isValidTenantRequest(incoming()) &&
         incoming().requesterUid == existing().requesterUid &&
         incoming().createdAt == existing().createdAt &&
@@ -426,28 +517,32 @@ service cloud.firestore {
     }
 
     match /tenants/{tenantId} {
-      allow get: if isVerifiedUser() && isValidId(tenantId) && (hasActiveMembership(tenantId) || isPlatformStaff());
-      allow list: if isVerifiedUser() && (isPlatformStaff() || resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedUser() && isValidId(tenantId) && isValidTenant(incoming()) &&
+      allow get: if isActivePlatformAccount() && isValidId(tenantId) && (hasMembershipRecord(tenantId) || isPlatformStaff());
+      allow list: if isActivePlatformAccount() && (isPlatformStaff() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isActivePlatformAccount() && isValidId(tenantId) && isValidTenant(incoming()) &&
         incoming().tenantId == tenantId &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
+        existsAfter(ownerLockPath(incoming().ownerUid)) &&
+        getAfter(ownerLockPath(incoming().ownerUid)).data.tenantId == tenantId &&
         (
           isPlatformAdmin() ||
           (
             incoming().ownerUid == request.auth.uid &&
             incoming().status == 'trial' &&
+            !exists(ownerLockPath(request.auth.uid)) &&
             exists(/databases/$(database)/documents/platform_settings/global) &&
             get(/databases/$(database)/documents/platform_settings/global).data.registrationMode == 'automatic'
           )
         );
-      allow update: if isVerifiedUser() && isValidId(tenantId) && isValidTenant(incoming()) &&
+      allow update: if isActivePlatformAccount() && isValidId(tenantId) && isValidTenant(incoming()) &&
         incoming().tenantId == existing().tenantId &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
+        !(tenantId == 'tiramo_farm' && incoming().status in ['inactive', 'suspended', 'deleted']) &&
         (
-          (isPlatformAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'planId', 'billingCycle', 'trialEndsAt', 'subscriptionEndsAt', 'updatedAt'])) ||
+          (isPlatformAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'trialEndsAt', 'subscriptionEndsAt', 'deleted', 'deletedAt', 'deletedBy', 'deletionReason', 'updatedAt'])) ||
           (hasTenantRole(tenantId, ['tenant_super_admin']) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'address', 'businessType', 'planId', 'billingCycle', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'updatedAt']))
         );
       allow delete: if false;
@@ -666,15 +761,17 @@ service cloud.firestore {
     }
 
     match /tenant_memberships/{membershipId} {
-      allow get: if isVerifiedUser() && isValidId(membershipId) && (
+      allow get: if isActivePlatformAccount() && isValidId(membershipId) && (
         existing().uid == request.auth.uid ||
-        isTenantAdmin(existing().tenantId)
+        isTenantAdmin(existing().tenantId) ||
+        isPlatformAdmin()
       );
-      allow list: if isVerifiedUser() && (
+      allow list: if isActivePlatformAccount() && (
         resource.data.uid == request.auth.uid ||
-        isTenantAdmin(resource.data.tenantId)
+        isTenantAdmin(resource.data.tenantId) ||
+        isPlatformAdmin()
       );
-      allow create: if isVerifiedUser() && isValidId(membershipId) && isValidMembership(incoming()) &&
+      allow create: if isActivePlatformAccount() && isValidId(membershipId) && isValidMembership(incoming()) &&
         membershipId == incoming().tenantId + '_' + incoming().uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
@@ -684,19 +781,20 @@ service cloud.firestore {
           (
             incoming().uid == request.auth.uid &&
             incoming().role == 'tenant_super_admin' &&
-            exists(/databases/$(database)/documents/tenants/$(incoming().tenantId)) &&
-            get(/databases/$(database)/documents/tenants/$(incoming().tenantId)).data.ownerUid == request.auth.uid
+            existsAfter(tenantPath(incoming().tenantId)) &&
+            getAfter(tenantPath(incoming().tenantId)).data.ownerUid == request.auth.uid
           ) ||
           (
             incoming().uid == request.auth.uid &&
             incoming().invitedBy != '' &&
+            isTenantOperational(incoming().tenantId) &&
             exists(/databases/$(database)/documents/tenants/$(incoming().tenantId)/invitations/$(incoming().invitedBy)) &&
             get(/databases/$(database)/documents/tenants/$(incoming().tenantId)/invitations/$(incoming().invitedBy)).data.email == request.auth.token.email &&
             get(/databases/$(database)/documents/tenants/$(incoming().tenantId)/invitations/$(incoming().invitedBy)).data.role == incoming().role &&
             get(/databases/$(database)/documents/tenants/$(incoming().tenantId)/invitations/$(incoming().invitedBy)).data.status == 'pending'
           )
         );
-      allow update: if isVerifiedUser() && isValidId(membershipId) && isValidMembership(incoming()) &&
+      allow update: if isActivePlatformAccount() && isValidId(membershipId) && isValidMembership(incoming()) &&
         incoming().membershipId == existing().membershipId &&
         incoming().tenantId == existing().tenantId &&
         incoming().uid == existing().uid &&
@@ -786,7 +884,7 @@ service cloud.firestore {
     match /platform_audit_logs/{logId} {
       allow get: if isPlatformAdmin() && isValidId(logId);
       allow list: if isPlatformAdmin();
-      allow create: if isVerifiedUser() && isValidId(logId) && isValidPlatformAuditLog(incoming()) &&
+      allow create: if isActivePlatformAccount() && isValidId(logId) && isValidPlatformAuditLog(incoming()) &&
         incoming().actorUid == request.auth.uid &&
         incoming().createdAt == request.time;
       allow update, delete: if false;

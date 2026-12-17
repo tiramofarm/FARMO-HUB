@@ -12,8 +12,10 @@ export type TenantStatus =
   | 'pending'
   | 'trial'
   | 'active'
+  | 'inactive'
   | 'past_due'
   | 'suspended'
+  | 'deleted'
   | 'cancelled'
   | 'expired';
 
@@ -28,6 +30,19 @@ export interface PlatformUser {
   platformRole: PlatformRole;
   active: boolean;
   mfaEnabled: boolean;
+  deleted?: boolean;
+  deletedAt?: string;
+  deletedBy?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface TenantOwnerLock {
+  ownerUid: string;
+  ownerEmail: string;
+  tenantId: string;
+  requestId: string;
+  status: 'pending' | 'active' | 'deleted';
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -69,6 +84,10 @@ export interface Tenant {
   memberCount: number;
   trialEndsAt: string;
   subscriptionEndsAt: string;
+  deleted?: boolean;
+  deletedAt?: string;
+  deletedBy?: string;
+  deletionReason?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

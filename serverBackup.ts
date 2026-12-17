@@ -6,6 +6,7 @@ import {
   commitFirestoreWrites,
   fetchFirestoreCollectionAll,
   fetchFirestoreDoc,
+  isTenantOperationalDoc,
   toFirestoreValue,
 } from './serverFirestoreRest';
 
@@ -718,8 +719,11 @@ export function createBackupRouter(deps: BackupRouterDeps) {
       res.status(404).json({ error: 'Data perusahaan tenant tidak ditemukan.' });
       return null;
     }
-    if (['suspended', 'cancelled', 'expired'].includes(String(tenant.status))) {
-      res.status(403).json({ error: `Status tenant (${tenant.status}) tidak mengizinkan operasi backup/restore.` });
+    if (!isTenantOperationalDoc(tenant)) {
+      res.status(403).json({
+        code: 'TENANT_INACTIVE',
+        error: `Status tenant (${String(tenant.status || 'nonaktif')}) tidak mengizinkan operasi backup/restore.`,
+      });
       return null;
     }
     return { uid, idToken, role, tenant, membership };

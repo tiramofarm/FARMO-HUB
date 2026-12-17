@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { motion, useMotionValue, useSpring } from 'motion/react';
-import { AlertTriangle, ArrowRight, Building2, CheckCircle2, Copy, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Ban, Building2, CheckCircle2, Copy, Info, Lock, ShieldCheck } from 'lucide-react';
 import { FIREBASE_PROJECT_ID, getFirebaseAuthErrorDetails, signInWithGoogle } from '../firebase';
 import type { PlatformSetting, PlatformUser, SubscriptionPlan, Tenant, TenantMembership, TenantRequest } from '../types/farmo';
+import type { RegistrationEligibilityResult } from '../services/governanceService';
 import { formatIdr } from '../lib/formatters';
 import { useMotionSettings } from '../context/MotionContext';
 import { MotionButton, MotionCard } from './motion/MotionPrimitives';
@@ -16,6 +17,7 @@ import { SearchableDropdown } from './shared/SearchableDropdown';
 interface AuthOnboardingViewProps {
   authReady: boolean;
   userEmail: string | null;
+  userUid?: string | null;
   platformUser: PlatformUser | null;
   memberships: TenantMembership[];
   tenantsMap: Record<string, Tenant>;
@@ -23,6 +25,7 @@ interface AuthOnboardingViewProps {
   plans: SubscriptionPlan[];
   platformSettings: PlatformSetting | null;
   pendingRequests: TenantRequest[];
+  registrationEligibility?: RegistrationEligibilityResult | null;
   onSelectTenant: (tenantId: string) => void;
   onEnterFounderCenter: () => void;
   onRegisterTenant: (data: {
@@ -40,6 +43,7 @@ interface AuthOnboardingViewProps {
 export function AuthOnboardingView({
   authReady,
   userEmail,
+  userUid,
   platformUser,
   memberships,
   tenantsMap,
@@ -47,6 +51,7 @@ export function AuthOnboardingView({
   plans,
   platformSettings,
   pendingRequests,
+  registrationEligibility,
   onSelectTenant,
   onEnterFounderCenter,
   onRegisterTenant,
@@ -123,9 +128,75 @@ export function AuthOnboardingView({
     }
   };
 
+  const isAccountDeactivated =
+    Boolean(platformUser) && (platformUser?.active === false || platformUser?.deleted === true);
+
   const isPlatformStaff =
     platformUser &&
+    platformUser.active === true &&
+    !platformUser.deleted &&
     ['founder', 'platform_admin', 'support_admin'].includes(platformUser.platformRole);
+
+  // Determine Single Tenant Registration Policy eligibility (server-verified + client fallback)
+  const localOwnedTenant = Object.values(tenantsMap).find(
+    (t) => userUid && t.ownerUid === userUid,
+  );
+  const localPendingReq = pendingRequests.find((r) => r.status === 'pending');
+
+  const canRegisterTenant = registrationEligibility
+    ? registrationEligibility.eligible
+    : !localOwnedTenant && !localPendingReq;
+
+  const registrationBlockedReason =
+    registrationEligibility?.reason ||
+    (localOwnedTenant
+      ? `Akun Google ini sudah terdaftar sebagai Super Admin utama pada tenant "${localOwnedTenant.name}". Satu akun Google hanya boleh mendaftarkan satu tenant.`
+      : localPendingReq
+        ? `Akun Google ini sudah memiliki permohonan pendaftaran tenant "${localPendingReq.companyName}" yang sedang diproses.`
+        : null);
+
+  if (userEmail && authReady && isAccountDeactivated) {
+    return (
+      <div className="min-h-screen bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF] flex flex-col">
+        <header className="border-b border-[#E2E8E3] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17]">
+          <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-6">
+            <BrandLogo variant="lockup" size="sm" className="shrink-0" />
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+            >
+              Keluar
+            </button>
+          </div>
+        </header>
+        <main className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white dark:bg-[#0D1E17] border border-red-200 dark:border-red-900/60 rounded-2xl p-8 text-center space-y-4 shadow-sm">
+            <div className="w-12 h-12 rounded-2xl bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400 flex items-center justify-center mx-auto">
+              <Ban className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">
+              Akun Platform Dinonaktifkan
+            </h1>
+            <p className="text-sm text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
+              Akun <strong>{userEmail}</strong> saat ini berada dalam status{' '}
+              <strong>{platformUser?.deleted ? 'Dihapus (Soft Delete)' : 'Nonaktif'}</strong> oleh administrator platform FARMO HUB. Seluruh akses workspace dan Control Center telah dicabut.
+            </p>
+            <p className="text-xs text-[#6B7E72] dark:text-[#849B8D]">
+              Hubungi Founder atau Platform Administrator jika Anda memerlukan aktivasi kembali.
+            </p>
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="w-full px-4 py-2.5 text-xs font-semibold rounded-xl bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
+            >
+              Keluar dari Akun
+            </button>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   if (userEmail && authReady) {
     return (
@@ -165,14 +236,47 @@ export function AuthOnboardingView({
             <button
               type="button"
               onClick={() => {
+                if (!canRegisterTenant) {
+                  onNotify(
+                    registrationBlockedReason ||
+                      'Satu akun Google hanya boleh mendaftarkan satu tenant sebagai Super Admin utama.',
+                    'error',
+                  );
+                  return;
+                }
                 setContactEmail(userEmail);
                 setShowRegisterModal(true);
               }}
-              className="px-4 py-2.5 text-xs font-semibold rounded-lg bg-[#BB8A52] text-white hover:bg-[#A67843] transition-colors whitespace-nowrap shrink-0"
+              disabled={!canRegisterTenant}
+              title={
+                canRegisterTenant
+                  ? 'Daftarkan perusahaan baru'
+                  : registrationBlockedReason || 'Kuota pendaftaran 1 akun = 1 tenant sudah terpakai'
+              }
+              className={`px-4 py-2.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                canRegisterTenant
+                  ? 'bg-[#BB8A52] text-white hover:bg-[#A67843]'
+                  : 'bg-[#E2E8E3] dark:bg-[#1B3529] text-[#6B7E72] dark:text-[#7E9689] cursor-not-allowed'
+              }`}
             >
-              Daftarkan Perusahaan Baru
+              {canRegisterTenant ? 'Daftarkan Perusahaan Baru' : 'Kuota 1 Tenant Terpakai'}
             </button>
           </div>
+
+          {!canRegisterTenant && registrationBlockedReason && (
+            <div className="rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] px-4 py-3.5 flex items-start gap-3 text-xs text-[#4B5F54] dark:text-[#A4B9AC]">
+              <Info className="w-4 h-4 text-[#BB8A52] shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                  Kebijakan Satu Akun Google = Satu Tenant
+                </div>
+                <p>{registrationBlockedReason}</p>
+                <p className="text-[11px] text-[#6B7E72] dark:text-[#849B8D]">
+                  Anda tetap dapat diundang dan mengakses tenant perusahaan lain sesuai peran yang diberikan, namun tidak dapat mendaftarkan tenant kedua sebagai Super Admin utama.
+                </p>
+              </div>
+            </div>
+          )}
 
           {isPlatformStaff && (
             <PanelCard
@@ -202,11 +306,35 @@ export function AuthOnboardingView({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             {memberships.map((m) => {
               const t = tenantsMap[m.tenantId];
+              const tenantStatus = t?.status || 'active';
+              const isOperational = (tenantStatus === 'active' || tenantStatus === 'trial') && !t?.deleted;
+              const statusLabel =
+                tenantStatus === 'active'
+                  ? 'Aktif'
+                  : tenantStatus === 'trial'
+                    ? 'Trial'
+                    : tenantStatus === 'inactive'
+                      ? 'Nonaktif'
+                      : tenantStatus === 'deleted'
+                        ? 'Dihapus'
+                        : tenantStatus === 'suspended'
+                          ? 'Ditangguhkan'
+                          : tenantStatus;
+              const statusTone = isOperational
+                ? 'text-[#0C3B2E] dark:text-[#86C390]'
+                : tenantStatus === 'deleted'
+                  ? 'text-red-600 dark:text-red-400'
+                  : 'text-[#BB8A52]';
+
               return (
                 <MotionCard
                   key={m.id}
-                  interactive
-                  className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5 flex flex-col justify-between gap-4"
+                  interactive={isOperational}
+                  className={`bg-white dark:bg-[#0D1E17] border rounded-xl p-5 flex flex-col justify-between gap-4 ${
+                    isOperational
+                      ? 'border-[#E2E8E3] dark:border-[#1B3529]'
+                      : 'border-amber-200 dark:border-amber-900/50 opacity-85'
+                  }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-3">
@@ -220,8 +348,8 @@ export function AuthOnboardingView({
                           {t?.name || m.tenantId}
                         </h3>
                       </div>
-                      <span className="text-xs font-medium text-[#6D9773] uppercase shrink-0">
-                        {t?.status || 'active'}
+                      <span className={`text-xs font-semibold uppercase shrink-0 ${statusTone}`}>
+                        {statusLabel}
                       </span>
                     </div>
                     <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#5B6D62] dark:text-[#96AEA0]">
@@ -236,14 +364,21 @@ export function AuthOnboardingView({
                       )}
                     </div>
                   </div>
-                  <MotionButton
-                    type="button"
-                    onClick={() => onSelectTenant(m.tenantId)}
-                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
-                  >
-                    Masuk ke Dashboard
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </MotionButton>
+                  {isOperational ? (
+                    <MotionButton
+                      type="button"
+                      onClick={() => onSelectTenant(m.tenantId)}
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
+                    >
+                      Masuk ke Dashboard
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </MotionButton>
+                  ) : (
+                    <div className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium rounded-lg bg-[#F1F5F2] dark:bg-[#13261E] text-[#6B7E72] dark:text-[#8EA698] border border-[#DCE5DF] dark:border-[#234133]">
+                      <Lock className="w-3.5 h-3.5" />
+                      Akses Operasional Ditutup ({statusLabel})
+                    </div>
+                  )}
                 </MotionCard>
               );
             })}
@@ -263,16 +398,18 @@ export function AuthOnboardingView({
                       : 'Persetujuan Founder (Approval Required)'}
                   </strong>
                 </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setContactEmail(userEmail);
-                    setShowRegisterModal(true);
-                  }}
-                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240]"
-                >
-                  Daftar Perusahaan Sekarang
-                </button>
+                {canRegisterTenant && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContactEmail(userEmail);
+                      setShowRegisterModal(true);
+                    }}
+                    className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240]"
+                  >
+                    Daftar Perusahaan Sekarang
+                  </button>
+                )}
               </div>
             </PanelCard>
           )}
@@ -297,7 +434,7 @@ export function AuthOnboardingView({
             </PanelCard>
           )}
 
-          {showRegisterModal && (
+          {showRegisterModal && canRegisterTenant && (
             <PanelCard
               title="Registrasi Perusahaan / Farm Baru"
               subtitle="Formulir pengajuan tenant baru pada platform FARMO HUB"
