@@ -1,6 +1,13 @@
 import express, { NextFunction, Request, Response } from 'express';
 import crypto from 'crypto';
 import { DecodedIdToken } from 'firebase-admin/auth';
+import {
+  commitFirestoreWrites,
+  fetchFirestoreCollection,
+  fetchFirestoreDoc,
+  FirestoreWrite,
+  toFields,
+} from './serverFirestoreRest';
 
 export interface MasterDataRouterDeps {
   projectId: string;
@@ -28,117 +35,9 @@ type MasterEntitySub =
   | 'data_pelanggan'
   | 'data_vendor';
 
-function fromFirestoreValue(val: Record<string, unknown>): unknown {
-  if ('stringValue' in val) return val.stringValue;
-  if ('integerValue' in val) return Number(val.integerValue);
-  if ('doubleValue' in val) return Number(val.doubleValue);
-  if ('booleanValue' in val) return val.booleanValue;
-  if ('nullValue' in val) return null;
-  if ('timestampValue' in val) return val.timestampValue;
-  if ('arrayValue' in val) {
-    const arr = (val.arrayValue as { values?: Record<string, unknown>[] })?.values ?? [];
-    return arr.map(fromFirestoreValue);
-  }
-  if ('mapValue' in val) {
-    const fields = (val.mapValue as { fields?: Record<string, Record<string, unknown>> })?.fields ?? {};
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(fields)) {
-      out[k] = fromFirestoreValue(v);
-    }
-    return out;
-  }
-  return null;
-}
-
-function decodeDoc(doc: { name?: string; fields?: Record<string, Record<string, unknown>> }) {
-  const out: Record<string, unknown> = {};
-  if (doc.name) {
-    const parts = doc.name.split('/');
-    out.id = parts[parts.length - 1];
-  }
-  if (doc.fields) {
-    for (const [k, v] of Object.entries(doc.fields)) {
-      out[k] = fromFirestoreValue(v);
-    }
-  }
-  return out;
-}
-
-function toFirestoreValue(val: unknown): Record<string, unknown> {
-  if (val === null || val === undefined) return { nullValue: null };
-  if (typeof val === 'boolean') return { booleanValue: val };
-  if (typeof val === 'number') {
-    if (!Number.isFinite(val)) return { doubleValue: 0 };
-    if (Number.isInteger(val)) return { integerValue: String(val) };
-    return { doubleValue: val };
-  }
-  if (typeof val === 'string') return { stringValue: val };
-  if (Array.isArray(val)) {
-    return { arrayValue: { values: val.map((item) => toFirestoreValue(item)) } };
-  }
-  if (typeof val === 'object') {
-    const fields: Record<string, Record<string, unknown>> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      if (v === undefined) continue;
-      fields[k] = toFirestoreValue(v);
-    }
-    return { mapValue: { fields } };
-  }
-  return { stringValue: String(val) };
-}
-
-function toFields(obj: Record<string, unknown>): Record<string, Record<string, unknown>> {
-  const fields: Record<string, Record<string, unknown>> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v === undefined) continue;
-    fields[k] = toFirestoreValue(v);
-  }
-  return fields;
-}
-
-async function fetchDoc(firestoreBase: string, docPath: string, idToken: string) {
-  const resp = await fetch(`${firestoreBase}/${docPath}`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
-  if (resp.status === 404) return null;
-  if (!resp.ok) {
-    const txt = await resp.text();
-    throw new Error(`Firestore GET ${docPath} (${resp.status}): ${txt}`);
-  }
-  return decodeDoc((await resp.json()) as { name?: string; fields?: Record<string, Record<string, unknown>> });
-}
-
-async function fetchCollection(firestoreBase: string, colPath: string, idToken: string, pageSize = 200) {
-  const resp = await fetch(`${firestoreBase}/${colPath}?pageSize=${pageSize}`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
-  if (resp.status === 403 || resp.status === 404) return [];
-  if (!resp.ok) {
-    const txt = await resp.text();
-    throw new Error(`Firestore LIST ${colPath} (${resp.status}): ${txt}`);
-  }
-  const json = (await resp.json()) as { documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }> };
-  return (json.documents ?? []).map(decodeDoc);
-}
-
-async function commitWrites(firestoreBase: string, idToken: string, writes: Array<Record<string, unknown>>) {
-  if (writes.length === 0) return;
-  const commitUrl = firestoreBase.replace(/\/documents$/, '/documents:commit');
-  const CHUNK = 150;
-  for (let i = 0; i < writes.length; i += CHUNK) {
-    const resp = await fetch(commitUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ writes: writes.slice(i, i + CHUNK) }),
-    });
-    if (!resp.ok) {
-      const txt = await resp.text();
-      throw new Error(`Firestore commit failed (${resp.status}): ${txt}`);
-    }
-  }
+function safeNum(val: unknown, fallback = 0): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 function dbDocPath(deps: MasterDataRouterDeps, tenantId: string, subCol: string, docId: string) {
@@ -200,7 +99,7 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
     }
     const uid = req.authUser!.uid;
     const idToken = req.idToken!;
-    const membership = await fetchDoc(deps.firestoreBase, `tenant_memberships/${tenantId}_${uid}`, idToken);
+    const membership = await fetchFirestoreDoc(deps.firestoreBase, `tenant_memberships/${tenantId}_${uid}`, idToken);
     if (!membership || membership.status !== 'active' || membership.tenantId !== tenantId) {
       res.status(403).json({ error: 'Akses ditolak: Anda bukan anggota aktif tenant ini.' });
       return null;
@@ -246,7 +145,7 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
           ? body.docId
           : `${entityType.slice(0, 4)}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
-      const existing = await fetchDoc(
+      const existing = await fetchFirestoreDoc(
         deps.firestoreBase,
         `tenants/${ctx.tenantId}/${target.subCol}/${docId}`,
         ctx.idToken,
@@ -262,7 +161,7 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
           return;
         }
         // Duplicate check across same itemType
-        const peers = (await fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/master_items`, ctx.idToken, 200))
+        const peers = (await fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/master_items`, ctx.idToken, 200))
           .filter((p) => p.itemType === target.itemType && p.id !== docId);
         const dupName = peers.find((p) => String(p.name || '').trim().toLowerCase() === name.toLowerCase());
         if (dupName && entityType !== 'harga_penjualan') {
@@ -278,22 +177,23 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
         }
 
         // Preserve & append immutable history for price schemes / owners / tx_type / category
-        const metaObj = { ...(payload.metaObj as Record<string, unknown> || {}) };
+        const metaObj = { ...((payload.metaObj as Record<string, unknown>) || {}) };
         if (entityType === 'harga_penjualan') {
           const stdPrice = Number(metaObj.standardPrice || 0);
           if (!Number.isFinite(stdPrice) || stdPrice < 0) {
             res.status(400).json({ error: 'Harga standar tidak valid.' });
             return;
           }
+          metaObj.standardPrice = stdPrice;
           if (existing?.meta) {
             try {
               const prevMeta = JSON.parse(String(existing.meta)) as { standardPrice?: number; priceHistory?: unknown[] };
               const hist = Array.isArray(prevMeta.priceHistory) ? [...prevMeta.priceHistory] : [];
-              if (Number(prevMeta.standardPrice || 0) !== stdPrice) {
+              if (safeNum(prevMeta.standardPrice) !== stdPrice) {
                 hist.unshift({
                   changedAt: nowIso,
                   changedBy: ctx.email,
-                  previousPrice: Number(prevMeta.standardPrice || 0),
+                  previousPrice: safeNum(prevMeta.standardPrice),
                   newPrice: stdPrice,
                   effectiveFrom: String(metaObj.effectiveFrom || nowIso.slice(0, 10)),
                   note: 'Pembaruan harga standar (transaksi lama tetap dipertahankan).',
@@ -305,12 +205,15 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
             }
           }
         } else if (entityType === 'data_pemilik') {
-          const pct = Number(metaObj.ownershipPct || 0);
-          const cap = Number(metaObj.actualCapital || 0);
+          const pct = safeNum(metaObj.ownershipPct);
+          const cap = Math.max(0, safeNum(metaObj.actualCapital));
           if (pct < 0 || pct > 100) {
             res.status(400).json({ error: 'Persentase kepemilikan harus antara 0% dan 100%.' });
             return;
           }
+          metaObj.ownershipPct = pct;
+          metaObj.actualCapital = cap;
+          metaObj.agreedCapital = Math.max(0, safeNum(metaObj.agreedCapital));
           if (existing?.meta) {
             try {
               const prevMeta = JSON.parse(String(existing.meta)) as {
@@ -319,13 +222,13 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
                 ownershipHistory?: unknown[];
               };
               const hist = Array.isArray(prevMeta.ownershipHistory) ? [...prevMeta.ownershipHistory] : [];
-              if (Number(prevMeta.ownershipPct || 0) !== pct || Number(prevMeta.actualCapital || 0) !== cap) {
+              if (safeNum(prevMeta.ownershipPct) !== pct || safeNum(prevMeta.actualCapital) !== cap) {
                 hist.unshift({
                   changedAt: nowIso,
                   changedBy: ctx.email,
-                  previousPct: Number(prevMeta.ownershipPct || 0),
+                  previousPct: safeNum(prevMeta.ownershipPct),
                   newPct: pct,
-                  previousCapital: Number(prevMeta.actualCapital || 0),
+                  previousCapital: safeNum(prevMeta.actualCapital),
                   newCapital: cap,
                   note: 'Pembaruan kepemilikan/modal pemilik.',
                 });
@@ -354,7 +257,7 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
           res.status(400).json({ error: 'Nama wajib diisi.' });
           return;
         }
-        const peers = (await fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/${target.subCol}`, ctx.idToken, 200))
+        const peers = (await fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/${target.subCol}`, ctx.idToken, 200))
           .filter((p) => p.id !== docId);
         const dupName = peers.find((p) => String(p.name || '').trim().toLowerCase() === name.toLowerCase());
         if (dupName) {
@@ -367,44 +270,62 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
         delete sanitized.createdAt;
         delete sanitized.updatedAt;
 
-        if (entityType === 'data_pekerja' && existing) {
-          const prevDaily = Number(existing.dailyWage || 0);
-          const prevKg = Number(existing.perKgRate || 0);
-          const nextDaily = Number(sanitized.dailyWage || 0);
-          const nextKg = Number(sanitized.perKgRate || 0);
-          const prevHist = Array.isArray(existing.wageHistory) ? [...existing.wageHistory] : [];
-          if (prevDaily !== nextDaily || prevKg !== nextKg) {
-            prevHist.unshift({
-              changedAt: nowIso,
-              changedBy: ctx.email,
-              effectiveFrom: String(sanitized.effectiveFrom || nowIso.slice(0, 10)),
-              dailyWage: nextDaily,
-              perKgRate: nextKg,
-              wageSystem: String(sanitized.wageSystem || existing.wageSystem || 'daily'),
-            });
+        if (entityType === 'daftar_aset') {
+          sanitized.acquisitionCost = Math.max(0, safeNum(sanitized.acquisitionCost));
+          sanitized.usefulLifeMonths = Math.max(1, Math.round(safeNum(sanitized.usefulLifeMonths, 1)));
+          sanitized.residualValue = Math.max(0, safeNum(sanitized.residualValue));
+          sanitized.maintenanceCostTotal = Math.max(0, safeNum(sanitized.maintenanceCostTotal));
+        } else if (entityType === 'data_pekerja') {
+          const nextDaily = Math.max(0, safeNum(sanitized.dailyWage));
+          const nextKg = Math.max(0, safeNum(sanitized.perKgRate));
+          sanitized.dailyWage = nextDaily;
+          sanitized.perKgRate = nextKg;
+          if (existing) {
+            const prevDaily = safeNum(existing.dailyWage);
+            const prevKg = safeNum(existing.perKgRate);
+            const prevHist = Array.isArray(existing.wageHistory) ? [...existing.wageHistory] : [];
+            if (prevDaily !== nextDaily || prevKg !== nextKg) {
+              prevHist.unshift({
+                changedAt: nowIso,
+                changedBy: ctx.email,
+                effectiveFrom: String(sanitized.effectiveFrom || nowIso.slice(0, 10)),
+                dailyWage: nextDaily,
+                perKgRate: nextKg,
+                wageSystem: String(sanitized.wageSystem || existing.wageSystem || 'daily'),
+              });
+            }
+            sanitized.wageHistory = prevHist.slice(0, 30);
           }
-          sanitized.wageHistory = prevHist.slice(0, 30);
-        }
-
-        if (entityType === 'investor' && existing) {
-          const prevPct = Number(existing.ownershipPct || 0);
-          const prevW = Number(existing.allocationWeight || 0);
-          const prevCap = Number(existing.capitalInvested || 0);
-          const nextPct = Number(sanitized.ownershipPct || 0);
-          const nextW = Number(sanitized.allocationWeight || 0);
-          const nextCap = Number(sanitized.capitalInvested || 0);
-          const prevHist = Array.isArray(existing.parameterHistory) ? [...existing.parameterHistory] : [];
-          if (prevPct !== nextPct || prevW !== nextW || prevCap !== nextCap) {
-            prevHist.unshift({
-              changedAt: nowIso,
-              changedBy: ctx.email,
-              ownershipPct: nextPct,
-              allocationWeight: nextW,
-              capitalInvested: nextCap,
-              note: 'Pembaruan parameter investor (siklus profit sharing yang disahkan tetap memakai snapshot lama).',
-            });
+        } else if (entityType === 'investor') {
+          const nextPct = Math.max(0, Math.min(100, safeNum(sanitized.ownershipPct)));
+          const nextW = Math.max(0, safeNum(sanitized.allocationWeight, 1));
+          const nextCap = Math.max(0, safeNum(sanitized.capitalInvested));
+          sanitized.ownershipPct = nextPct;
+          sanitized.allocationWeight = nextW;
+          sanitized.capitalInvested = nextCap;
+          sanitized.agreedCapital = Math.max(0, safeNum(sanitized.agreedCapital, nextCap));
+          if (existing) {
+            const prevPct = safeNum(existing.ownershipPct);
+            const prevW = safeNum(existing.allocationWeight);
+            const prevCap = safeNum(existing.capitalInvested);
+            const prevHist = Array.isArray(existing.parameterHistory) ? [...existing.parameterHistory] : [];
+            if (prevPct !== nextPct || prevW !== nextW || prevCap !== nextCap) {
+              prevHist.unshift({
+                changedAt: nowIso,
+                changedBy: ctx.email,
+                ownershipPct: nextPct,
+                allocationWeight: nextW,
+                capitalInvested: nextCap,
+                note: 'Pembaruan parameter investor (siklus profit sharing yang disahkan tetap memakai snapshot lama).',
+              });
+            }
+            sanitized.parameterHistory = prevHist.slice(0, 30);
           }
-          sanitized.parameterHistory = prevHist.slice(0, 30);
+        } else if (entityType === 'data_pelanggan') {
+          sanitized.creditLimit = Math.max(0, safeNum(sanitized.creditLimit));
+          sanitized.paymentTermDays = Math.max(0, Math.round(safeNum(sanitized.paymentTermDays)));
+        } else if (entityType === 'data_vendor') {
+          sanitized.paymentTermDays = Math.max(0, Math.round(safeNum(sanitized.paymentTermDays)));
         }
 
         finalDoc = {
@@ -417,20 +338,26 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
 
       const auditId = `aud_md_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
       const docPath = dbDocPath(deps, ctx.tenantId, target.subCol, docId);
-      const writes: Array<Record<string, unknown>> = [
-        {
-          update: { name: docPath, fields: toFields(finalDoc) },
-          transform: {
-            document: docPath,
-            fieldTransforms: [
-              ...(!existing ? [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }] : []),
-              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-            ],
-          },
-        },
+      const auditPath = dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId);
+      const docFields = toFields(finalDoc);
+
+      const writes: FirestoreWrite[] = [
+        existing
+          ? {
+              update: { name: docPath, fields: docFields },
+              updateMask: { fieldPaths: Object.keys(docFields) },
+              updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+            }
+          : {
+              update: { name: docPath, fields: docFields },
+              updateTransforms: [
+                { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
         {
           update: {
-            name: dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId),
+            name: auditPath,
             fields: toFields({
               tenantId: ctx.tenantId,
               actorUid: ctx.uid,
@@ -443,21 +370,11 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
               reason: existing ? 'Pembaruan master data via modal' : 'Penambahan master data via modal',
             }),
           },
-          transform: {
-            document: dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId),
-            fieldTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
-          },
+          updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
         },
       ];
 
-      // Preserve original createdAt on update
-      if (existing?.createdAt) {
-        (writes[0].update as { fields: Record<string, unknown> }).fields.createdAt = {
-          timestampValue: String(existing.createdAt),
-        };
-      }
-
-      await commitWrites(deps.firestoreBase, ctx.idToken, writes);
+      await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, writes);
       res.json({ success: true, docId, entityType, subCol: target.subCol });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan master data.' });
@@ -485,35 +402,37 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
       if (!ctx) return;
 
       const target = targetSubCollection(entityType);
-      const existing = await fetchDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/${target.subCol}/${docId}`, ctx.idToken);
+      const existing = await fetchFirestoreDoc(
+        deps.firestoreBase,
+        `tenants/${ctx.tenantId}/${target.subCol}/${docId}`,
+        ctx.idToken,
+      );
       if (!existing) {
         res.status(404).json({ error: 'Master data belum tersimpan khusus di database atau sudah dihapus.' });
         return;
       }
 
       const nextActive = Boolean(active);
-      const updated: Record<string, unknown> = { ...existing };
-      delete updated.id;
-      delete updated.updatedAt;
-      if (entityType === 'investor') updated.status = nextActive ? 'active' : 'inactive';
-      else if (entityType === 'daftar_aset') updated.status = nextActive ? 'active' : 'disposed';
-      else updated.active = nextActive;
+      const statusPatch: Record<string, unknown> =
+        entityType === 'investor'
+          ? { status: nextActive ? 'active' : 'inactive' }
+          : entityType === 'daftar_aset'
+            ? { status: nextActive ? 'active' : 'disposed' }
+            : { active: nextActive };
 
       const docPath = dbDocPath(deps, ctx.tenantId, target.subCol, docId);
       const auditId = `aud_mds_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
-      const updateFields = toFields(updated);
-      if (existing.createdAt) {
-        updateFields.createdAt = { timestampValue: String(existing.createdAt) };
-      }
+      const auditPath = dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId);
 
-      await commitWrites(deps.firestoreBase, ctx.idToken, [
+      await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, [
         {
-          update: { name: docPath, fields: updateFields },
-          transform: { document: docPath, fieldTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }] },
+          update: { name: docPath, fields: toFields(statusPatch) },
+          updateMask: { fieldPaths: Object.keys(statusPatch) },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         },
         {
           update: {
-            name: dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId),
+            name: auditPath,
             fields: toFields({
               tenantId: ctx.tenantId,
               actorUid: ctx.uid,
@@ -526,10 +445,7 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
               reason: 'Perubahan status aktif/nonaktif master data',
             }),
           },
-          transform: {
-            document: dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId),
-            fieldTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
-          },
+          updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
         },
       ]);
 
@@ -559,7 +475,11 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
       if (!ctx) return;
 
       const target = targetSubCollection(entityType);
-      const existing = await fetchDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/${target.subCol}/${docId}`, ctx.idToken);
+      const existing = await fetchFirestoreDoc(
+        deps.firestoreBase,
+        `tenants/${ctx.tenantId}/${target.subCol}/${docId}`,
+        ctx.idToken,
+      );
       if (!existing) {
         res.status(404).json({ error: 'Data tidak ditemukan atau merupakan default bawaan sistem.' });
         return;
@@ -567,12 +487,12 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
 
       const refName = String(existing.name || existing.code || '').trim().toLowerCase();
       const [txs, sales, prods, payroll, pos, psCycles] = await Promise.all([
-        fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions`, ctx.idToken, 200),
-        fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/sales`, ctx.idToken, 200),
-        fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/production_records`, ctx.idToken, 200),
-        fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/attendance_payroll`, ctx.idToken, 200),
-        fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/purchase_orders`, ctx.idToken, 200),
-        fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/profit_sharing`, ctx.idToken, 100),
+        fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions`, ctx.idToken, 200),
+        fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/sales`, ctx.idToken, 200),
+        fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/production_records`, ctx.idToken, 200),
+        fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/attendance_payroll`, ctx.idToken, 200),
+        fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/purchase_orders`, ctx.idToken, 200),
+        fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/profit_sharing`, ctx.idToken, 100),
       ]);
 
       let refCount = 0;
@@ -586,13 +506,17 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
         refCount = txs.filter((t) => String(t.paymentMethod || '').trim().toLowerCase() === refName).length;
       } else if (entityType === 'investor') {
         refCount =
-          psCycles.filter((c) => Array.isArray(c.allocations) && c.allocations.some((a: Record<string, unknown>) => a.investorId === docId)).length +
+          psCycles.filter(
+            (c) => Array.isArray(c.allocations) && c.allocations.some((a: Record<string, unknown>) => a.investorId === docId),
+          ).length +
           txs.filter((t) => t.partyId === docId || String(t.partyName || '').trim().toLowerCase() === refName).length;
       } else if (entityType === 'siklus_produksi') {
         const cycCode = String(existing.code || refName).toLowerCase();
         refCount = prods.filter((p) => String(p.batchCode || '').trim().toLowerCase() === cycCode).length;
       } else if (entityType === 'data_pekerja') {
-        refCount = payroll.filter((p) => p.employeeId === docId || String(p.employeeName || '').trim().toLowerCase() === refName).length;
+        refCount = payroll.filter(
+          (p) => p.employeeId === docId || String(p.employeeName || '').trim().toLowerCase() === refName,
+        ).length;
       } else if (entityType === 'data_pelanggan') {
         refCount =
           sales.filter((s) => s.customerId === docId || String(s.customerName || '').trim().toLowerCase() === refName).length +
@@ -614,11 +538,12 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
       }
 
       const auditId = `aud_mdd_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
-      await commitWrites(deps.firestoreBase, ctx.idToken, [
+      const auditPath = dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId);
+      await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, [
         { delete: dbDocPath(deps, ctx.tenantId, target.subCol, docId) },
         {
           update: {
-            name: dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId),
+            name: auditPath,
             fields: toFields({
               tenantId: ctx.tenantId,
               actorUid: ctx.uid,
@@ -631,10 +556,7 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
               reason: 'Penghapusan master data yang belum memiliki transaksi/referensi terkait',
             }),
           },
-          transform: {
-            document: dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId),
-            fieldTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
-          },
+          updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
         },
       ]);
 
@@ -655,7 +577,11 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
       if (!ctx) return;
 
       const docId = 'ps_policy_default';
-      const existing = await fetchDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/master_items/${docId}`, ctx.idToken);
+      const existing = await fetchFirestoreDoc(
+        deps.firestoreBase,
+        `tenants/${ctx.tenantId}/master_items/${docId}`,
+        ctx.idToken,
+      );
       const nowIso = new Date().toISOString();
       let history: unknown[] = [];
       if (existing?.meta) {
@@ -686,25 +612,26 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
         meta: JSON.stringify(merged),
         active: true,
       });
-      if (existing?.createdAt) {
-        fields.createdAt = { timestampValue: String(existing.createdAt) };
-      }
 
-      const auditId = `aud_psp_${Date.now().toString(36)}`;
-      await commitWrites(deps.firestoreBase, ctx.idToken, [
-        {
-          update: { name: docPath, fields },
-          transform: {
-            document: docPath,
-            fieldTransforms: [
-              ...(!existing ? [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }] : []),
-              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-            ],
-          },
-        },
+      const auditId = `aud_psp_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+      const auditPath = dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId);
+      await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, [
+        existing
+          ? {
+              update: { name: docPath, fields },
+              updateMask: { fieldPaths: Object.keys(fields) },
+              updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+            }
+          : {
+              update: { name: docPath, fields },
+              updateTransforms: [
+                { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
         {
           update: {
-            name: dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId),
+            name: auditPath,
             fields: toFields({
               tenantId: ctx.tenantId,
               actorUid: ctx.uid,
@@ -717,10 +644,7 @@ export function createMasterDataRouter(deps: MasterDataRouterDeps) {
               reason: 'Pembaruan parameter pembagian hasil (snapshot siklus disahkan tetap terlindungi)',
             }),
           },
-          transform: {
-            document: dbDocPath(deps, ctx.tenantId, 'audit_logs', auditId),
-            fieldTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
-          },
+          updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
         },
       ]);
 

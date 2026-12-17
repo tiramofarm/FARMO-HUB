@@ -139,9 +139,14 @@ export function FarmoAiView({ tenant, role, onNotify }: Props) {
       setJustCompleted(true);
       haptic('success');
 
-      if (data.estimatedTokens && role === 'tenant_super_admin') {
+      if (
+        typeof data.estimatedTokens === 'number' &&
+        Number.isFinite(data.estimatedTokens) &&
+        data.estimatedTokens > 0 &&
+        role === 'tenant_super_admin'
+      ) {
         await updateDoc(doc(db, 'tenants', tenant.tenantId), {
-          aiTokensUsed: increment(data.estimatedTokens),
+          aiTokensUsed: increment(Math.round(data.estimatedTokens)),
           updatedAt: serverTimestamp(),
         }).catch(() => {});
       }

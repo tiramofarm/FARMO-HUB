@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowRight, ArrowUpDown, Search, X } from 'lucide-react';
-import { getTransitionForMode, MOTION_PRESETS } from '../../config/motion';
+import { ArrowRight, Search, X } from 'lucide-react';
+import { MOTION_PRESETS } from '../../config/motion';
 import { useMotionSettings } from '../../context/MotionContext';
+import { MACOS_GLASS } from '../../styles/designTokens';
+import { MACOS_TRANSITIONS } from '../../styles/motionTokens';
+import { SearchableDropdown, type SearchableDropdownOption } from '../shared/SearchableDropdown';
 
 export interface KpiBreakdownRow {
   label: string;
@@ -25,6 +28,7 @@ export interface KpiDetailRow {
 export interface KpiDrilldownData {
   id: string;
   layoutId?: string;
+  returnFocusTo?: HTMLElement | null;
   title: string;
   subtitle?: string;
   heroValue: string;
@@ -41,6 +45,12 @@ export interface KpiDrilldownData {
   onCtaClick?: () => void;
   extraActions?: React.ReactNode;
 }
+
+const SORT_OPTIONS: SearchableDropdownOption[] = [
+  { value: 'newest', label: 'Terbaru' },
+  { value: 'value_desc', label: 'Nilai Tertinggi' },
+  { value: 'value_asc', label: 'Nilai Terendah' },
+];
 
 export function KpiHeroMetric({
   heroLabel = 'Nilai Utama Periode Aktif',
@@ -174,28 +184,26 @@ export function KpiDetailTable({
         {rows.length > 0 && (
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-2 text-[#5B6D62]" />
+              <Search className="w-3.5 h-3.5 absolute left-3 top-2 text-[#5B6D62]" />
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Cari rincian..."
                 aria-label="Cari rincian sumber data"
-                className="pl-8 pr-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-xs w-44"
+                className="pl-8 pr-3 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-xs w-44 focus:outline-none focus:border-[#6D9773]"
               />
             </div>
-            <div className="inline-flex items-center gap-1 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] px-2">
-              <ArrowUpDown className="w-3 h-3 text-[#6D9773]" />
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as 'newest' | 'value_desc' | 'value_asc')}
-                aria-label="Urutkan rincian"
-                className="py-1.5 bg-transparent text-xs focus:outline-none"
-              >
-                <option value="newest">Terbaru</option>
-                <option value="value_desc">Nilai Tertinggi</option>
-                <option value="value_asc">Nilai Terendah</option>
-              </select>
-            </div>
+            <SearchableDropdown
+              size="sm"
+              value={sortBy}
+              onChange={(v) => setSortBy(v as 'newest' | 'value_desc' | 'value_asc')}
+              options={SORT_OPTIONS}
+              placeholder="Urutkan"
+              searchPlaceholder="Cari urutan..."
+              ariaLabel="Urutkan rincian"
+              className="w-40"
+              menuMinWidth={180}
+            />
           </div>
         )}
       </div>
@@ -299,8 +307,9 @@ export function KpiDrilldownModal({
   const open = Boolean(data);
 
   useEffect(() => {
-    if (!open) return;
-    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    if (!open || !data) return;
+    previousFocusRef.current =
+      data.returnFocusTo ?? (document.activeElement as HTMLElement | null);
 
     const prevCount = Number(document.body.dataset.farmoModalCount || '0');
     document.body.dataset.farmoModalCount = String(prevCount + 1);
@@ -310,7 +319,7 @@ export function KpiDrilldownModal({
 
     const focusTimer = window.setTimeout(() => {
       dialogRef.current?.focus({ preventScroll: true });
-    }, 20);
+    }, 16);
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -321,7 +330,7 @@ export function KpiDrilldownModal({
       if (e.key === 'Tab' && dialogRef.current) {
         const focusable = Array.from(
           dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            'button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
           ),
         ).filter((el) => el.offsetParent !== null);
         if (focusable.length === 0) return;
@@ -351,13 +360,20 @@ export function KpiDrilldownModal({
         window.requestAnimationFrame(() => prev.focus({ preventScroll: true }));
       }
     };
-  }, [open, onClose]);
+  }, [open, data, onClose]);
 
-  const dialogTransition = getTransitionForMode(effectiveMode, 'medium', true);
-  const backdropTransition = getTransitionForMode(effectiveMode, 'short', false);
+  const useHeroLayout = Boolean(effectiveMode === 'full' && data?.layoutId);
+  const backdropTransition =
+    effectiveMode === 'minimal' ? { duration: 0.01 } : MACOS_TRANSITIONS.backdrop;
+  const dialogTransition =
+    effectiveMode === 'minimal'
+      ? { duration: 0.01 }
+      : useHeroLayout
+        ? MACOS_TRANSITIONS.heroMorph
+        : MACOS_TRANSITIONS.modal;
 
   return (
-    <AnimatePresence>
+    <AnimatePresence initial={false}>
       {data && (
         <motion.div
           key="kpi-drilldown-backdrop"
@@ -366,7 +382,7 @@ export function KpiDrilldownModal({
           exit={MOTION_PRESETS.modalBackdrop.exit}
           transition={backdropTransition}
           onClick={onClose}
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 dark:bg-black/65 backdrop-blur-md p-0 sm:p-5"
+          className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-5 ${MACOS_GLASS.backdrop}`}
         >
           <motion.div
             ref={dialogRef}
@@ -374,29 +390,25 @@ export function KpiDrilldownModal({
             role="dialog"
             aria-modal="true"
             aria-label={data.title}
-            layoutId={effectiveMode === 'full' ? data.layoutId : undefined}
+            layoutId={useHeroLayout ? data.layoutId : undefined}
             onClick={(e) => e.stopPropagation()}
             initial={
               effectiveMode === 'minimal'
                 ? false
-                : effectiveMode === 'full' && data.layoutId
-                  ? undefined
-                  : effectiveMode === 'reduced'
-                    ? { opacity: 0 }
-                    : MOTION_PRESETS.modalDialog.initial
+                : useHeroLayout
+                  ? { opacity: 0.9 }
+                  : MOTION_PRESETS.modalDialog.initial
             }
-            animate={
-              effectiveMode === 'reduced'
-                ? { opacity: 1 }
-                : MOTION_PRESETS.modalDialog.animate
-            }
+            animate={useHeroLayout ? { opacity: 1 } : MOTION_PRESETS.modalDialog.animate}
             exit={
-              effectiveMode === 'reduced'
+              effectiveMode === 'minimal'
                 ? { opacity: 0 }
-                : MOTION_PRESETS.modalDialog.exit
+                : useHeroLayout
+                  ? { opacity: 0 }
+                  : MOTION_PRESETS.modalDialog.exit
             }
             transition={dialogTransition}
-            className="relative w-full max-w-3xl max-h-[93dvh] sm:max-h-[88vh] flex flex-col overflow-hidden bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-t-3xl sm:rounded-3xl shadow-2xl outline-none"
+            className={`relative w-full max-w-3xl max-h-[93dvh] sm:max-h-[88vh] flex flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl outline-none ${MACOS_GLASS.modalSurface}`}
           >
             {/* Pinned Header */}
             <div className="shrink-0 flex items-start justify-between gap-4 px-6 py-4 border-b border-[#EBF0EC] dark:border-[#183025] bg-white/95 dark:bg-[#0D1E17]/95">
@@ -421,7 +433,7 @@ export function KpiDrilldownModal({
             </div>
 
             {/* Internal Scroll Body */}
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain farmo-momentum-scroll p-6 space-y-5">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain farmo-momentum-scroll farmo-thin-scroll p-6 space-y-5">
               <KpiHeroMetric
                 heroLabel={data.heroLabel}
                 heroValue={data.heroValue}

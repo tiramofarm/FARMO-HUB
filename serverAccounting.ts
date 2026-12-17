@@ -1,6 +1,13 @@
 import express, { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { DecodedIdToken } from 'firebase-admin/auth';
+import {
+  commitFirestoreWrites,
+  fetchFirestoreCollection,
+  fetchFirestoreDoc,
+  FirestoreWrite,
+  toFields,
+} from './serverFirestoreRest';
 
 export interface AccountingRouterDeps {
   projectId: string;
@@ -34,122 +41,9 @@ interface InputLineItem {
   unitPrice: number;
 }
 
-function fromFirestoreValue(val: Record<string, unknown>): unknown {
-  if ('stringValue' in val) return val.stringValue;
-  if ('integerValue' in val) return Number(val.integerValue);
-  if ('doubleValue' in val) return Number(val.doubleValue);
-  if ('booleanValue' in val) return val.booleanValue;
-  if ('nullValue' in val) return null;
-  if ('timestampValue' in val) return val.timestampValue;
-  if ('arrayValue' in val) {
-    const arr = (val.arrayValue as { values?: Record<string, unknown>[] })?.values ?? [];
-    return arr.map(fromFirestoreValue);
-  }
-  if ('mapValue' in val) {
-    const fields = (val.mapValue as { fields?: Record<string, Record<string, unknown>> })?.fields ?? {};
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(fields)) {
-      out[k] = fromFirestoreValue(v);
-    }
-    return out;
-  }
-  return null;
-}
-
-function decodeDoc(doc: { name?: string; fields?: Record<string, Record<string, unknown>> }) {
-  const out: Record<string, unknown> = {};
-  if (doc.name) {
-    const parts = doc.name.split('/');
-    out.id = parts[parts.length - 1];
-  }
-  if (doc.fields) {
-    for (const [k, v] of Object.entries(doc.fields)) {
-      out[k] = fromFirestoreValue(v);
-    }
-  }
-  return out;
-}
-
-function toFirestoreValue(val: unknown): Record<string, unknown> {
-  if (val === null || val === undefined) return { nullValue: null };
-  if (typeof val === 'boolean') return { booleanValue: val };
-  if (typeof val === 'number') {
-    if (!Number.isFinite(val)) return { doubleValue: 0 };
-    if (Number.isInteger(val)) return { integerValue: String(val) };
-    return { doubleValue: val };
-  }
-  if (typeof val === 'string') return { stringValue: val };
-  if (Array.isArray(val)) {
-    return { arrayValue: { values: val.map((item) => toFirestoreValue(item)) } };
-  }
-  if (typeof val === 'object') {
-    const fields: Record<string, Record<string, unknown>> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      if (v === undefined) continue;
-      fields[k] = toFirestoreValue(v);
-    }
-    return { mapValue: { fields } };
-  }
-  return { stringValue: String(val) };
-}
-
-async function fetchDoc(firestoreBase: string, docPath: string, idToken: string) {
-  const resp = await fetch(`${firestoreBase}/${docPath}`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
-  if (resp.status === 404) return null;
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(`Firestore GET ${docPath} (${resp.status}): ${text}`);
-  }
-  return decodeDoc((await resp.json()) as { name?: string; fields?: Record<string, Record<string, unknown>> });
-}
-
-async function fetchCollection(firestoreBase: string, colPath: string, idToken: string, pageSize = 200) {
-  const resp = await fetch(`${firestoreBase}/${colPath}?pageSize=${pageSize}`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
-  if (resp.status === 403 || resp.status === 404) return [];
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(`Firestore LIST ${colPath} (${resp.status}): ${text}`);
-  }
-  const json = (await resp.json()) as { documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }> };
-  return (json.documents ?? []).map(decodeDoc);
-}
-
-async function commitWrites(firestoreBase: string, idToken: string, writes: Array<Record<string, unknown>>) {
-  if (writes.length === 0) return;
-  const commitUrl = firestoreBase.replace(/\/documents$/, '/documents:commit');
-  const CHUNK = 150;
-  for (let i = 0; i < writes.length; i += CHUNK) {
-    const resp = await fetch(commitUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ writes: writes.slice(i, i + CHUNK) }),
-    });
-    if (!resp.ok) {
-      const txt = await resp.text();
-      throw new Error(`Firestore commit failed (${resp.status}): ${txt}`);
-    }
-  }
-}
-
 function dbDocPath(deps: AccountingRouterDeps, tenantId: string, subCol: string, docId: string) {
   const dbId = deps.firestoreBase.split('/databases/')[1].split('/documents')[0];
   return `projects/${deps.projectId}/databases/${dbId}/documents/tenants/${tenantId}/${subCol}/${docId}`;
-}
-
-function toFields(obj: Record<string, unknown>): Record<string, Record<string, unknown>> {
-  const fields: Record<string, Record<string, unknown>> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v === undefined) continue;
-    fields[k] = toFirestoreValue(v);
-  }
-  return fields;
 }
 
 function roundMoney(n: number): number {
@@ -247,7 +141,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
     }
     const uid = req.authUser!.uid;
     const idToken = req.idToken!;
-    const membership = await fetchDoc(deps.firestoreBase, `tenant_memberships/${tenantId}_${uid}`, idToken);
+    const membership = await fetchFirestoreDoc(deps.firestoreBase, `tenant_memberships/${tenantId}_${uid}`, idToken);
     if (!membership || membership.status !== 'active' || membership.tenantId !== tenantId) {
       res.status(403).json({ error: 'Akses ditolak: Anda bukan anggota aktif tenant ini.' });
       return null;
@@ -332,7 +226,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
       }
 
       // Check financial period lock
-      const periods = await fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/financial_periods`, ctx.idToken, 100);
+      const periods = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/financial_periods`, ctx.idToken, 100);
       const locked = periods.find(
         (p) => p.status === 'locked' && dateStr >= String(p.startDate || '') && dateStr <= String(p.endDate || ''),
       );
@@ -406,7 +300,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
           ? body.idempotencyKey
           : `idem_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
 
-      const existingTxs = await fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions`, ctx.idToken, 200);
+      const existingTxs = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions`, ctx.idToken, 200);
       const duplicate = existingTxs.find((t) => t.idempotencyKey === idempotencyKey && t.id !== body.draftTxId);
       if (duplicate) {
         res.json({
@@ -436,7 +330,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         `${txNumber} · ${category} (${computedItems.map((i) => `${i.productName} ${i.quantity} ${i.unit}`).join(', ')})`;
 
       // Check approval threshold from accounting_config if configured
-      const masterItems = await fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/master_items`, ctx.idToken, 100);
+      const masterItems = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/master_items`, ctx.idToken, 100);
       const accCfgDoc = masterItems.find((m) => m.itemType === 'accounting_config' && m.active);
       let requireApprovalAbove = 0;
       if (accCfgDoc?.meta) {
@@ -509,9 +403,9 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         linkedJournalId: finalStatus === 'posted' ? journalId : '',
       };
 
-      const writes: Array<Record<string, unknown>> = [];
+      const writes: FirestoreWrite[] = [];
       const existingDraft = body.draftTxId
-        ? await fetchDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions/${txId}`, ctx.idToken)
+        ? await fetchFirestoreDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions/${txId}`, ctx.idToken)
         : null;
 
       if (existingDraft) {
@@ -622,7 +516,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
       });
 
-      await commitWrites(deps.firestoreBase, ctx.idToken, writes);
+      await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, writes);
       res.json({
         ok: true,
         transactionId: txId,
@@ -663,7 +557,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         return;
       }
 
-      const tx = await fetchDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions/${txId}`, ctx.idToken);
+      const tx = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions/${txId}`, ctx.idToken);
       if (!tx || tx.status !== 'posted') {
         res.status(404).json({ error: 'Transaksi posted tidak ditemukan.' });
         return;
@@ -712,7 +606,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
       const jrnId = `jrn_pay_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 4)}`;
       const auditId = `taudit_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
 
-      await commitWrites(deps.firestoreBase, ctx.idToken, [
+      await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, [
         {
           update: {
             name: dbDocPath(deps, ctx.tenantId, 'transactions', txId),
@@ -784,7 +678,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
         return;
       }
 
-      const tx = await fetchDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions/${txId}`, ctx.idToken);
+      const tx = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions/${txId}`, ctx.idToken);
       if (!tx) {
         res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
         return;
@@ -799,7 +693,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
       const revJrnId = `jrn_rev_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 4)}`;
       const auditId = `taudit_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
 
-      await commitWrites(deps.firestoreBase, ctx.idToken, [
+      await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, [
         {
           update: {
             name: dbDocPath(deps, ctx.tenantId, 'transactions', txId),
@@ -865,7 +759,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
       const ctx = await verifyTenantMember(req, res, tenantId, ['tenant_super_admin', 'admin', 'finance']);
       if (!ctx) return;
 
-      const txs = await fetchCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions`, ctx.idToken, 500);
+      const txs = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${ctx.tenantId}/transactions`, ctx.idToken, 500);
       const toMigrate: Array<{ id: string; patch: Record<string, unknown> }> = [];
       let alreadyStructured = 0;
 
@@ -920,7 +814,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
       }
 
       if (!dryRun && toMigrate.length > 0) {
-        const writes: Array<Record<string, unknown>> = toMigrate.map(({ id, patch }) => ({
+        const writes: FirestoreWrite[] = toMigrate.map(({ id, patch }) => ({
           update: {
             name: dbDocPath(deps, ctx.tenantId, 'transactions', id),
             fields: toFields(patch),
@@ -948,7 +842,7 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
           updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
         });
 
-        await commitWrites(deps.firestoreBase, ctx.idToken, writes);
+        await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, writes);
       }
 
       res.json({

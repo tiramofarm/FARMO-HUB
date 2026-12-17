@@ -41,6 +41,7 @@ import { STANDARD_TOAST_MESSAGES, useToast } from '../../context/ToastContext';
 import { deleteCrudRecord, saveCrudRecord } from '../../services/crudService';
 import { createTenantDoc, updateTenantDoc } from '../../services/tenantDataService';
 import type { CrudFieldRule } from '../../services/validationService';
+import { SearchableDropdown } from '../shared/SearchableDropdown';
 import type {
   AccountingSettingsConfig,
   AssetRecord,
@@ -1532,16 +1533,20 @@ export function TransactionsAccountingView({
           title="Buku Besar (General Ledger)"
           subtitle="Mutasi Debit, Kredit, dan Saldo Berjalan per Akun COA"
           action={
-            <select
-              value={ledgerAccountFilter}
-              onChange={(e) => setLedgerAccountFilter(e.target.value)}
-              className="px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-xs"
-            >
-              <option value="all">Semua Akun ({ledgerAccounts.length})</option>
-              {ledgerAccounts.map((acc) => (
-                <option key={acc} value={acc}>{acc}</option>
-              ))}
-            </select>
+            <div className="w-60">
+              <SearchableDropdown
+                size="sm"
+                value={ledgerAccountFilter}
+                onChange={(val) => setLedgerAccountFilter(val)}
+                options={[
+                  { value: 'all', label: `Semua Akun (${ledgerAccounts.length})` },
+                  ...ledgerAccounts.map((acc) => ({ value: acc, label: acc })),
+                ]}
+                placeholder="Pilih akun COA..."
+                searchPlaceholder="Cari akun COA..."
+                ariaLabel="Filter akun buku besar"
+              />
+            </div>
           }
         >
           {ledgerLines.length === 0 ? (
@@ -2286,21 +2291,33 @@ export function TransactionsAccountingView({
               />
             </div>
             <div className="grid grid-cols-2 gap-2">
-              <select value={settleAcc} onChange={(e) => setSettleAcc(e.target.value)} className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                {accountingConfig.cashAccounts.map((acc) => (
-                  <option key={acc} value={acc}>{acc}</option>
-                ))}
-              </select>
-              <select value={settleMethod} onChange={(e) => setSettleMethod(e.target.value)} className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                {paymentMethods.map((pm) => (
-                  <option key={pm.code} value={pm.name}>{pm.name}</option>
-                ))}
-              </select>
+              <SearchableDropdown
+                value={settleAcc}
+                onChange={(val) => setSettleAcc(val)}
+                options={accountingConfig.cashAccounts.map((acc) => ({
+                  value: acc,
+                  label: acc,
+                }))}
+                placeholder="Pilih akun kas..."
+                searchPlaceholder="Cari akun kas..."
+                ariaLabel="Akun kas pelunasan"
+              />
+              <SearchableDropdown
+                value={settleMethod}
+                onChange={(val) => setSettleMethod(val)}
+                options={paymentMethods.map((pm) => ({
+                  value: pm.name,
+                  label: pm.name,
+                }))}
+                placeholder="Pilih metode..."
+                searchPlaceholder="Cari metode..."
+                ariaLabel="Metode pembayaran pelunasan"
+              />
             </div>
-            <input value={settleNotes} onChange={(e) => setSettleNotes(e.target.value)} placeholder="Catatan pelunasan..." className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            <input value={settleNotes} onChange={(e) => setSettleNotes(e.target.value)} placeholder="Catatan pelunasan..." className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setSettleTarget(null)} className="px-3.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435]">Batal</button>
-              <MotionButton type="submit" motionState={settling ? 'loading' : 'idle'} className="px-4 py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold">
+              <button type="button" onClick={() => setSettleTarget(null)} className="px-4 py-2 rounded-full border border-[#D4DFD7] dark:border-[#244435]">Batal</button>
+              <MotionButton type="submit" motionState={settling ? 'loading' : 'idle'} className="px-5 py-2 rounded-full bg-[#0C3B2E] text-white font-semibold">
                 Simpan Pembayaran
               </MotionButton>
             </div>

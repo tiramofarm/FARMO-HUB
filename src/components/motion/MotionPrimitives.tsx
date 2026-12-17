@@ -13,6 +13,8 @@ import {
 } from '../../config/motion';
 import { useMotionSettings } from '../../context/MotionContext';
 
+import { MACOS_TRANSITIONS } from '../../styles/motionTokens';
+
 /* ============================================================================
  * 1. MotionButton — Spring press/release + optional fluid state morphing
  * ========================================================================== */
@@ -292,8 +294,15 @@ export function MotionModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, attemptClose, confirmDiscardOpen]);
 
-  const dialogTransition = getTransitionForMode(effectiveMode, 'medium', true);
-  const backdropTransition = getTransitionForMode(effectiveMode, 'short', false);
+  const useHeroLayout = Boolean(effectiveMode === 'full' && layoutId);
+  const dialogTransition =
+    effectiveMode === 'minimal'
+      ? { duration: 0.01 }
+      : useHeroLayout
+        ? MACOS_TRANSITIONS.heroMorph
+        : MACOS_TRANSITIONS.modal;
+  const backdropTransition =
+    effectiveMode === 'minimal' ? { duration: 0.01 } : MACOS_TRANSITIONS.backdrop;
 
   return (
     <AnimatePresence>
@@ -305,13 +314,13 @@ export function MotionModal({
           exit={MOTION_PRESETS.modalBackdrop.exit}
           transition={backdropTransition}
           onClick={attemptClose}
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 dark:bg-black/65 backdrop-blur-md p-0 sm:p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/45 dark:bg-black/65 backdrop-blur-md p-0 sm:p-4"
         >
           <motion.div
             ref={dialogRef}
             tabIndex={-1}
             key="motion-modal-surface"
-            layoutId={effectiveMode === 'full' ? layoutId : undefined}
+            layoutId={useHeroLayout ? layoutId : undefined}
             role="dialog"
             aria-modal="true"
             aria-label={title}
@@ -319,22 +328,24 @@ export function MotionModal({
             initial={
               effectiveMode === 'minimal'
                 ? false
-                : effectiveMode === 'reduced'
-                  ? { opacity: 0 }
-                  : MOTION_PRESETS.modalDialog.initial
+                : useHeroLayout
+                  ? { opacity: 0.9 }
+                  : effectiveMode === 'reduced'
+                    ? { opacity: 0 }
+                    : MOTION_PRESETS.modalDialog.initial
             }
             animate={
-              effectiveMode === 'reduced'
+              useHeroLayout || effectiveMode === 'reduced'
                 ? { opacity: 1 }
                 : MOTION_PRESETS.modalDialog.animate
             }
             exit={
-              effectiveMode === 'reduced'
+              useHeroLayout || effectiveMode === 'reduced'
                 ? { opacity: 0 }
                 : MOTION_PRESETS.modalDialog.exit
             }
             transition={dialogTransition}
-            className={`relative w-full ${maxWidthClass} max-h-[94dvh] sm:max-h-[90vh] flex flex-col overflow-hidden bg-white/98 dark:bg-[#0D1E17]/98 backdrop-blur-xl border border-[#E2E8E3] dark:border-[#1B3529] rounded-t-3xl sm:rounded-3xl shadow-2xl outline-none`}
+            className={`relative w-full ${maxWidthClass} max-h-[94dvh] sm:max-h-[90vh] flex flex-col overflow-hidden bg-white/95 dark:bg-[#0D1E17]/97 backdrop-blur-xl border border-black/5 dark:border-[#1B3529] rounded-t-3xl sm:rounded-3xl shadow-[0_24px_56px_-16px_rgba(12,59,46,0.22)] outline-none`}
           >
             <div className="shrink-0 flex items-start justify-between gap-4 px-6 py-4 border-b border-[#EBF0EC] dark:border-[#183025] bg-white/95 dark:bg-[#0D1E17]/95">
               <div className="min-w-0">
@@ -361,13 +372,13 @@ export function MotionModal({
               </div>
             </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain farmo-momentum-scroll p-5">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain farmo-momentum-scroll farmo-thin-scroll p-5">
               {children}
             </div>
 
             {confirmDiscardOpen && (
               <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4">
-                <div className="w-full max-w-sm rounded-xl bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] shadow-2xl p-4 space-y-3 text-xs">
+                <div className="w-full max-w-sm rounded-3xl bg-white/98 dark:bg-[#0D1E17]/98 border border-[#E2E8E3] dark:border-[#1B3529] shadow-2xl p-5 space-y-3 text-xs">
                   <div className="font-semibold text-sm text-[#0C3B2E] dark:text-[#EAF3ED]">
                     Perubahan Belum Disimpan
                   </div>
@@ -378,7 +389,7 @@ export function MotionModal({
                     <button
                       type="button"
                       onClick={() => setConfirmDiscardOpen(false)}
-                      className="px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] font-medium"
+                      className="px-4 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] font-medium"
                     >
                       Lanjutkan Edit
                     </button>
@@ -388,7 +399,7 @@ export function MotionModal({
                         setConfirmDiscardOpen(false);
                         onClose();
                       }}
-                      className="px-3 py-1.5 rounded-lg bg-[#C2593F] text-white font-semibold"
+                      className="px-4 py-1.5 rounded-full bg-[#C2593F] text-white font-semibold"
                     >
                       Buang Perubahan
                     </button>

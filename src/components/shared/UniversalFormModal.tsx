@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle } from 'lucide-react';
 import { MotionButton, MotionModal } from '../motion/MotionPrimitives';
 import { validateFields, type CrudFieldRule } from '../../services/validationService';
+import { SearchableDropdown } from './SearchableDropdown';
 
 export interface UniversalFormModalProps {
   open: boolean;
@@ -108,7 +109,7 @@ export function UniversalFormModal({
     >
       <form onSubmit={handleFormSubmit} className="space-y-4 text-xs" noValidate>
         {serverError && (
-          <div className="flex items-start gap-2 p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-800 dark:text-red-200">
+          <div className="flex items-start gap-2 p-3 rounded-2xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-800 dark:text-red-200">
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>{serverError}</span>
           </div>
@@ -119,7 +120,7 @@ export function UniversalFormModal({
             const val = values[field.name];
             const errMsg = fieldErrors[field.name];
             const spanClass = field.colSpan === 2 || field.type === 'textarea' ? 'sm:col-span-2' : '';
-            const inputClass = `w-full px-3 py-2 rounded-lg border text-xs bg-white dark:bg-[#0D1E17] focus:outline-none transition-colors ${
+            const inputClass = `w-full px-3.5 py-2 rounded-2xl border text-xs bg-white dark:bg-[#0D1E17] focus:outline-none transition-colors ${
               errMsg
                 ? 'border-red-500 focus:border-red-600'
                 : 'border-[#D4DFD7] dark:border-[#244435] focus:border-[#0C3B2E] dark:focus:border-[#6D9773]'
@@ -135,19 +136,24 @@ export function UniversalFormModal({
                 )}
 
                 {field.type === 'select' ? (
-                  <select
+                  <SearchableDropdown
                     value={String(val ?? '')}
                     disabled={field.disabled || submitting}
-                    onChange={(e) => handleFieldChange(field.name, e.target.value)}
-                    className={inputClass}
-                  >
-                    {!field.required && <option value="">-- Pilih --</option>}
-                    {(field.options || []).map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(nextVal) => handleFieldChange(field.name, nextVal)}
+                    options={[
+                      ...(!field.required ? [{ value: '', label: '-- Pilih --' }] : []),
+                      ...(field.options || []).map((opt) => ({
+                        value: opt.value,
+                        label: opt.label,
+                      })),
+                    ]}
+                    placeholder={field.placeholder || `Pilih ${field.label}`}
+                    searchPlaceholder={`Cari ${field.label.toLowerCase()}...`}
+                    ariaLabel={field.label}
+                    triggerClassName={
+                      errMsg ? 'border-red-500 focus:border-red-600' : ''
+                    }
+                  />
                 ) : field.type === 'textarea' ? (
                   <textarea
                     rows={3}

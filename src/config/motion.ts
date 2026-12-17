@@ -43,16 +43,17 @@ export const MOTION_SPRINGS = {
 } satisfies Record<string, Transition>;
 
 export const MOTION_EASING = {
-  standard: [0.22, 1, 0.36, 1] as const,
+  standard: [0.16, 1, 0.3, 1] as const,
+  macOs: [0.16, 1, 0.3, 1] as const,
   decelerate: [0.0, 0.0, 0.2, 1] as const,
   accelerate: [0.4, 0.0, 1, 1] as const,
 };
 
 export const MOTION_TIMING = {
-  micro: { duration: 0.14, ease: MOTION_EASING.standard },
-  short: { duration: 0.2, ease: MOTION_EASING.standard },
-  medium: { duration: 0.28, ease: MOTION_EASING.standard },
-  long: { duration: 0.38, ease: MOTION_EASING.standard },
+  micro: { duration: 0.14, ease: MOTION_EASING.macOs },
+  short: { duration: 0.175, ease: MOTION_EASING.macOs },
+  medium: { duration: 0.18, ease: MOTION_EASING.macOs },
+  long: { duration: 0.26, ease: MOTION_EASING.macOs },
   instant: { duration: 0.01 },
 };
 
@@ -66,8 +67,8 @@ export function getTransitionForMode(
   }
   if (mode === 'reduced') {
     return {
-      duration: tier === 'micro' ? 0.1 : tier === 'short' ? 0.14 : 0.18,
-      ease: MOTION_EASING.standard,
+      duration: tier === 'micro' ? 0.1 : tier === 'short' ? 0.14 : 0.16,
+      ease: MOTION_EASING.macOs,
     };
   }
   return preferSpring ? MOTION_SPRINGS[tier] : MOTION_TIMING[tier];
@@ -103,24 +104,24 @@ export const MOTION_PRESETS = {
     exit: { opacity: 0 },
   },
   modalDialog: {
-    initial: { opacity: 0, scale: 0.94, y: 12 },
+    initial: { opacity: 0, scale: 0.96, y: 6 },
     animate: { opacity: 1, scale: 1, y: 0 },
-    exit: { opacity: 0, scale: 0.96, y: 8 },
+    exit: { opacity: 0, scale: 0.96, y: 4 },
   },
   dropdown: {
-    initial: { opacity: 0, scale: 0.95, y: -6 },
+    initial: { opacity: 0, scale: 0.95, y: -4 },
     animate: { opacity: 1, scale: 1, y: 0 },
-    exit: { opacity: 0, scale: 0.96, y: -4 },
+    exit: { opacity: 0, scale: 0.95, y: -4 },
   },
   toast: {
-    initial: { opacity: 0, y: 20, scale: 0.94 },
+    initial: { opacity: 0, y: 16, scale: 0.95 },
     animate: { opacity: 1, y: 0, scale: 1 },
-    exit: { opacity: 0, y: 14, scale: 0.95 },
+    exit: { opacity: 0, y: 10, scale: 0.96 },
   },
   pageFadeSlide: {
-    initial: { opacity: 0, y: 8 },
+    initial: { opacity: 0, y: 6 },
     animate: { opacity: 1, y: 0 },
-    exit: { opacity: 0, y: -6 },
+    exit: { opacity: 0, y: -4 },
   },
   pageScale: {
     initial: { opacity: 0, scale: 0.985 },

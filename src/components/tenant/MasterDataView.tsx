@@ -2,19 +2,16 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
-  Edit3,
   Eye,
-  History,
   Lock,
   Plus,
-  Power,
   Settings2,
-  Trash2,
 } from 'lucide-react';
 import type { MasterDataSubId } from '../../config/navigation';
 import { auth } from '../../firebase';
 import { useMotionSettings } from '../../context/MotionContext';
 import { formatIdr, formatKg, formatPct, todayIso } from '../../lib/formatters';
+import { safeNumber, sanitizeFirestorePayload } from '../../lib/firestoreSanitize';
 import {
   computeAssetDepreciationAndBookValue,
   computeCustomerReceivableBalance,
@@ -56,10 +53,15 @@ import type {
   TransactionRecord,
 } from '../../types/farmo';
 import { EmptyState, KpiMetric, PanelCard } from '../ui/Primitives';
-import { ConfirmActionModal, MotionButton, MotionModal } from '../motion/MotionPrimitives';
+import { MotionButton, MotionModal } from '../motion/MotionPrimitives';
 import { AdvancedTableToolbar, type SortOption } from '../common/AdvancedTableToolbar';
 import { KpiDrilldownModal, type KpiDrilldownData } from '../dashboard/KpiDrilldownModal';
 import { STANDARD_TOAST_MESSAGES, useToast } from '../../context/ToastContext';
+import { SearchableDropdown } from '../shared/SearchableDropdown';
+import { DetailPopup } from '../shared/DetailPopup';
+import { StatusConfirmationModal } from '../shared/StatusConfirmationModal';
+import { DeleteConfirmationModal } from '../shared/DeleteConfirmationModal';
+import { CrudDependencyConflictError } from '../../services/crudService';
 
 interface Props {
   tenant: Tenant;
@@ -239,6 +241,10 @@ export function MasterDataView({
     setStatusFilter('all');
     setExtraFilter('all');
     setPage(1);
+    setDetailRowId(null);
+    setDetailEditMode(false);
+    setStatusToggleTarget(null);
+    setDeleteTarget(null);
   }, [activeSubTab]);
 
   // Modal & action state
@@ -248,16 +254,11 @@ export function MasterDataView({
   const [initialFormSnapshot, setInitialFormSnapshot] = useState<string>('{}');
   const [submitting, setSubmitting] = useState(false);
 
-  const [detailRow, setDetailRow] = useState<{
-    id: string;
-    title: string;
-    code: string;
-    refType: string;
-    refLookup: string;
-    active: boolean;
-    fields: Array<{ label: string; value: string }>;
-    history: Array<{ date: string; by: string; summary: string }>;
-  } | null>(null);
+  const [detailRowId, setDetailRowId] = useState<string | null>(null);
+  const [detailEditMode, setDetailEditMode] = useState(false);
+  const [detailInitialSnapshot, setDetailInitialSnapshot] = useState<string>('{}');
+
+  const [statusToggleTarget, setStatusToggleTarget] = useState<NormalizedRow | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<{
     id: string;
@@ -265,8 +266,8 @@ export function MasterDataView({
     refType: string;
     refLookup: string;
     isInDb: boolean;
+    row: NormalizedRow;
   } | null>(null);
-  const [deleting, setDeleting] = useState(false);
 
   // Policy modal state (for Investor tab)
   const [policyModalOpen, setPolicyModalOpen] = useState(false);
@@ -549,9 +550,165 @@ export function MasterDataView({
     return json;
   };
 
-  // Build initial blank or edit form state
+  const buildEditFormState = (row: NormalizedRow): Record<string, unknown> => {
+    if (activeSubTab === 'jenis_transaksi') {
+      const r = row.raw as MasterTxTypeRecord;
+      return { ...r };
+    }
+    if (activeSubTab === 'kategori') {
+      const r = row.raw as MasterCategoryRecord;
+      return {
+        code: r.code,
+        name: r.name,
+        parentCategory: r.parentCategory,
+        applicableKind: r.applicableKinds[0] || 'expense',
+        accountCode: r.accountCode,
+        accountName: r.accountName,
+        active: r.active,
+      };
+    }
+    if (activeSubTab === 'harga_penjualan') {
+      const r = row.raw as MasterSaleSchemeRecord;
+      return {
+        code: r.code,
+        salesType: r.salesType,
+        productName: r.productName,
+        unit: r.unit,
+        standardPrice: String(r.standardPrice),
+        minPrice: r.minPrice !== undefined ? String(r.minPrice) : '',
+        maxPrice: r.maxPrice !== undefined ? String(r.maxPrice) : '',
+        effectiveFrom: r.effectiveFrom || todayIso(),
+        effectiveTo: r.effectiveTo || '',
+        notes: r.notes || '',
+        active: r.active,
+      };
+    }
+    if (activeSubTab === 'metode_pembayaran') {
+      const r = row.raw as MasterPaymentMethodRecord;
+      return { ...r };
+    }
+    if (activeSubTab === 'daftar_aset') {
+      const { asset } = row.raw as { asset: AssetRecord };
+      return {
+        assetCode: asset.assetCode || '',
+        name: asset.name,
+        category: asset.category,
+        acquisitionDate: asset.acquisitionDate || todayIso(),
+        acquisitionCost: String(asset.acquisitionCost || 0),
+        usefulLifeMonths: String(asset.usefulLifeMonths || 60),
+        residualValue: String(asset.residualValue || 0),
+        condition: asset.condition || 'good',
+        status: asset.status || 'active',
+        location: asset.location || 'Kumbung 1',
+        nextMaintenanceDate: asset.nextMaintenanceDate || todayIso(),
+        notes: asset.notes || '',
+      };
+    }
+    if (activeSubTab === 'data_pemilik') {
+      const o = row.raw as MasterOwnerRecord;
+      return {
+        ownerCode: o.ownerCode,
+        fullName: o.fullName,
+        email: o.email,
+        phone: o.phone,
+        address: o.address,
+        joinedAt: o.joinedAt || todayIso(),
+        agreedCapital: String(o.agreedCapital),
+        actualCapital: String(o.actualCapital),
+        ownershipPct: String(o.ownershipPct),
+        notes: o.notes || '',
+        active: o.active,
+      };
+    }
+    if (activeSubTab === 'investor') {
+      const inv = row.raw as InvestorRecord;
+      return {
+        investorCode: inv.investorCode || '',
+        name: inv.name,
+        email: inv.email || '',
+        phone: inv.phone || '',
+        agreedCapital: String(inv.agreedCapital ?? inv.capitalInvested ?? 0),
+        capitalInvested: String(inv.capitalInvested ?? 0),
+        ownershipPct: String(inv.ownershipPct ?? 0),
+        allocationWeight: String(inv.allocationWeight ?? 1),
+        joinedAt: inv.joinedAt || todayIso(),
+        specialTerms: inv.specialTerms || '',
+        status: inv.status || 'active',
+      };
+    }
+    if (activeSubTab === 'siklus_produksi') {
+      const { cycle } = row.raw as { cycle: MasterCycleRecord };
+      return {
+        cycleCode: cycle.cycleCode,
+        name: cycle.name,
+        startDate: cycle.startDate || todayIso(),
+        endDate: cycle.endDate || '',
+        initialBaglogs: String(cycle.initialBaglogs),
+        activeBaglogs: String(cycle.activeBaglogs),
+        kumbung: cycle.kumbung,
+        targetHarvestKg: String(cycle.targetHarvestKg),
+        status: cycle.status,
+        notes: cycle.notes || '',
+      };
+    }
+    if (activeSubTab === 'data_pekerja') {
+      const e = row.raw as EmployeeRecord;
+      return {
+        employeeCode: e.employeeCode || '',
+        name: e.name,
+        roleTitle: e.roleTitle,
+        wageSystem: e.wageSystem || 'daily',
+        dailyWage: String(e.dailyWage || 0),
+        perKgRate: String(e.perKgRate || 0),
+        phone: e.phone || '',
+        address: e.address || '',
+        joinedAt: e.joinedAt || todayIso(),
+        effectiveFrom: e.effectiveFrom || todayIso(),
+        notes: e.notes || '',
+        active: e.active,
+      };
+    }
+    if (activeSubTab === 'data_pelanggan') {
+      const { customer } = row.raw as { customer: CustomerRecord };
+      return {
+        customerCode: customer.customerCode || '',
+        name: customer.name,
+        customerType: customer.customerType || 'retail',
+        phone: customer.phone || '',
+        email: customer.email || '',
+        address: customer.address || '',
+        npwp: customer.npwp || '',
+        creditLimit: String(customer.creditLimit || 0),
+        paymentTermDays: String(customer.paymentTermDays || 0),
+        segment: customer.segment || 'active',
+        notes: customer.notes || '',
+        active: customer.active !== false,
+      };
+    }
+    if (activeSubTab === 'data_vendor') {
+      const { supplier } = row.raw as { supplier: SupplierRecord };
+      return {
+        supplierCode: supplier.supplierCode || '',
+        name: supplier.name,
+        vendorType: supplier.vendorType || 'bahan_baku',
+        category: supplier.category || '',
+        contact: supplier.contact || '',
+        email: supplier.email || '',
+        address: supplier.address || '',
+        bankInfo: supplier.bankInfo || '',
+        paymentTermDays: String(supplier.paymentTermDays || 0),
+        notes: supplier.notes || '',
+        active: supplier.active !== false,
+      };
+    }
+    return {};
+  };
+
+  // Build initial blank form state for Create Modal
   const openCreateModal = () => {
     if (!canEdit) return;
+    setDetailRowId(null);
+    setDetailEditMode(false);
     setEditingId(null);
     let init: Record<string, unknown> = { active: true };
     if (activeSubTab === 'jenis_transaksi') {
@@ -712,379 +869,247 @@ export function MasterDataView({
     setFormModalOpen(true);
   };
 
-  const openEditModal = (row: NormalizedRow) => {
-    if (!canEdit) return;
-    setEditingId(row.id);
-    let init: Record<string, unknown> = {};
+  const buildUpsertPayload = (targetEditingId: string | null): Record<string, unknown> => {
     if (activeSubTab === 'jenis_transaksi') {
-      const r = row.raw as MasterTxTypeRecord;
-      init = { ...r };
-    } else if (activeSubTab === 'kategori') {
-      const r = row.raw as MasterCategoryRecord;
-      init = {
-        code: r.code,
-        name: r.name,
-        parentCategory: r.parentCategory,
-        applicableKind: r.applicableKinds[0] || 'expense',
-        accountCode: r.accountCode,
-        accountName: r.accountName,
-        active: r.active,
-      };
-    } else if (activeSubTab === 'harga_penjualan') {
-      const r = row.raw as MasterSaleSchemeRecord;
-      init = {
-        code: r.code,
-        salesType: r.salesType,
-        productName: r.productName,
-        unit: r.unit,
-        standardPrice: String(r.standardPrice),
-        minPrice: r.minPrice !== undefined ? String(r.minPrice) : '',
-        maxPrice: r.maxPrice !== undefined ? String(r.maxPrice) : '',
-        effectiveFrom: r.effectiveFrom || todayIso(),
-        effectiveTo: r.effectiveTo || '',
-        notes: r.notes || '',
-        active: r.active,
-      };
-    } else if (activeSubTab === 'metode_pembayaran') {
-      const r = row.raw as MasterPaymentMethodRecord;
-      init = { ...r };
-    } else if (activeSubTab === 'daftar_aset') {
-      const { asset } = row.raw as { asset: AssetRecord };
-      init = {
-        assetCode: asset.assetCode || '',
-        name: asset.name,
-        category: asset.category,
-        acquisitionDate: asset.acquisitionDate || todayIso(),
-        acquisitionCost: String(asset.acquisitionCost || 0),
-        usefulLifeMonths: String(asset.usefulLifeMonths || 60),
-        residualValue: String(asset.residualValue || 0),
-        condition: asset.condition || 'good',
-        status: asset.status || 'active',
-        location: asset.location || 'Kumbung 1',
-        nextMaintenanceDate: asset.nextMaintenanceDate || todayIso(),
-        notes: asset.notes || '',
-      };
-    } else if (activeSubTab === 'data_pemilik') {
-      const o = row.raw as MasterOwnerRecord;
-      init = {
-        ownerCode: o.ownerCode,
-        fullName: o.fullName,
-        email: o.email,
-        phone: o.phone,
-        address: o.address,
-        joinedAt: o.joinedAt || todayIso(),
-        agreedCapital: String(o.agreedCapital),
-        actualCapital: String(o.actualCapital),
-        ownershipPct: String(o.ownershipPct),
-        notes: o.notes || '',
-        active: o.active,
-      };
-    } else if (activeSubTab === 'investor') {
-      const inv = row.raw as InvestorRecord;
-      init = {
-        investorCode: inv.investorCode || '',
-        name: inv.name,
-        email: inv.email || '',
-        phone: inv.phone || '',
-        agreedCapital: String(inv.agreedCapital ?? inv.capitalInvested ?? 0),
-        capitalInvested: String(inv.capitalInvested ?? 0),
-        ownershipPct: String(inv.ownershipPct ?? 0),
-        allocationWeight: String(inv.allocationWeight ?? 1),
-        joinedAt: inv.joinedAt || todayIso(),
-        specialTerms: inv.specialTerms || '',
-        status: inv.status || 'active',
-      };
-    } else if (activeSubTab === 'siklus_produksi') {
-      const { cycle } = row.raw as { cycle: MasterCycleRecord };
-      init = {
-        cycleCode: cycle.cycleCode,
-        name: cycle.name,
-        startDate: cycle.startDate || todayIso(),
-        endDate: cycle.endDate || '',
-        initialBaglogs: String(cycle.initialBaglogs),
-        activeBaglogs: String(cycle.activeBaglogs),
-        kumbung: cycle.kumbung,
-        targetHarvestKg: String(cycle.targetHarvestKg),
-        status: cycle.status,
-        notes: cycle.notes || '',
-      };
-    } else if (activeSubTab === 'data_pekerja') {
-      const e = row.raw as EmployeeRecord;
-      init = {
-        employeeCode: e.employeeCode || '',
-        name: e.name,
-        roleTitle: e.roleTitle,
-        wageSystem: e.wageSystem || 'daily',
-        dailyWage: String(e.dailyWage || 0),
-        perKgRate: String(e.perKgRate || 0),
-        phone: e.phone || '',
-        address: e.address || '',
-        joinedAt: e.joinedAt || todayIso(),
-        effectiveFrom: e.effectiveFrom || todayIso(),
-        notes: e.notes || '',
-        active: e.active,
-      };
-    } else if (activeSubTab === 'data_pelanggan') {
-      const { customer } = row.raw as { customer: CustomerRecord };
-      init = {
-        customerCode: customer.customerCode || '',
-        name: customer.name,
-        customerType: customer.customerType || 'retail',
-        phone: customer.phone || '',
-        email: customer.email || '',
-        address: customer.address || '',
-        npwp: customer.npwp || '',
-        creditLimit: String(customer.creditLimit || 0),
-        paymentTermDays: String(customer.paymentTermDays || 0),
-        segment: customer.segment || 'active',
-        notes: customer.notes || '',
-        active: customer.active !== false,
-      };
-    } else if (activeSubTab === 'data_vendor') {
-      const { supplier } = row.raw as { supplier: SupplierRecord };
-      init = {
-        supplierCode: supplier.supplierCode || '',
-        name: supplier.name,
-        vendorType: supplier.vendorType || 'bahan_baku',
-        category: supplier.category || '',
-        contact: supplier.contact || '',
-        email: supplier.email || '',
-        address: supplier.address || '',
-        bankInfo: supplier.bankInfo || '',
-        paymentTermDays: String(supplier.paymentTermDays || 0),
-        notes: supplier.notes || '',
-        active: supplier.active !== false,
+      return {
+        code: String(formState.code || '').trim(),
+        name: String(formState.name || '').trim(),
+        subType: String(formState.kind || 'expense'),
+        active: formState.active !== false,
+        metaObj: {
+          group: formState.group || 'Pengeluaran',
+          kind: formState.kind || 'expense',
+          affectsCash: Boolean(formState.affectsCash),
+          affectsPnl: Boolean(formState.affectsPnl),
+          affectsAsset: Boolean(formState.affectsAsset),
+          affectsLiability: Boolean(formState.affectsLiability),
+          affectsEquity: Boolean(formState.affectsEquity),
+          debitAccountCode: String(formState.debitAccountCode || '5201').trim(),
+          debitAccountName: String(formState.debitAccountName || 'Akun Debit').trim(),
+          creditAccountCode: String(formState.creditAccountCode || '1101').trim(),
+          creditAccountName: String(formState.creditAccountName || 'Akun Kredit').trim(),
+          requiresDescription: Boolean(formState.requiresDescription),
+          requiresParty: Boolean(formState.requiresParty),
+          systemDefault: Boolean(formState.systemDefault),
+        },
       };
     }
-    setFormState(init);
-    setInitialFormSnapshot(JSON.stringify(init));
-    setFormModalOpen(true);
+    if (activeSubTab === 'kategori') {
+      const kind = (formState.applicableKind as TransactionKind) || 'expense';
+      return {
+        code: String(formState.code || '').trim(),
+        name: String(formState.name || '').trim(),
+        subType: kind,
+        active: formState.active !== false,
+        metaObj: {
+          parentCategory: String(formState.parentCategory || 'Operasional').trim(),
+          applicableKinds: [kind],
+          accountCode: String(formState.accountCode || '5201').trim(),
+          accountName: String(formState.accountName || formState.name || '').trim(),
+        },
+      };
+    }
+    if (activeSubTab === 'harga_penjualan') {
+      const std = Math.max(0, safeNumber(formState.standardPrice));
+      const minP = formState.minPrice ? Math.max(0, safeNumber(formState.minPrice)) : undefined;
+      const maxP = formState.maxPrice ? Math.max(0, safeNumber(formState.maxPrice)) : undefined;
+      if (minP !== undefined && maxP !== undefined && minP > maxP) {
+        throw new Error('Harga minimum tidak boleh melebihi harga maksimum.');
+      }
+      return sanitizeFirestorePayload({
+        code: String(formState.code || '').trim(),
+        name: String(formState.productName || '').trim(),
+        subType: String(formState.salesType || 'Penjualan Reguler'),
+        active: formState.active !== false,
+        metaObj: {
+          salesType: String(formState.salesType || 'Penjualan Reguler').trim(),
+          productName: String(formState.productName || '').trim(),
+          unit: String(formState.unit || 'kg').trim(),
+          standardPrice: std,
+          minPrice: minP,
+          maxPrice: maxP,
+          effectiveFrom: String(formState.effectiveFrom || todayIso()),
+          effectiveTo: String(formState.effectiveTo || ''),
+          notes: String(formState.notes || ''),
+        },
+      });
+    }
+    if (activeSubTab === 'metode_pembayaran') {
+      return {
+        code: String(formState.code || '').trim(),
+        name: String(formState.name || '').trim(),
+        subType: String(formState.channelType || 'Transfer Bank'),
+        active: formState.active !== false,
+        metaObj: {
+          channelType: String(formState.channelType || 'Transfer Bank'),
+          cashAccount: String(formState.cashAccount || 'Kas Operasional').trim(),
+          notes: String(formState.notes || ''),
+        },
+      };
+    }
+    if (activeSubTab === 'daftar_aset') {
+      const cost = safeNumber(formState.acquisitionCost);
+      const life = Math.round(safeNumber(formState.usefulLifeMonths, 1));
+      const res = Math.max(0, safeNumber(formState.residualValue));
+      if (cost <= 0 || life <= 0) throw new Error('Nilai perolehan dan masa manfaat harus > 0.');
+      if (res > cost) throw new Error('Nilai residu tidak boleh melebihi nilai perolehan.');
+      return {
+        assetCode: String(formState.assetCode || '').trim(),
+        name: String(formState.name || '').trim(),
+        category: String(formState.category || 'Peralatan').trim(),
+        acquisitionDate: String(formState.acquisitionDate || todayIso()),
+        acquisitionCost: cost,
+        usefulLifeMonths: life,
+        residualValue: res,
+        depreciationMethod: 'straight_line',
+        condition: formState.condition || 'good',
+        status: formState.status || 'active',
+        location: String(formState.location || 'Kumbung 1').trim(),
+        nextMaintenanceDate: String(formState.nextMaintenanceDate || todayIso()),
+        maintenanceCostTotal: 0,
+        notes: String(formState.notes || ''),
+      };
+    }
+    if (activeSubTab === 'data_pemilik') {
+      const pct = safeNumber(formState.ownershipPct);
+      if (pct < 0 || pct > 100) throw new Error('Persentase kepemilikan harus 0–100%.');
+      return {
+        code: String(formState.ownerCode || '').trim(),
+        name: String(formState.fullName || '').trim(),
+        subType: 'owner',
+        active: formState.active !== false,
+        metaObj: {
+          ownerCode: String(formState.ownerCode || '').trim(),
+          fullName: String(formState.fullName || '').trim(),
+          email: String(formState.email || '').trim(),
+          phone: String(formState.phone || '').trim(),
+          address: String(formState.address || '').trim(),
+          joinedAt: String(formState.joinedAt || todayIso()),
+          agreedCapital: Math.max(0, safeNumber(formState.agreedCapital)),
+          actualCapital: Math.max(0, safeNumber(formState.actualCapital)),
+          ownershipPct: pct,
+          notes: String(formState.notes || ''),
+        },
+      };
+    }
+    if (activeSubTab === 'investor') {
+      const pct = safeNumber(formState.ownershipPct);
+      if (pct < 0 || pct > 100) throw new Error('Porsi kepemilikan investor harus 0–100%.');
+      const cap = Math.max(0, safeNumber(formState.capitalInvested));
+      return {
+        investorCode: String(formState.investorCode || '').trim(),
+        name: String(formState.name || '').trim(),
+        email: String(formState.email || '').trim(),
+        phone: String(formState.phone || '').trim(),
+        agreedCapital: Math.max(0, safeNumber(formState.agreedCapital, cap)),
+        capitalInvested: cap,
+        ownershipPct: pct,
+        allocationWeight: Math.max(0, safeNumber(formState.allocationWeight, 1)),
+        joinedAt: String(formState.joinedAt || todayIso()),
+        specialTerms: String(formState.specialTerms || '').trim(),
+        status: formState.status === 'inactive' ? 'inactive' : 'active',
+        capitalHistory: targetEditingId
+          ? investors.find((x) => x.id === targetEditingId)?.capitalHistory || []
+          : cap > 0
+            ? [{ date: todayIso(), amount: cap, note: 'Modal awal terdaftar via Master Data' }]
+            : [],
+      };
+    }
+    if (activeSubTab === 'siklus_produksi') {
+      const cycStatus = String(formState.status || 'Berjalan');
+      return {
+        code: String(formState.cycleCode || '').trim(),
+        name: String(formState.name || '').trim(),
+        subType: cycStatus,
+        active: cycStatus !== 'Dibatalkan' && cycStatus !== 'Selesai',
+        metaObj: {
+          cycleCode: String(formState.cycleCode || '').trim(),
+          startDate: String(formState.startDate || todayIso()),
+          endDate: String(formState.endDate || ''),
+          initialBaglogs: Math.max(0, Math.round(safeNumber(formState.initialBaglogs))),
+          activeBaglogs: Math.max(0, Math.round(safeNumber(formState.activeBaglogs))),
+          kumbung: String(formState.kumbung || 'Kumbung 1').trim(),
+          targetHarvestKg: Math.max(0, safeNumber(formState.targetHarvestKg)),
+          status: cycStatus,
+          notes: String(formState.notes || ''),
+        },
+      };
+    }
+    if (activeSubTab === 'data_pekerja') {
+      return {
+        employeeCode: String(formState.employeeCode || '').trim(),
+        name: String(formState.name || '').trim(),
+        roleTitle: String(formState.roleTitle || 'Perawat Kumbung').trim(),
+        wageSystem: formState.wageSystem || 'daily',
+        dailyWage: Math.max(0, safeNumber(formState.dailyWage)),
+        perKgRate: Math.max(0, safeNumber(formState.perKgRate)),
+        phone: String(formState.phone || '').trim(),
+        address: String(formState.address || '').trim(),
+        joinedAt: String(formState.joinedAt || todayIso()),
+        effectiveFrom: String(formState.effectiveFrom || todayIso()),
+        notes: String(formState.notes || ''),
+        active: formState.active !== false,
+      };
+    }
+    if (activeSubTab === 'data_pelanggan') {
+      return {
+        customerCode: String(formState.customerCode || '').trim(),
+        name: String(formState.name || '').trim(),
+        customerType: formState.customerType || 'retail',
+        phone: String(formState.phone || '').trim(),
+        email: String(formState.email || '').trim(),
+        address: String(formState.address || '').trim(),
+        npwp: String(formState.npwp || '').trim(),
+        creditLimit: Math.max(0, safeNumber(formState.creditLimit)),
+        paymentTermDays: Math.max(0, Math.round(safeNumber(formState.paymentTermDays))),
+        segment: formState.active === false ? 'inactive' : (formState.segment || 'active'),
+        active: formState.active !== false,
+        notes: String(formState.notes || ''),
+      };
+    }
+    if (activeSubTab === 'data_vendor') {
+      return {
+        supplierCode: String(formState.supplierCode || '').trim(),
+        name: String(formState.name || '').trim(),
+        vendorType: formState.vendorType || 'bahan_baku',
+        category: String(formState.category || 'Umum').trim(),
+        contact: String(formState.contact || '').trim(),
+        email: String(formState.email || '').trim(),
+        address: String(formState.address || '').trim(),
+        bankInfo: String(formState.bankInfo || '').trim(),
+        paymentTermDays: Math.max(0, Math.round(safeNumber(formState.paymentTermDays))),
+        notes: String(formState.notes || ''),
+        active: formState.active !== false,
+      };
+    }
+    return {};
   };
 
-  const handleSaveForm = async (e: React.FormEvent) => {
+  const handleSaveForm = async (e: React.FormEvent, mode: 'create' | 'detail_edit' = 'create') => {
     e.preventDefault();
     if (!canEdit || submitting) return;
     setSubmitting(true);
     try {
-      let payload: Record<string, unknown> = {};
-      if (activeSubTab === 'jenis_transaksi') {
-        payload = {
-          code: String(formState.code || '').trim(),
-          name: String(formState.name || '').trim(),
-          subType: String(formState.kind || 'expense'),
-          active: formState.active !== false,
-          metaObj: {
-            group: formState.group || 'Pengeluaran',
-            kind: formState.kind || 'expense',
-            affectsCash: Boolean(formState.affectsCash),
-            affectsPnl: Boolean(formState.affectsPnl),
-            affectsAsset: Boolean(formState.affectsAsset),
-            affectsLiability: Boolean(formState.affectsLiability),
-            affectsEquity: Boolean(formState.affectsEquity),
-            debitAccountCode: String(formState.debitAccountCode || '5201').trim(),
-            debitAccountName: String(formState.debitAccountName || 'Akun Debit').trim(),
-            creditAccountCode: String(formState.creditAccountCode || '1101').trim(),
-            creditAccountName: String(formState.creditAccountName || 'Akun Kredit').trim(),
-            requiresDescription: Boolean(formState.requiresDescription),
-            requiresParty: Boolean(formState.requiresParty),
-            systemDefault: Boolean(formState.systemDefault),
-          },
-        };
-      } else if (activeSubTab === 'kategori') {
-        const kind = (formState.applicableKind as TransactionKind) || 'expense';
-        payload = {
-          code: String(formState.code || '').trim(),
-          name: String(formState.name || '').trim(),
-          subType: kind,
-          active: formState.active !== false,
-          metaObj: {
-            parentCategory: String(formState.parentCategory || 'Operasional').trim(),
-            applicableKinds: [kind],
-            accountCode: String(formState.accountCode || '5201').trim(),
-            accountName: String(formState.accountName || formState.name || '').trim(),
-          },
-        };
-      } else if (activeSubTab === 'harga_penjualan') {
-        const std = Number(formState.standardPrice || 0);
-        const minP = formState.minPrice ? Number(formState.minPrice) : undefined;
-        const maxP = formState.maxPrice ? Number(formState.maxPrice) : undefined;
-        if (minP !== undefined && maxP !== undefined && minP > maxP) {
-          throw new Error('Harga minimum tidak boleh melebihi harga maksimum.');
-        }
-        payload = {
-          code: String(formState.code || '').trim(),
-          name: String(formState.productName || '').trim(),
-          subType: String(formState.salesType || 'Penjualan Reguler'),
-          active: formState.active !== false,
-          metaObj: {
-            salesType: String(formState.salesType || 'Penjualan Reguler').trim(),
-            productName: String(formState.productName || '').trim(),
-            unit: String(formState.unit || 'kg').trim(),
-            standardPrice: std,
-            minPrice: minP,
-            maxPrice: maxP,
-            effectiveFrom: String(formState.effectiveFrom || todayIso()),
-            effectiveTo: String(formState.effectiveTo || ''),
-            notes: String(formState.notes || ''),
-          },
-        };
-      } else if (activeSubTab === 'metode_pembayaran') {
-        payload = {
-          code: String(formState.code || '').trim(),
-          name: String(formState.name || '').trim(),
-          subType: String(formState.channelType || 'Transfer Bank'),
-          active: formState.active !== false,
-          metaObj: {
-            channelType: String(formState.channelType || 'Transfer Bank'),
-            cashAccount: String(formState.cashAccount || 'Kas Operasional').trim(),
-            notes: String(formState.notes || ''),
-          },
-        };
-      } else if (activeSubTab === 'daftar_aset') {
-        const cost = Number(formState.acquisitionCost || 0);
-        const life = Number(formState.usefulLifeMonths || 1);
-        const res = Number(formState.residualValue || 0);
-        if (cost <= 0 || life <= 0) throw new Error('Nilai perolehan dan masa manfaat harus > 0.');
-        if (res > cost) throw new Error('Nilai residu tidak boleh melebihi nilai perolehan.');
-        payload = {
-          assetCode: String(formState.assetCode || '').trim(),
-          name: String(formState.name || '').trim(),
-          category: String(formState.category || 'Peralatan').trim(),
-          acquisitionDate: String(formState.acquisitionDate || todayIso()),
-          acquisitionCost: cost,
-          usefulLifeMonths: life,
-          residualValue: res,
-          depreciationMethod: 'straight_line',
-          condition: formState.condition || 'good',
-          status: formState.status || 'active',
-          location: String(formState.location || 'Kumbung 1').trim(),
-          nextMaintenanceDate: String(formState.nextMaintenanceDate || todayIso()),
-          maintenanceCostTotal: 0,
-          notes: String(formState.notes || ''),
-        };
-      } else if (activeSubTab === 'data_pemilik') {
-        const pct = Number(formState.ownershipPct || 0);
-        if (pct < 0 || pct > 100) throw new Error('Persentase kepemilikan harus 0–100%.');
-        payload = {
-          code: String(formState.ownerCode || '').trim(),
-          name: String(formState.fullName || '').trim(),
-          subType: 'owner',
-          active: formState.active !== false,
-          metaObj: {
-            ownerCode: String(formState.ownerCode || '').trim(),
-            fullName: String(formState.fullName || '').trim(),
-            email: String(formState.email || '').trim(),
-            phone: String(formState.phone || '').trim(),
-            address: String(formState.address || '').trim(),
-            joinedAt: String(formState.joinedAt || todayIso()),
-            agreedCapital: Number(formState.agreedCapital || 0),
-            actualCapital: Number(formState.actualCapital || 0),
-            ownershipPct: pct,
-            notes: String(formState.notes || ''),
-          },
-        };
-      } else if (activeSubTab === 'investor') {
-        const pct = Number(formState.ownershipPct || 0);
-        if (pct < 0 || pct > 100) throw new Error('Porsi kepemilikan investor harus 0–100%.');
-        const cap = Number(formState.capitalInvested || 0);
-        payload = {
-          investorCode: String(formState.investorCode || '').trim(),
-          name: String(formState.name || '').trim(),
-          email: String(formState.email || '').trim(),
-          phone: String(formState.phone || '').trim(),
-          agreedCapital: Number(formState.agreedCapital || cap),
-          capitalInvested: cap,
-          ownershipPct: pct,
-          allocationWeight: Number(formState.allocationWeight || 1),
-          joinedAt: String(formState.joinedAt || todayIso()),
-          specialTerms: String(formState.specialTerms || '').trim(),
-          status: formState.status === 'inactive' ? 'inactive' : 'active',
-          capitalHistory: editingId
-            ? investors.find((x) => x.id === editingId)?.capitalHistory || []
-            : cap > 0
-              ? [{ date: todayIso(), amount: cap, note: 'Modal awal terdaftar via Master Data' }]
-              : [],
-        };
-      } else if (activeSubTab === 'siklus_produksi') {
-        const cycStatus = String(formState.status || 'Berjalan');
-        payload = {
-          code: String(formState.cycleCode || '').trim(),
-          name: String(formState.name || '').trim(),
-          subType: cycStatus,
-          active: cycStatus !== 'Dibatalkan' && cycStatus !== 'Selesai',
-          metaObj: {
-            cycleCode: String(formState.cycleCode || '').trim(),
-            startDate: String(formState.startDate || todayIso()),
-            endDate: String(formState.endDate || ''),
-            initialBaglogs: Number(formState.initialBaglogs || 0),
-            activeBaglogs: Number(formState.activeBaglogs || 0),
-            kumbung: String(formState.kumbung || 'Kumbung 1').trim(),
-            targetHarvestKg: Number(formState.targetHarvestKg || 0),
-            status: cycStatus,
-            notes: String(formState.notes || ''),
-          },
-        };
-      } else if (activeSubTab === 'data_pekerja') {
-        payload = {
-          employeeCode: String(formState.employeeCode || '').trim(),
-          name: String(formState.name || '').trim(),
-          roleTitle: String(formState.roleTitle || 'Perawat Kumbung').trim(),
-          wageSystem: formState.wageSystem || 'daily',
-          dailyWage: Number(formState.dailyWage || 0),
-          perKgRate: Number(formState.perKgRate || 0),
-          phone: String(formState.phone || '').trim(),
-          address: String(formState.address || '').trim(),
-          joinedAt: String(formState.joinedAt || todayIso()),
-          effectiveFrom: String(formState.effectiveFrom || todayIso()),
-          notes: String(formState.notes || ''),
-          active: formState.active !== false,
-        };
-      } else if (activeSubTab === 'data_pelanggan') {
-        payload = {
-          customerCode: String(formState.customerCode || '').trim(),
-          name: String(formState.name || '').trim(),
-          customerType: formState.customerType || 'retail',
-          phone: String(formState.phone || '').trim(),
-          email: String(formState.email || '').trim(),
-          address: String(formState.address || '').trim(),
-          npwp: String(formState.npwp || '').trim(),
-          creditLimit: Number(formState.creditLimit || 0),
-          paymentTermDays: Number(formState.paymentTermDays || 0),
-          segment: formState.active === false ? 'inactive' : (formState.segment || 'active'),
-          active: formState.active !== false,
-          notes: String(formState.notes || ''),
-        };
-      } else if (activeSubTab === 'data_vendor') {
-        payload = {
-          supplierCode: String(formState.supplierCode || '').trim(),
-          name: String(formState.name || '').trim(),
-          vendorType: formState.vendorType || 'bahan_baku',
-          category: String(formState.category || 'Umum').trim(),
-          contact: String(formState.contact || '').trim(),
-          email: String(formState.email || '').trim(),
-          address: String(formState.address || '').trim(),
-          bankInfo: String(formState.bankInfo || '').trim(),
-          paymentTermDays: Number(formState.paymentTermDays || 0),
-          notes: String(formState.notes || ''),
-          active: formState.active !== false,
-        };
-      }
+      const targetId = mode === 'detail_edit' ? editingId : null;
+      const payload = sanitizeFirestorePayload(buildUpsertPayload(targetId));
 
       const toastId = showLoading(STANDARD_TOAST_MESSAGES.loading);
       try {
         await callMasterApi('upsert', {
           entityType: activeSubTab,
-          docId: editingId || undefined,
+          docId: targetId || undefined,
           payload,
         });
 
         haptic('success');
-        setFormModalOpen(false);
-        resolveToast(
-          toastId,
-          editingId ? STANDARD_TOAST_MESSAGES.updated : STANDARD_TOAST_MESSAGES.created,
-          'success',
-        );
+        if (mode === 'detail_edit') {
+          setDetailEditMode(false);
+          setEditingId(null);
+          resolveToast(toastId, 'Perubahan data berhasil disimpan', 'success');
+        } else {
+          setFormModalOpen(false);
+          resolveToast(toastId, STANDARD_TOAST_MESSAGES.created, 'success');
+        }
         await onRefresh();
       } catch (innerErr) {
         resolveToast(
@@ -1159,14 +1184,33 @@ export function MasterDataView({
         });
       }
       haptic('success');
-      resolveToast(toastId, `${row.name} kini ${nextActive ? 'diaktifkan' : 'dinonaktifkan'}.`, 'success');
+      resolveToast(
+        toastId,
+        nextActive ? `${row.name} berhasil diaktifkan.` : `${row.name} berhasil dinonaktifkan.`,
+        'success',
+      );
       await onRefresh();
     } catch (err) {
       resolveToast(toastId, err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error, 'error');
+      throw err;
     }
   };
 
   const openDetail = (row: NormalizedRow) => {
+    setDetailEditMode(false);
+    setEditingId(null);
+    setDetailRowId(row.id);
+  };
+
+  const activeDetailNormalizedRow = useMemo(
+    () => (detailRowId ? normalizedRows.find((r) => r.id === detailRowId) ?? null : null),
+    [detailRowId, normalizedRows],
+  );
+
+  const detailMeta = useMemo(() => {
+    const row = activeDetailNormalizedRow;
+    if (!row) return null;
+
     const refTypeMap: Record<MasterDataSubId, string> = {
       jenis_transaksi: 'tx_type',
       kategori: 'category',
@@ -1223,6 +1267,14 @@ export function MasterDataView({
         { label: 'Kanal Pembayaran', value: r.channelType },
         { label: 'Akun Kas / Bank Tertaut', value: r.cashAccount },
         { label: 'Catatan', value: r.notes || '-' },
+      );
+    } else if (activeSubTab === 'status_pembayaran') {
+      const r = row.raw as { description: string };
+      fields.push(
+        { label: 'Kode Sistem', value: row.code },
+        { label: 'Nama Status', value: row.name },
+        { label: 'Keterangan', value: r.description },
+        { label: 'Kebijakan Sistem', value: 'Terkunci otomatis oleh mesin akuntansi' },
       );
     } else if (activeSubTab === 'daftar_aset') {
       const { asset, dep } = row.raw as { asset: AssetRecord; dep: ReturnType<typeof computeAssetDepreciationAndBookValue> };
@@ -1308,21 +1360,43 @@ export function MasterDataView({
       );
     }
 
-    setDetailRow({
-      id: row.id,
-      title: row.name,
-      code: row.code,
-      refType: refTypeMap[activeSubTab],
+    const refType = refTypeMap[activeSubTab];
+    const refCount = countMasterEntityReferences(refType, row.id, refLookup, {
+      transactions,
+      sales,
+      production,
+      payroll,
+      purchaseOrders,
+      profitSharing,
+    });
+
+    return {
+      row,
+      refType,
       refLookup,
-      active: row.active,
+      refCount,
       fields,
       history,
-    });
-  };
+    };
+  }, [activeDetailNormalizedRow, activeSubTab, transactions, sales, production, payroll, purchaseOrders, profitSharing]);
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget || deleting) return;
-    setDeleting(true);
+    if (!deleteTarget) return;
+    const refCount = countMasterEntityReferences(deleteTarget.refType, deleteTarget.id, deleteTarget.refLookup, {
+      transactions,
+      sales,
+      production,
+      payroll,
+      purchaseOrders,
+      profitSharing,
+    });
+    if (refCount > 0) {
+      throw new CrudDependencyConflictError(
+        `"${deleteTarget.name}" masih dirujuk oleh ${refCount} catatan transaksi/operasional. Penghapusan permanen ditolak agar histori laporan keuangan tetap valid — gunakan tombol Nonaktifkan Data.`,
+        canEdit && deleteTarget.row.active,
+      );
+    }
+
     const toastId = showLoading(STANDARD_TOAST_MESSAGES.loading);
     try {
       await callMasterApi('delete', {
@@ -1330,14 +1404,21 @@ export function MasterDataView({
         docId: deleteTarget.id,
       });
       haptic('success');
+      if (detailRowId === deleteTarget.id) {
+        setDetailRowId(null);
+        setDetailEditMode(false);
+      }
       setDeleteTarget(null);
       resolveToast(toastId, `"${deleteTarget.name}" berhasil dihapus permanen.`, 'success');
       await onRefresh();
     } catch (err) {
       haptic('error');
-      resolveToast(toastId, err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error, 'error');
-    } finally {
-      setDeleting(false);
+      const msg = err instanceof Error ? err.message : STANDARD_TOAST_MESSAGES.error;
+      resolveToast(toastId, msg, 'error');
+      if (msg.toLowerCase().includes('dirujuk') || msg.toLowerCase().includes('referensi')) {
+        throw new CrudDependencyConflictError(msg, canEdit && deleteTarget.row.active);
+      }
+      throw err;
     }
   };
 
@@ -1347,7 +1428,9 @@ export function MasterDataView({
     setSavingPolicy(true);
     const toastId = showLoading(STANDARD_TOAST_MESSAGES.loading);
     try {
-      await callMasterApi('profit-sharing-policy', { policy: policyForm });
+      await callMasterApi('profit-sharing-policy', {
+        policy: sanitizeFirestorePayload(policyForm as unknown as Record<string, unknown>),
+      });
       haptic('success');
       setPolicyModalOpen(false);
       resolveToast(toastId, 'Kebijakan Profit Sharing disimpan.', 'success');
@@ -1382,6 +1465,574 @@ export function MasterDataView({
   }, [assets]);
 
   const hasUnsavedForm = JSON.stringify(formState) !== initialFormSnapshot;
+  const hasUnsavedDetailEdit = JSON.stringify(formState) !== detailInitialSnapshot;
+
+  const renderDomainFormFields = () => (
+    <>
+      {activeSubTab === 'jenis_transaksi' && (
+        <>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode *</label>
+              <input required value={String(formState.code || '')} onChange={(e) => setFormState((s) => ({ ...s, code: e.target.value.toUpperCase() }))} placeholder="Mis. OPEX-LISTRIK" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Nama Jenis *</label>
+              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Mis. Beban Utilitas" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Grup Akuntansi</label>
+              <SearchableDropdown
+                value={String(formState.group || 'Pengeluaran')}
+                onChange={(val) => setFormState((s) => ({ ...s, group: val }))}
+                options={['Pendapatan', 'Pengeluaran', 'Modal', 'Transfer', 'Penyesuaian'].map((g) => ({ value: g, label: g }))}
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Jenis Posting Sistem</label>
+              <SearchableDropdown
+                value={String(formState.kind || 'expense')}
+                onChange={(val) => setFormState((s) => ({ ...s, kind: val }))}
+                options={ALL_TX_KINDS.map((k) => ({ value: k.value, label: k.label }))}
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode &amp; Nama Akun Debit</label>
+              <div className="flex gap-1.5">
+                <input value={String(formState.debitAccountCode || '')} onChange={(e) => setFormState((s) => ({ ...s, debitAccountCode: e.target.value }))} placeholder="5201" className="w-20 px-2 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+                <input value={String(formState.debitAccountName || '')} onChange={(e) => setFormState((s) => ({ ...s, debitAccountName: e.target.value }))} placeholder="Nama akun debit" className="flex-1 px-2.5 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+              </div>
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Kode &amp; Nama Akun Kredit</label>
+              <div className="flex gap-1.5">
+                <input value={String(formState.creditAccountCode || '')} onChange={(e) => setFormState((s) => ({ ...s, creditAccountCode: e.target.value }))} placeholder="1101" className="w-20 px-2 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+                <input value={String(formState.creditAccountName || '')} onChange={(e) => setFormState((s) => ({ ...s, creditAccountName: e.target.value }))} placeholder="Nama akun kredit" className="flex-1 px-2.5 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+              </div>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
+            {[
+              ['affectsCash', 'Mempengaruhi Kas'],
+              ['affectsPnl', 'Masuk Laba Rugi'],
+              ['affectsAsset', 'Mempengaruhi Aset'],
+              ['requiresDescription', 'Wajib Deskripsi'],
+              ['requiresParty', 'Wajib Pihak Terkait'],
+              ['active', 'Status Aktif'],
+            ].map(([k, lbl]) => (
+              <label key={k} className="inline-flex items-center gap-2">
+                <input type="checkbox" checked={Boolean(formState[k])} onChange={(e) => setFormState((s) => ({ ...s, [k]: e.target.checked }))} />
+                <span>{lbl}</span>
+              </label>
+            ))}
+          </div>
+        </>
+      )}
+
+      {activeSubTab === 'kategori' && (
+        <>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode Kategori *</label>
+              <input required value={String(formState.code || '')} onChange={(e) => setFormState((s) => ({ ...s, code: e.target.value.toUpperCase() }))} placeholder="CAT-10" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Nama Kategori *</label>
+              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Mis. Listrik & Air Kumbung" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Induk Kategori</label>
+              <input value={String(formState.parentCategory || '')} onChange={(e) => setFormState((s) => ({ ...s, parentCategory: e.target.value }))} placeholder="Operasional / Pendapatan / CAPEX" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Berlaku Untuk Jenis</label>
+              <SearchableDropdown
+                value={String(formState.applicableKind || 'expense')}
+                onChange={(val) => setFormState((s) => ({ ...s, applicableKind: val }))}
+                options={ALL_TX_KINDS.map((k) => ({ value: k.value, label: k.label }))}
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode Akun COA</label>
+              <input value={String(formState.accountCode || '')} onChange={(e) => setFormState((s) => ({ ...s, accountCode: e.target.value }))} placeholder="5201" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Nama Akun COA</label>
+              <input value={String(formState.accountName || '')} onChange={(e) => setFormState((s) => ({ ...s, accountName: e.target.value }))} placeholder="Beban Operasional" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+        </>
+      )}
+
+      {activeSubTab === 'harga_penjualan' && (
+        <>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode Skema *</label>
+              <input required value={String(formState.code || '')} onChange={(e) => setFormState((s) => ({ ...s, code: e.target.value.toUpperCase() }))} placeholder="SCH-RET-A" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Jenis Penjualan *</label>
+              <input required value={String(formState.salesType || '')} onChange={(e) => setFormState((s) => ({ ...s, salesType: e.target.value }))} placeholder="Penjualan Reguler / Grosir / Konsinyasi" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div className="col-span-2">
+              <label className="block font-medium mb-1">Nama Produk *</label>
+              <input required value={String(formState.productName || '')} onChange={(e) => setFormState((s) => ({ ...s, productName: e.target.value }))} placeholder="Jamur Tiram Putih Grade A" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Satuan *</label>
+              <input required value={String(formState.unit || 'kg')} onChange={(e) => setFormState((s) => ({ ...s, unit: e.target.value }))} placeholder="kg" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Harga Standar *</label>
+              <input type="number" min="0" required value={String(formState.standardPrice || '')} onChange={(e) => setFormState((s) => ({ ...s, standardPrice: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Harga Min</label>
+              <input type="number" min="0" value={String(formState.minPrice || '')} onChange={(e) => setFormState((s) => ({ ...s, minPrice: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Harga Maks</label>
+              <input type="number" min="0" value={String(formState.maxPrice || '')} onChange={(e) => setFormState((s) => ({ ...s, maxPrice: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Berlaku Dari</label>
+              <input type="date" value={String(formState.effectiveFrom || '')} onChange={(e) => setFormState((s) => ({ ...s, effectiveFrom: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Berlaku Sampai (Opsional)</label>
+              <input type="date" value={String(formState.effectiveTo || '')} onChange={(e) => setFormState((s) => ({ ...s, effectiveTo: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+          </div>
+        </>
+      )}
+
+      {activeSubTab === 'metode_pembayaran' && (
+        <>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode *</label>
+              <input required value={String(formState.code || '')} onChange={(e) => setFormState((s) => ({ ...s, code: e.target.value.toUpperCase() }))} placeholder="BCA-VA" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Nama Metode *</label>
+              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Transfer BCA Usaha" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kanal Pembayaran</label>
+              <SearchableDropdown
+                value={String(formState.channelType || 'Transfer Bank')}
+                onChange={(val) => setFormState((s) => ({ ...s, channelType: val }))}
+                options={['Tunai', 'Transfer Bank', 'QRIS', 'E-Wallet', 'Digital', 'Kredit / Tempo', 'Lainnya'].map((ch) => ({ value: ch, label: ch }))}
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Akun Kas / Bank Tertaut *</label>
+              <input required value={String(formState.cashAccount || '')} onChange={(e) => setFormState((s) => ({ ...s, cashAccount: e.target.value }))} placeholder="Bank Usaha / Kas Operasional" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Catatan</label>
+            <input value={String(formState.notes || '')} onChange={(e) => setFormState((s) => ({ ...s, notes: e.target.value }))} placeholder="Keterangan tambahan" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+          </div>
+        </>
+      )}
+
+      {activeSubTab === 'daftar_aset' && (
+        <>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode Aset</label>
+              <input value={String(formState.assetCode || '')} onChange={(e) => setFormState((s) => ({ ...s, assetCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div className="col-span-2">
+              <label className="block font-medium mb-1">Nama Aset *</label>
+              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Mis. Mesin Boiler Sterilisasi" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kategori Aset</label>
+              <input value={String(formState.category || '')} onChange={(e) => setFormState((s) => ({ ...s, category: e.target.value }))} placeholder="Bangunan / Mesin / IoT" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Lokasi Penempatan</label>
+              <input value={String(formState.location || '')} onChange={(e) => setFormState((s) => ({ ...s, location: e.target.value }))} placeholder="Kumbung 1" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Tgl Perolehan</label>
+              <input type="date" value={String(formState.acquisitionDate || '')} onChange={(e) => setFormState((s) => ({ ...s, acquisitionDate: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Nilai Perolehan *</label>
+              <input type="number" min="1" required value={String(formState.acquisitionCost || '')} onChange={(e) => setFormState((s) => ({ ...s, acquisitionCost: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Umur (Bulan) *</label>
+              <input type="number" min="1" required value={String(formState.usefulLifeMonths || '60')} onChange={(e) => setFormState((s) => ({ ...s, usefulLifeMonths: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Nilai Residu</label>
+              <input type="number" min="0" value={String(formState.residualValue || '0')} onChange={(e) => setFormState((s) => ({ ...s, residualValue: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Kondisi</label>
+              <SearchableDropdown
+                value={String(formState.condition || 'good')}
+                onChange={(val) => setFormState((s) => ({ ...s, condition: val }))}
+                options={[
+                  { value: 'excellent', label: 'Sangat Baik' },
+                  { value: 'good', label: 'Baik' },
+                  { value: 'needs_maintenance', label: 'Perlu Perawatan' },
+                  { value: 'damaged', label: 'Rusak' },
+                ]}
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Status</label>
+              <SearchableDropdown
+                value={String(formState.status || 'active')}
+                onChange={(val) => setFormState((s) => ({ ...s, status: val }))}
+                options={[
+                  { value: 'active', label: 'Aktif' },
+                  { value: 'maintenance', label: 'Maintenance' },
+                  { value: 'disposed', label: 'Dihapusbukukan' },
+                  { value: 'sold', label: 'Terjual' },
+                ]}
+              />
+            </div>
+          </div>
+          {Number(formState.acquisitionCost || 0) > 0 && Number(formState.usefulLifeMonths || 0) > 0 && (
+            <div className="p-2.5 rounded-xl bg-[#EAF2EC] dark:bg-[#142B21] text-[#0C3B2E] dark:text-[#86C390] flex justify-between font-mono">
+              <span>Estimasi Penyusutan Garis Lurus / Bulan:</span>
+              <strong>
+                {formatIdr(
+                  Math.max(0, Number(formState.acquisitionCost || 0) - Number(formState.residualValue || 0)) /
+                    Math.max(1, Number(formState.usefulLifeMonths || 1)),
+                )}
+              </strong>
+            </div>
+          )}
+        </>
+      )}
+
+      {activeSubTab === 'data_pemilik' && (
+        <>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode Pemilik</label>
+              <input value={String(formState.ownerCode || '')} onChange={(e) => setFormState((s) => ({ ...s, ownerCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div className="col-span-2">
+              <label className="block font-medium mb-1">Nama Lengkap *</label>
+              <input required value={String(formState.fullName || '')} onChange={(e) => setFormState((s) => ({ ...s, fullName: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Email</label>
+              <input type="email" value={String(formState.email || '')} onChange={(e) => setFormState((s) => ({ ...s, email: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">No. HP / WhatsApp</label>
+              <input value={String(formState.phone || '')} onChange={(e) => setFormState((s) => ({ ...s, phone: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Porsi (%)</label>
+              <input type="number" step="0.1" min="0" max="100" value={String(formState.ownershipPct || '0')} onChange={(e) => setFormState((s) => ({ ...s, ownershipPct: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Modal Disepakati</label>
+              <input type="number" min="0" value={String(formState.agreedCapital || '0')} onChange={(e) => setFormState((s) => ({ ...s, agreedCapital: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Modal Disetor</label>
+              <input type="number" min="0" value={String(formState.actualCapital || '0')} onChange={(e) => setFormState((s) => ({ ...s, actualCapital: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+          </div>
+        </>
+      )}
+
+      {activeSubTab === 'investor' && (
+        <>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode Investor</label>
+              <input value={String(formState.investorCode || '')} onChange={(e) => setFormState((s) => ({ ...s, investorCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div className="col-span-2">
+              <label className="block font-medium mb-1">Nama Investor *</label>
+              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Email Akun</label>
+              <input type="email" value={String(formState.email || '')} onChange={(e) => setFormState((s) => ({ ...s, email: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Telepon</label>
+              <input value={String(formState.phone || '')} onChange={(e) => setFormState((s) => ({ ...s, phone: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Modal Disetor *</label>
+              <input type="number" min="0" required value={String(formState.capitalInvested || '0')} onChange={(e) => setFormState((s) => ({ ...s, capitalInvested: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Porsi (%)</label>
+              <input type="number" step="0.1" min="0" max="100" value={String(formState.ownershipPct || '0')} onChange={(e) => setFormState((s) => ({ ...s, ownershipPct: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Bobot Bagi Hasil</label>
+              <input type="number" step="0.1" min="0" value={String(formState.allocationWeight || '1')} onChange={(e) => setFormState((s) => ({ ...s, allocationWeight: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Ketentuan Khusus</label>
+            <input value={String(formState.specialTerms || '')} onChange={(e) => setFormState((s) => ({ ...s, specialTerms: e.target.value }))} placeholder="Mis. Bagi hasil bulanan setelah cadangan CAPEX" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+          </div>
+        </>
+      )}
+
+      {activeSubTab === 'siklus_produksi' && (
+        <>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode Siklus *</label>
+              <input required value={String(formState.cycleCode || '')} onChange={(e) => setFormState((s) => ({ ...s, cycleCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div className="col-span-2">
+              <label className="block font-medium mb-1">Nama Siklus *</label>
+              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Siklus Kumbung 1 Periode Q1" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kumbung</label>
+              <input value={String(formState.kumbung || 'Kumbung 1')} onChange={(e) => setFormState((s) => ({ ...s, kumbung: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Tanggal Mulai</label>
+              <input type="date" value={String(formState.startDate || '')} onChange={(e) => setFormState((s) => ({ ...s, startDate: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Status Siklus</label>
+              <SearchableDropdown
+                value={String(formState.status || 'Berjalan')}
+                onChange={(val) => setFormState((s) => ({ ...s, status: val }))}
+                options={['Persiapan', 'Berjalan', 'Panen', 'Selesai', 'Dibatalkan'].map((st) => ({ value: st, label: st }))}
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Baglog Awal</label>
+              <input type="number" min="0" value={String(formState.initialBaglogs || '0')} onChange={(e) => setFormState((s) => ({ ...s, initialBaglogs: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Baglog Aktif</label>
+              <input type="number" min="0" value={String(formState.activeBaglogs || '0')} onChange={(e) => setFormState((s) => ({ ...s, activeBaglogs: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Target Panen (kg)</label>
+              <input type="number" min="0" value={String(formState.targetHarvestKg || '0')} onChange={(e) => setFormState((s) => ({ ...s, targetHarvestKg: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+          </div>
+        </>
+      )}
+
+      {activeSubTab === 'data_pekerja' && (
+        <>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode Pekerja</label>
+              <input value={String(formState.employeeCode || '')} onChange={(e) => setFormState((s) => ({ ...s, employeeCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div className="col-span-2">
+              <label className="block font-medium mb-1">Nama Pekerja *</label>
+              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Jabatan / Tugas *</label>
+              <input required value={String(formState.roleTitle || '')} onChange={(e) => setFormState((s) => ({ ...s, roleTitle: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Sistem Upah</label>
+              <SearchableDropdown
+                value={String(formState.wageSystem || 'daily')}
+                onChange={(val) => setFormState((s) => ({ ...s, wageSystem: val }))}
+                options={[
+                  { value: 'daily', label: 'Harian' },
+                  { value: 'per_kg', label: 'Per Kg Panen' },
+                  { value: 'hybrid', label: 'Hybrid (Harian + Bonus Kg)' },
+                ]}
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Upah Harian</label>
+              <input type="number" min="0" value={String(formState.dailyWage || '0')} onChange={(e) => setFormState((s) => ({ ...s, dailyWage: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Rate / Kg</label>
+              <input type="number" min="0" value={String(formState.perKgRate || '0')} onChange={(e) => setFormState((s) => ({ ...s, perKgRate: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Berlaku Dari</label>
+              <input type="date" value={String(formState.effectiveFrom || '')} onChange={(e) => setFormState((s) => ({ ...s, effectiveFrom: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">No. Telepon</label>
+              <input value={String(formState.phone || '')} onChange={(e) => setFormState((s) => ({ ...s, phone: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Alamat</label>
+              <input value={String(formState.address || '')} onChange={(e) => setFormState((s) => ({ ...s, address: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+        </>
+      )}
+
+      {activeSubTab === 'data_pelanggan' && (
+        <>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode Pelanggan</label>
+              <input value={String(formState.customerCode || '')} onChange={(e) => setFormState((s) => ({ ...s, customerCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div className="col-span-2">
+              <label className="block font-medium mb-1">Nama Pelanggan *</label>
+              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Tipe</label>
+              <SearchableDropdown
+                value={String(formState.customerType || 'retail')}
+                onChange={(val) => setFormState((s) => ({ ...s, customerType: val }))}
+                options={[
+                  { value: 'retail', label: 'Retail' },
+                  { value: 'grosir', label: 'Grosir / Agen' },
+                  { value: 'restoran', label: 'Restoran / Horeca' },
+                  { value: 'koperasi', label: 'Koperasi / Mitra' },
+                  { value: 'lainnya', label: 'Lainnya' },
+                ]}
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Telepon / WA</label>
+              <input value={String(formState.phone || '')} onChange={(e) => setFormState((s) => ({ ...s, phone: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Email</label>
+              <input type="email" value={String(formState.email || '')} onChange={(e) => setFormState((s) => ({ ...s, email: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Limit Kredit (IDR)</label>
+              <input type="number" min="0" value={String(formState.creditLimit || '0')} onChange={(e) => setFormState((s) => ({ ...s, creditLimit: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Termin (Hari)</label>
+              <input type="number" min="0" value={String(formState.paymentTermDays || '0')} onChange={(e) => setFormState((s) => ({ ...s, paymentTermDays: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">NPWP (Opsional)</label>
+              <input value={String(formState.npwp || '')} onChange={(e) => setFormState((s) => ({ ...s, npwp: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Alamat</label>
+            <input value={String(formState.address || '')} onChange={(e) => setFormState((s) => ({ ...s, address: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+          </div>
+        </>
+      )}
+
+      {activeSubTab === 'data_vendor' && (
+        <>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Kode Vendor</label>
+              <input value={String(formState.supplierCode || '')} onChange={(e) => setFormState((s) => ({ ...s, supplierCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+            <div className="col-span-2">
+              <label className="block font-medium mb-1">Nama Vendor *</label>
+              <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Jenis Vendor</label>
+              <SearchableDropdown
+                value={String(formState.vendorType || 'baglog')}
+                onChange={(val) => setFormState((s) => ({ ...s, vendorType: val }))}
+                options={[
+                  { value: 'baglog', label: 'Pemasok Baglog' },
+                  { value: 'bahan_baku', label: 'Bahan Baku' },
+                  { value: 'peralatan', label: 'Peralatan & Mesin' },
+                  { value: 'jasa', label: 'Jasa / Logistik' },
+                  { value: 'lainnya', label: 'Lainnya' },
+                ]}
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Kategori</label>
+              <input value={String(formState.category || '')} onChange={(e) => setFormState((s) => ({ ...s, category: e.target.value }))} placeholder="Baglog & Bibit" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Kontak / HP</label>
+              <input value={String(formState.contact || '')} onChange={(e) => setFormState((s) => ({ ...s, contact: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Informasi Bank</label>
+              <input value={String(formState.bankInfo || '')} onChange={(e) => setFormState((s) => ({ ...s, bankInfo: e.target.value }))} placeholder="BCA 1234567 a.n. Vendor" className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Termin Kredit (Hari)</label>
+              <input type="number" min="0" value={String(formState.paymentTermDays || '0')} onChange={(e) => setFormState((s) => ({ ...s, paymentTermDays: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+            </div>
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Alamat</label>
+            <input value={String(formState.address || '')} onChange={(e) => setFormState((s) => ({ ...s, address: e.target.value }))} className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+          </div>
+        </>
+      )}
+    </>
+  );
 
   return (
     <div className="space-y-6">
@@ -1396,7 +2047,7 @@ export function MasterDataView({
             <MotionButton
               type="button"
               onClick={() => setPolicyModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-xs font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-xs font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]"
             >
               <Settings2 className="w-3.5 h-3.5 text-[#BB8A52]" />
               Kebijakan Profit Sharing
@@ -1406,7 +2057,7 @@ export function MasterDataView({
             <MotionButton
               type="button"
               onClick={openCreateModal}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0C3B2E] text-white text-xs font-semibold hover:bg-[#145240]"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0C3B2E] text-white text-xs font-semibold hover:bg-[#145240]"
             >
               <Plus className="w-3.5 h-3.5" />
               {meta.addLabel}
@@ -1963,7 +2614,11 @@ export function MasterDataView({
                     }
 
                     return (
-                      <tr key={row.id} className="hover:bg-[#F4F7F5] dark:hover:bg-[#12261D]">
+                      <tr
+                        key={row.id}
+                        onClick={() => openDetail(row)}
+                        className="cursor-pointer hover:bg-[#F4F7F5] dark:hover:bg-[#12261D] transition-colors"
+                      >
                         <td className="py-2.5 pr-3 font-mono font-semibold text-[#0C3B2E] dark:text-[#86C390]">
                           {row.code}
                         </td>
@@ -1983,69 +2638,18 @@ export function MasterDataView({
                           </span>
                         </td>
                         <td className="py-2.5 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => openDetail(row)}
-                              title="Detail & Riwayat"
-                              className="inline-flex items-center gap-1 text-[#0C3B2E] dark:text-[#86C390] hover:underline"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              Detail
-                            </button>
-                            {canEdit && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => openEditModal(row)}
-                                  title="Edit"
-                                  className="inline-flex items-center gap-1 text-[#44544A] dark:text-[#C8D7CD] hover:text-[#0C3B2E]"
-                                >
-                                  <Edit3 className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleToggleActive(row)}
-                                  title={row.active ? 'Nonaktifkan' : 'Aktifkan'}
-                                  className="inline-flex items-center gap-1 text-[#BB8A52] hover:opacity-80"
-                                >
-                                  <Power className="w-3.5 h-3.5" />
-                                </button>
-                              </>
-                            )}
-                            {canDelete && !row.isSystemDefault && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const refTypeMap: Record<MasterDataSubId, string> = {
-                                    jenis_transaksi: 'tx_type',
-                                    kategori: 'category',
-                                    harga_penjualan: 'sale_scheme',
-                                    metode_pembayaran: 'payment_method',
-                                    status_pembayaran: 'payment_status',
-                                    daftar_aset: 'daftar_aset',
-                                    data_pemilik: 'data_pemilik',
-                                    investor: 'investor',
-                                    siklus_produksi: 'siklus_produksi',
-                                    data_pekerja: 'data_pekerja',
-                                    data_pelanggan: 'data_pelanggan',
-                                    data_vendor: 'data_vendor',
-                                  };
-                                  setDeleteTarget({
-                                    id: row.id,
-                                    name: row.name,
-                                    refType: refTypeMap[activeSubTab],
-                                    refLookup: activeSubTab === 'siklus_produksi' ? row.code : row.name,
-                                    isInDb: !row.isSystemDefault,
-                                  });
-                                }}
-                                title="Hapus"
-                                className="inline-flex items-center gap-1 text-[#C2593F] hover:opacity-80"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openDetail(row);
+                            }}
+                            title="Buka Detail & Tindakan Data"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-white/80 dark:bg-[#0D1E17] text-[#0C3B2E] dark:text-[#86C390] font-semibold hover:bg-[#EAF2EC] dark:hover:bg-[#162F23] transition-colors"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            Detail
+                          </button>
                         </td>
                       </tr>
                     );
@@ -2059,10 +2663,10 @@ export function MasterDataView({
             <div className="flex items-center justify-between pt-2 border-t border-[#EBF0EC] dark:border-[#183025] text-xs">
               <span>Halaman {page} dari {totalPages}</span>
               <div className="flex gap-2">
-                <button type="button" disabled={page <= 1} onClick={() => setPage((p) => p - 1)} className="px-3 py-1 rounded border border-[#D4DFD7] dark:border-[#244435] disabled:opacity-40">
+                <button type="button" disabled={page <= 1} onClick={() => setPage((p) => p - 1)} className="px-3.5 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] disabled:opacity-40">
                   Prev
                 </button>
-                <button type="button" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)} className="px-3 py-1 rounded border border-[#D4DFD7] dark:border-[#244435] disabled:opacity-40">
+                <button type="button" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)} className="px-3.5 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] disabled:opacity-40">
                   Next
                 </button>
               </div>
@@ -2071,624 +2675,80 @@ export function MasterDataView({
         </div>
       </PanelCard>
 
-      {/* Add / Edit Master Data Modal */}
+      {/* Add Master Data Modal */}
       <MotionModal
         open={formModalOpen}
         onClose={() => setFormModalOpen(false)}
         hasUnsavedChanges={hasUnsavedForm}
-        title={editingId ? `Edit ${meta.title}` : meta.addLabel || `Tambah ${meta.title}`}
+        title={meta.addLabel || `Tambah ${meta.title}`}
         subtitle="Validasi duplikasi & integritas referensial dijalankan di server"
         maxWidthClass="max-w-lg"
       >
-        <form onSubmit={handleSaveForm} className="space-y-3 text-xs">
-          {activeSubTab === 'jenis_transaksi' && (
-            <>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode *</label>
-                  <input required value={String(formState.code || '')} onChange={(e) => setFormState((s) => ({ ...s, code: e.target.value.toUpperCase() }))} placeholder="Mis. OPEX-LISTRIK" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Nama Jenis *</label>
-                  <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Mis. Beban Utilitas" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Grup Akuntansi</label>
-                  <select value={String(formState.group || 'Pengeluaran')} onChange={(e) => setFormState((s) => ({ ...s, group: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                    {['Pendapatan', 'Pengeluaran', 'Modal', 'Transfer', 'Penyesuaian'].map((g) => (
-                      <option key={g} value={g}>{g}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Jenis Posting Sistem</label>
-                  <select value={String(formState.kind || 'expense')} onChange={(e) => setFormState((s) => ({ ...s, kind: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                    {ALL_TX_KINDS.map((k) => (
-                      <option key={k.value} value={k.value}>{k.label}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode &amp; Nama Akun Debit</label>
-                  <div className="flex gap-1.5">
-                    <input value={String(formState.debitAccountCode || '')} onChange={(e) => setFormState((s) => ({ ...s, debitAccountCode: e.target.value }))} placeholder="5201" className="w-20 px-2 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                    <input value={String(formState.debitAccountName || '')} onChange={(e) => setFormState((s) => ({ ...s, debitAccountName: e.target.value }))} placeholder="Nama akun debit" className="flex-1 px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                  </div>
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Kode &amp; Nama Akun Kredit</label>
-                  <div className="flex gap-1.5">
-                    <input value={String(formState.creditAccountCode || '')} onChange={(e) => setFormState((s) => ({ ...s, creditAccountCode: e.target.value }))} placeholder="1101" className="w-20 px-2 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                    <input value={String(formState.creditAccountName || '')} onChange={(e) => setFormState((s) => ({ ...s, creditAccountName: e.target.value }))} placeholder="Nama akun kredit" className="flex-1 px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                  </div>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
-                {[
-                  ['affectsCash', 'Mempengaruhi Kas'],
-                  ['affectsPnl', 'Masuk Laba Rugi'],
-                  ['affectsAsset', 'Mempengaruhi Aset'],
-                  ['requiresDescription', 'Wajib Deskripsi'],
-                  ['requiresParty', 'Wajib Pihak Terkait'],
-                  ['active', 'Status Aktif'],
-                ].map(([k, lbl]) => (
-                  <label key={k} className="inline-flex items-center gap-2">
-                    <input type="checkbox" checked={Boolean(formState[k])} onChange={(e) => setFormState((s) => ({ ...s, [k]: e.target.checked }))} />
-                    <span>{lbl}</span>
-                  </label>
-                ))}
-              </div>
-            </>
-          )}
-
-          {activeSubTab === 'kategori' && (
-            <>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode Kategori *</label>
-                  <input required value={String(formState.code || '')} onChange={(e) => setFormState((s) => ({ ...s, code: e.target.value.toUpperCase() }))} placeholder="CAT-10" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Nama Kategori *</label>
-                  <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Mis. Listrik & Air Kumbung" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Induk Kategori</label>
-                  <input value={String(formState.parentCategory || '')} onChange={(e) => setFormState((s) => ({ ...s, parentCategory: e.target.value }))} placeholder="Operasional / Pendapatan / CAPEX" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Berlaku Untuk Jenis</label>
-                  <select value={String(formState.applicableKind || 'expense')} onChange={(e) => setFormState((s) => ({ ...s, applicableKind: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                    {ALL_TX_KINDS.map((k) => (
-                      <option key={k.value} value={k.value}>{k.label}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode Akun COA</label>
-                  <input value={String(formState.accountCode || '')} onChange={(e) => setFormState((s) => ({ ...s, accountCode: e.target.value }))} placeholder="5201" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Nama Akun COA</label>
-                  <input value={String(formState.accountName || '')} onChange={(e) => setFormState((s) => ({ ...s, accountName: e.target.value }))} placeholder="Beban Operasional" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-            </>
-          )}
-
-          {activeSubTab === 'harga_penjualan' && (
-            <>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode Skema *</label>
-                  <input required value={String(formState.code || '')} onChange={(e) => setFormState((s) => ({ ...s, code: e.target.value.toUpperCase() }))} placeholder="SCH-RET-A" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Jenis Penjualan *</label>
-                  <input required value={String(formState.salesType || '')} onChange={(e) => setFormState((s) => ({ ...s, salesType: e.target.value }))} placeholder="Penjualan Reguler / Grosir / Konsinyasi" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div className="col-span-2">
-                  <label className="block font-medium mb-1">Nama Produk *</label>
-                  <input required value={String(formState.productName || '')} onChange={(e) => setFormState((s) => ({ ...s, productName: e.target.value }))} placeholder="Jamur Tiram Putih Grade A" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Satuan *</label>
-                  <input required value={String(formState.unit || 'kg')} onChange={(e) => setFormState((s) => ({ ...s, unit: e.target.value }))} placeholder="kg" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Harga Standar *</label>
-                  <input type="number" min="0" required value={String(formState.standardPrice || '')} onChange={(e) => setFormState((s) => ({ ...s, standardPrice: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Harga Min</label>
-                  <input type="number" min="0" value={String(formState.minPrice || '')} onChange={(e) => setFormState((s) => ({ ...s, minPrice: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Harga Maks</label>
-                  <input type="number" min="0" value={String(formState.maxPrice || '')} onChange={(e) => setFormState((s) => ({ ...s, maxPrice: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Berlaku Dari</label>
-                  <input type="date" value={String(formState.effectiveFrom || '')} onChange={(e) => setFormState((s) => ({ ...s, effectiveFrom: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Berlaku Sampai (Opsional)</label>
-                  <input type="date" value={String(formState.effectiveTo || '')} onChange={(e) => setFormState((s) => ({ ...s, effectiveTo: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-              </div>
-            </>
-          )}
-
-          {activeSubTab === 'metode_pembayaran' && (
-            <>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode *</label>
-                  <input required value={String(formState.code || '')} onChange={(e) => setFormState((s) => ({ ...s, code: e.target.value.toUpperCase() }))} placeholder="BCA-VA" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Nama Metode *</label>
-                  <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Transfer BCA Usaha" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kanal Pembayaran</label>
-                  <select value={String(formState.channelType || 'Transfer Bank')} onChange={(e) => setFormState((s) => ({ ...s, channelType: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                    {['Tunai', 'Transfer Bank', 'QRIS', 'E-Wallet', 'Digital', 'Kredit / Tempo', 'Lainnya'].map((ch) => (
-                      <option key={ch} value={ch}>{ch}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Akun Kas / Bank Tertaut *</label>
-                  <input required value={String(formState.cashAccount || '')} onChange={(e) => setFormState((s) => ({ ...s, cashAccount: e.target.value }))} placeholder="Bank Usaha / Kas Operasional" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div>
-                <label className="block font-medium mb-1">Catatan</label>
-                <input value={String(formState.notes || '')} onChange={(e) => setFormState((s) => ({ ...s, notes: e.target.value }))} placeholder="Keterangan tambahan" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              </div>
-            </>
-          )}
-
-          {activeSubTab === 'daftar_aset' && (
-            <>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode Aset</label>
-                  <input value={String(formState.assetCode || '')} onChange={(e) => setFormState((s) => ({ ...s, assetCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-medium mb-1">Nama Aset *</label>
-                  <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Mis. Mesin Boiler Sterilisasi" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kategori Aset</label>
-                  <input value={String(formState.category || '')} onChange={(e) => setFormState((s) => ({ ...s, category: e.target.value }))} placeholder="Bangunan / Mesin / IoT" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Lokasi Penempatan</label>
-                  <input value={String(formState.location || '')} onChange={(e) => setFormState((s) => ({ ...s, location: e.target.value }))} placeholder="Kumbung 1" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Tgl Perolehan</label>
-                  <input type="date" value={String(formState.acquisitionDate || '')} onChange={(e) => setFormState((s) => ({ ...s, acquisitionDate: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Nilai Perolehan *</label>
-                  <input type="number" min="1" required value={String(formState.acquisitionCost || '')} onChange={(e) => setFormState((s) => ({ ...s, acquisitionCost: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Umur (Bulan) *</label>
-                  <input type="number" min="1" required value={String(formState.usefulLifeMonths || '60')} onChange={(e) => setFormState((s) => ({ ...s, usefulLifeMonths: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Nilai Residu</label>
-                  <input type="number" min="0" value={String(formState.residualValue || '0')} onChange={(e) => setFormState((s) => ({ ...s, residualValue: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Kondisi</label>
-                  <select value={String(formState.condition || 'good')} onChange={(e) => setFormState((s) => ({ ...s, condition: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                    <option value="excellent">Sangat Baik</option>
-                    <option value="good">Baik</option>
-                    <option value="needs_maintenance">Perlu Perawatan</option>
-                    <option value="damaged">Rusak</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Status</label>
-                  <select value={String(formState.status || 'active')} onChange={(e) => setFormState((s) => ({ ...s, status: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                    <option value="active">Aktif</option>
-                    <option value="maintenance">Maintenance</option>
-                    <option value="disposed">Dihapusbukukan</option>
-                    <option value="sold">Terjual</option>
-                  </select>
-                </div>
-              </div>
-              {Number(formState.acquisitionCost || 0) > 0 && Number(formState.usefulLifeMonths || 0) > 0 && (
-                <div className="p-2.5 rounded-lg bg-[#EAF2EC] dark:bg-[#142B21] text-[#0C3B2E] dark:text-[#86C390] flex justify-between font-mono">
-                  <span>Estimasi Penyusutan Garis Lurus / Bulan:</span>
-                  <strong>
-                    {formatIdr(
-                      Math.max(0, Number(formState.acquisitionCost || 0) - Number(formState.residualValue || 0)) /
-                        Math.max(1, Number(formState.usefulLifeMonths || 1)),
-                    )}
-                  </strong>
-                </div>
-              )}
-            </>
-          )}
-
-          {activeSubTab === 'data_pemilik' && (
-            <>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode Pemilik</label>
-                  <input value={String(formState.ownerCode || '')} onChange={(e) => setFormState((s) => ({ ...s, ownerCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-medium mb-1">Nama Lengkap *</label>
-                  <input required value={String(formState.fullName || '')} onChange={(e) => setFormState((s) => ({ ...s, fullName: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Email</label>
-                  <input type="email" value={String(formState.email || '')} onChange={(e) => setFormState((s) => ({ ...s, email: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">No. HP / WhatsApp</label>
-                  <input value={String(formState.phone || '')} onChange={(e) => setFormState((s) => ({ ...s, phone: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Porsi (%)</label>
-                  <input type="number" step="0.1" min="0" max="100" value={String(formState.ownershipPct || '0')} onChange={(e) => setFormState((s) => ({ ...s, ownershipPct: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Modal Disepakati</label>
-                  <input type="number" min="0" value={String(formState.agreedCapital || '0')} onChange={(e) => setFormState((s) => ({ ...s, agreedCapital: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Modal Disetor</label>
-                  <input type="number" min="0" value={String(formState.actualCapital || '0')} onChange={(e) => setFormState((s) => ({ ...s, actualCapital: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-              </div>
-            </>
-          )}
-
-          {activeSubTab === 'investor' && (
-            <>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode Investor</label>
-                  <input value={String(formState.investorCode || '')} onChange={(e) => setFormState((s) => ({ ...s, investorCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-medium mb-1">Nama Investor *</label>
-                  <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Email Akun</label>
-                  <input type="email" value={String(formState.email || '')} onChange={(e) => setFormState((s) => ({ ...s, email: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Telepon</label>
-                  <input value={String(formState.phone || '')} onChange={(e) => setFormState((s) => ({ ...s, phone: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Modal Disetor *</label>
-                  <input type="number" min="0" required value={String(formState.capitalInvested || '0')} onChange={(e) => setFormState((s) => ({ ...s, capitalInvested: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Porsi (%)</label>
-                  <input type="number" step="0.1" min="0" max="100" value={String(formState.ownershipPct || '0')} onChange={(e) => setFormState((s) => ({ ...s, ownershipPct: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Bobot Bagi Hasil</label>
-                  <input type="number" step="0.1" min="0" value={String(formState.allocationWeight || '1')} onChange={(e) => setFormState((s) => ({ ...s, allocationWeight: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-              </div>
-              <div>
-                <label className="block font-medium mb-1">Ketentuan Khusus</label>
-                <input value={String(formState.specialTerms || '')} onChange={(e) => setFormState((s) => ({ ...s, specialTerms: e.target.value }))} placeholder="Mis. Bagi hasil bulanan setelah cadangan CAPEX" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              </div>
-            </>
-          )}
-
-          {activeSubTab === 'siklus_produksi' && (
-            <>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode Siklus *</label>
-                  <input required value={String(formState.cycleCode || '')} onChange={(e) => setFormState((s) => ({ ...s, cycleCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-medium mb-1">Nama Siklus *</label>
-                  <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} placeholder="Siklus Kumbung 1 Periode Q1" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kumbung</label>
-                  <input value={String(formState.kumbung || 'Kumbung 1')} onChange={(e) => setFormState((s) => ({ ...s, kumbung: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Tanggal Mulai</label>
-                  <input type="date" value={String(formState.startDate || '')} onChange={(e) => setFormState((s) => ({ ...s, startDate: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Status Siklus</label>
-                  <select value={String(formState.status || 'Berjalan')} onChange={(e) => setFormState((s) => ({ ...s, status: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                    {['Persiapan', 'Berjalan', 'Panen', 'Selesai', 'Dibatalkan'].map((st) => (
-                      <option key={st} value={st}>{st}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Baglog Awal</label>
-                  <input type="number" min="0" value={String(formState.initialBaglogs || '0')} onChange={(e) => setFormState((s) => ({ ...s, initialBaglogs: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Baglog Aktif</label>
-                  <input type="number" min="0" value={String(formState.activeBaglogs || '0')} onChange={(e) => setFormState((s) => ({ ...s, activeBaglogs: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Target Panen (kg)</label>
-                  <input type="number" min="0" value={String(formState.targetHarvestKg || '0')} onChange={(e) => setFormState((s) => ({ ...s, targetHarvestKg: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-              </div>
-            </>
-          )}
-
-          {activeSubTab === 'data_pekerja' && (
-            <>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode Pekerja</label>
-                  <input value={String(formState.employeeCode || '')} onChange={(e) => setFormState((s) => ({ ...s, employeeCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-medium mb-1">Nama Pekerja *</label>
-                  <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Jabatan / Tugas *</label>
-                  <input required value={String(formState.roleTitle || '')} onChange={(e) => setFormState((s) => ({ ...s, roleTitle: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Sistem Upah</label>
-                  <select value={String(formState.wageSystem || 'daily')} onChange={(e) => setFormState((s) => ({ ...s, wageSystem: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                    <option value="daily">Harian</option>
-                    <option value="per_kg">Per Kg Panen</option>
-                    <option value="hybrid">Hybrid (Harian + Bonus Kg)</option>
-                  </select>
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Upah Harian</label>
-                  <input type="number" min="0" value={String(formState.dailyWage || '0')} onChange={(e) => setFormState((s) => ({ ...s, dailyWage: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Rate / Kg</label>
-                  <input type="number" min="0" value={String(formState.perKgRate || '0')} onChange={(e) => setFormState((s) => ({ ...s, perKgRate: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Berlaku Dari</label>
-                  <input type="date" value={String(formState.effectiveFrom || '')} onChange={(e) => setFormState((s) => ({ ...s, effectiveFrom: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">No. Telepon</label>
-                  <input value={String(formState.phone || '')} onChange={(e) => setFormState((s) => ({ ...s, phone: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Alamat</label>
-                  <input value={String(formState.address || '')} onChange={(e) => setFormState((s) => ({ ...s, address: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-            </>
-          )}
-
-          {activeSubTab === 'data_pelanggan' && (
-            <>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode Pelanggan</label>
-                  <input value={String(formState.customerCode || '')} onChange={(e) => setFormState((s) => ({ ...s, customerCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-medium mb-1">Nama Pelanggan *</label>
-                  <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Tipe</label>
-                  <select value={String(formState.customerType || 'retail')} onChange={(e) => setFormState((s) => ({ ...s, customerType: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                    <option value="retail">Retail</option>
-                    <option value="grosir">Grosir / Agen</option>
-                    <option value="restoran">Restoran / Horeca</option>
-                    <option value="koperasi">Koperasi / Mitra</option>
-                    <option value="lainnya">Lainnya</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Telepon / WA</label>
-                  <input value={String(formState.phone || '')} onChange={(e) => setFormState((s) => ({ ...s, phone: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Email</label>
-                  <input type="email" value={String(formState.email || '')} onChange={(e) => setFormState((s) => ({ ...s, email: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Limit Kredit (IDR)</label>
-                  <input type="number" min="0" value={String(formState.creditLimit || '0')} onChange={(e) => setFormState((s) => ({ ...s, creditLimit: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Termin (Hari)</label>
-                  <input type="number" min="0" value={String(formState.paymentTermDays || '0')} onChange={(e) => setFormState((s) => ({ ...s, paymentTermDays: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">NPWP (Opsional)</label>
-                  <input value={String(formState.npwp || '')} onChange={(e) => setFormState((s) => ({ ...s, npwp: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-              </div>
-              <div>
-                <label className="block font-medium mb-1">Alamat</label>
-                <input value={String(formState.address || '')} onChange={(e) => setFormState((s) => ({ ...s, address: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              </div>
-            </>
-          )}
-
-          {activeSubTab === 'data_vendor' && (
-            <>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Kode Vendor</label>
-                  <input value={String(formState.supplierCode || '')} onChange={(e) => setFormState((s) => ({ ...s, supplierCode: e.target.value.toUpperCase() }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-medium mb-1">Nama Vendor *</label>
-                  <input required value={String(formState.name || '')} onChange={(e) => setFormState((s) => ({ ...s, name: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Jenis Vendor</label>
-                  <select value={String(formState.vendorType || 'baglog')} onChange={(e) => setFormState((s) => ({ ...s, vendorType: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                    <option value="baglog">Pemasok Baglog</option>
-                    <option value="bahan_baku">Bahan Baku</option>
-                    <option value="peralatan">Peralatan &amp; Mesin</option>
-                    <option value="jasa">Jasa / Logistik</option>
-                    <option value="lainnya">Lainnya</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Kategori</label>
-                  <input value={String(formState.category || '')} onChange={(e) => setFormState((s) => ({ ...s, category: e.target.value }))} placeholder="Baglog & Bibit" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Kontak / HP</label>
-                  <input value={String(formState.contact || '')} onChange={(e) => setFormState((s) => ({ ...s, contact: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-medium mb-1">Informasi Bank</label>
-                  <input value={String(formState.bankInfo || '')} onChange={(e) => setFormState((s) => ({ ...s, bankInfo: e.target.value }))} placeholder="BCA 1234567 a.n. Vendor" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Termin Kredit (Hari)</label>
-                  <input type="number" min="0" value={String(formState.paymentTermDays || '0')} onChange={(e) => setFormState((s) => ({ ...s, paymentTermDays: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-                </div>
-              </div>
-              <div>
-                <label className="block font-medium mb-1">Alamat</label>
-                <input value={String(formState.address || '')} onChange={(e) => setFormState((s) => ({ ...s, address: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              </div>
-            </>
-          )}
+        <form onSubmit={(e) => void handleSaveForm(e, 'create')} className="space-y-3 text-xs">
+          {renderDomainFormFields()}
 
           <div className="flex justify-end gap-2 pt-3 border-t border-[#EBF0EC] dark:border-[#183025]">
-            <button type="button" onClick={() => setFormModalOpen(false)} className="px-3.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435]">
+            <button type="button" onClick={() => setFormModalOpen(false)} className="px-4 py-2 rounded-full border border-[#D4DFD7] dark:border-[#244435]">
               Batal
             </button>
-            <MotionButton type="submit" motionState={submitting ? 'loading' : 'idle'} loadingLabel="Menyimpan..." className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold">
+            <MotionButton type="submit" motionState={submitting ? 'loading' : 'idle'} loadingLabel="Menyimpan..." className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0C3B2E] text-white font-semibold">
               <CheckCircle2 className="w-3.5 h-3.5" />
-              {editingId ? 'Simpan Perubahan' : 'Simpan Data'}
+              Simpan Data
             </MotionButton>
           </div>
         </form>
       </MotionModal>
 
-      {/* Detail & Immutable Change History Modal */}
-      <MotionModal
-        open={Boolean(detailRow)}
-        onClose={() => setDetailRow(null)}
-        title={detailRow?.title || 'Detail Master Data'}
-        subtitle={detailRow ? `Kode ${detailRow.code} · Status ${detailRow.active ? 'Aktif' : 'Nonaktif'}` : undefined}
-        maxWidthClass="max-w-lg"
-      >
-        {detailRow && (
-          <div className="space-y-4 text-xs">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3 rounded-xl bg-[#FAFBF9] dark:bg-[#0B1913] border border-[#E2E8E3] dark:border-[#1B3529]">
-              {detailRow.fields.map((f) => (
-                <div key={f.label}>
-                  <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">{f.label}</div>
-                  <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED] break-words">{f.value}</div>
-                </div>
-              ))}
-            </div>
-
-            <div className="p-3 rounded-xl border border-[#E2E8E3] dark:border-[#1B3529] flex items-center justify-between">
-              <span className="text-[#5B6D62]">Referensi Transaksi / Operasional Terkait</span>
-              <span className="font-mono font-bold text-[#0C3B2E] dark:text-[#86C390]">
-                {countMasterEntityReferences(detailRow.refType, detailRow.id, detailRow.refLookup, {
-                  transactions,
-                  sales,
-                  production,
-                  payroll,
-                  purchaseOrders,
-                  profitSharing,
-                })}{' '}
-                rekaman
-              </span>
-            </div>
-
-            {detailRow.history.length > 0 && (
-              <div className="space-y-2">
-                <div className="flex items-center gap-1.5 font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
-                  <History className="w-3.5 h-3.5 text-[#BB8A52]" />
-                  Riwayat Perubahan (Immutable Log)
-                </div>
-                <div className="divide-y divide-[#EBF0EC] dark:divide-[#183025] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl px-3">
-                  {detailRow.history.map((h, i) => (
-                    <div key={i} className="py-2">
-                      <div className="font-medium text-[#111C17] dark:text-[#EDF3EF]">{h.summary}</div>
-                      <div className="text-[10.5px] text-[#5B6D62] font-mono">{h.date} · {h.by}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </MotionModal>
+      {/* Unified DetailPopup with View + In-Place Edit + Status Toggle + Delete */}
+      <DetailPopup
+        open={Boolean(detailMeta)}
+        onClose={() => {
+          setDetailEditMode(false);
+          setEditingId(null);
+          setDetailRowId(null);
+        }}
+        title={detailMeta?.row.name || 'Detail Master Data'}
+        code={detailMeta?.row.code}
+        active={Boolean(detailMeta?.row.active)}
+        fields={detailMeta?.fields || []}
+        referenceCount={detailMeta?.refCount}
+        history={detailMeta?.history || []}
+        editMode={detailEditMode}
+        canEdit={canEdit}
+        canToggle={canEdit}
+        canDelete={canDelete && Boolean(detailMeta && !detailMeta.row.isSystemDefault)}
+        hasChanges={hasUnsavedDetailEdit}
+        saving={submitting}
+        onEnterEdit={() => {
+          if (!detailMeta || !canEdit) return;
+          const init = buildEditFormState(detailMeta.row);
+          setEditingId(detailMeta.row.id);
+          setFormState(init);
+          setDetailInitialSnapshot(JSON.stringify(init));
+          setDetailEditMode(true);
+        }}
+        onCancelEdit={() => {
+          setDetailEditMode(false);
+          setEditingId(null);
+        }}
+        onSaveEdit={(e) => handleSaveForm(e, 'detail_edit')}
+        onRequestToggleStatus={() => {
+          if (!detailMeta || !canEdit) return;
+          setStatusToggleTarget(detailMeta.row);
+        }}
+        onRequestDelete={() => {
+          if (!detailMeta || !canDelete || detailMeta.row.isSystemDefault) return;
+          setDeleteTarget({
+            id: detailMeta.row.id,
+            name: detailMeta.row.name,
+            refType: detailMeta.refType,
+            refLookup: detailMeta.refLookup,
+            isInDb: !detailMeta.row.isSystemDefault,
+            row: detailMeta.row,
+          });
+        }}
+        editForm={renderDomainFormFields()}
+      />
 
       {/* Profit Sharing Policy Modal (Investor tab) */}
       <MotionModal
@@ -2702,27 +2762,23 @@ export function MasterDataView({
           <div className="grid grid-cols-2 gap-2.5">
             <div>
               <label className="block font-medium mb-1">Basis Perhitungan</label>
-              <select
+              <SearchableDropdown
                 value={policyForm.basis}
-                onChange={(e) => setPolicyForm((p) => ({ ...p, basis: e.target.value as MasterProfitSharingPolicyRecord['basis'] }))}
-                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-              >
-                <option value="net_profit_after_depreciation">Laba Bersih Setelah Penyusutan</option>
-                <option value="gross_profit">Laba Kotor</option>
-                <option value="cash_surplus">Surplus Kas Bersih</option>
-              </select>
+                onChange={(val) => setPolicyForm((p) => ({ ...p, basis: val as MasterProfitSharingPolicyRecord['basis'] }))}
+                options={[
+                  { value: 'net_profit_after_depreciation', label: 'Laba Bersih Setelah Penyusutan' },
+                  { value: 'gross_profit', label: 'Laba Kotor' },
+                  { value: 'cash_surplus', label: 'Surplus Kas Bersih' },
+                ]}
+              />
             </div>
             <div>
               <label className="block font-medium mb-1">Periode Pembagian</label>
-              <select
+              <SearchableDropdown
                 value={policyForm.distributionPeriod}
-                onChange={(e) => setPolicyForm((p) => ({ ...p, distributionPeriod: e.target.value as MasterProfitSharingPolicyRecord['distributionPeriod'] }))}
-                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-              >
-                {['Bulanan', 'Per Siklus', 'Triwulan', 'Tahunan'].map((d) => (
-                  <option key={d} value={d}>{d}</option>
-                ))}
-              </select>
+                onChange={(val) => setPolicyForm((p) => ({ ...p, distributionPeriod: val as MasterProfitSharingPolicyRecord['distributionPeriod'] }))}
+                options={['Bulanan', 'Per Siklus', 'Triwulan', 'Tahunan'].map((d) => ({ value: d, label: d }))}
+              />
             </div>
           </div>
 
@@ -2735,20 +2791,20 @@ export function MasterDataView({
                 max="100"
                 value={policyForm.retainedEarningsPct}
                 onChange={(e) => setPolicyForm((p) => ({ ...p, retainedEarningsPct: Number(e.target.value) }))}
-                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
               />
             </div>
             <div>
               <label className="block font-medium mb-1">Pemulihan CAPEX</label>
-              <select
+              <SearchableDropdown
                 value={policyForm.capexRecoveryMode}
-                onChange={(e) => setPolicyForm((p) => ({ ...p, capexRecoveryMode: e.target.value as MasterProfitSharingPolicyRecord['capexRecoveryMode'] }))}
-                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-              >
-                <option value="none">Tidak Ada</option>
-                <option value="fixed_amount">Nominal Tetap</option>
-                <option value="percentage">Persentase (%)</option>
-              </select>
+                onChange={(val) => setPolicyForm((p) => ({ ...p, capexRecoveryMode: val as MasterProfitSharingPolicyRecord['capexRecoveryMode'] }))}
+                options={[
+                  { value: 'none', label: 'Tidak Ada' },
+                  { value: 'fixed_amount', label: 'Nominal Tetap' },
+                  { value: 'percentage', label: 'Persentase (%)' },
+                ]}
+              />
             </div>
             <div>
               <label className="block font-medium mb-1">Nilai CAPEX Recovery</label>
@@ -2757,7 +2813,7 @@ export function MasterDataView({
                 min="0"
                 value={policyForm.capexRecoveryValue}
                 onChange={(e) => setPolicyForm((p) => ({ ...p, capexRecoveryValue: Number(e.target.value) }))}
-                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
               />
             </div>
           </div>
@@ -2769,20 +2825,20 @@ export function MasterDataView({
                 type="date"
                 value={policyForm.effectiveFrom}
                 onChange={(e) => setPolicyForm((p) => ({ ...p, effectiveFrom: e.target.value }))}
-                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
               />
             </div>
             <div>
               <label className="block font-medium mb-1">Mekanisme Approval</label>
-              <select
+              <SearchableDropdown
                 value={policyForm.approvalMechanism}
-                onChange={(e) => setPolicyForm((p) => ({ ...p, approvalMechanism: e.target.value as MasterProfitSharingPolicyRecord['approvalMechanism'] }))}
-                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-              >
-                <option value="Tenant Admin + Finance">Tenant Admin + Finance</option>
-                <option value="Tenant Super Admin Only">Tenant Super Admin Only</option>
-                <option value="Semua Pemilik">Semua Pemilik</option>
-              </select>
+                onChange={(val) => setPolicyForm((p) => ({ ...p, approvalMechanism: val as MasterProfitSharingPolicyRecord['approvalMechanism'] }))}
+                options={[
+                  { value: 'Tenant Admin + Finance', label: 'Tenant Admin + Finance' },
+                  { value: 'Tenant Super Admin Only', label: 'Tenant Super Admin Only' },
+                  { value: 'Semua Pemilik', label: 'Semua Pemilik' },
+                ]}
+              />
             </div>
           </div>
 
@@ -2796,51 +2852,44 @@ export function MasterDataView({
           </label>
 
           <div className="flex justify-end gap-2 pt-2 border-t border-[#EBF0EC] dark:border-[#183025]">
-            <button type="button" onClick={() => setPolicyModalOpen(false)} className="px-3.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435]">
+            <button type="button" onClick={() => setPolicyModalOpen(false)} className="px-4 py-2 rounded-full border border-[#D4DFD7] dark:border-[#244435]">
               Batal
             </button>
-            <MotionButton type="submit" motionState={savingPolicy ? 'loading' : 'idle'} className="px-4 py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold">
+            <MotionButton type="submit" motionState={savingPolicy ? 'loading' : 'idle'} className="px-4 py-2 rounded-full bg-[#0C3B2E] text-white font-semibold">
               Simpan Kebijakan
             </MotionButton>
           </div>
         </form>
       </MotionModal>
 
-      {/* Referential Integrity Delete Confirmation */}
-      {(() => {
-        const refCount = deleteTarget
-          ? countMasterEntityReferences(deleteTarget.refType, deleteTarget.id, deleteTarget.refLookup, {
-              transactions,
-              sales,
-              production,
-              payroll,
-              purchaseOrders,
-              profitSharing,
-            })
-          : 0;
-        const blockedByRefs = refCount > 0;
-        return (
-          <ConfirmActionModal
-            open={Boolean(deleteTarget)}
-            title={blockedByRefs ? 'Penghapusan Diblokir Integritas Data' : `Hapus "${deleteTarget?.name || ''}"?`}
-            message={
-              blockedByRefs
-                ? `"${deleteTarget?.name}" masih dirujuk oleh ${refCount} catatan transaksi/operasional. Penghapusan permanen ditolak agar histori laporan keuangan tetap valid — silakan gunakan tombol Nonaktifkan pada tabel.`
-                : `Data "${deleteTarget?.name}" belum memiliki referensi transaksi aktif dan akan dihapus permanen dari database perusahaan.`
-            }
-            confirmLabel={blockedByRefs ? 'Mengerti' : 'Ya, Hapus Permanen'}
-            cancelLabel="Tutup"
-            danger={!blockedByRefs}
-            loading={deleting}
-            onConfirm={
-              blockedByRefs
-                ? () => setDeleteTarget(null)
-                : handleConfirmDelete
-            }
-            onCancel={() => setDeleteTarget(null)}
-          />
-        );
-      })()}
+      {/* Status Confirmation Modal triggered from DetailPopup */}
+      <StatusConfirmationModal
+        open={Boolean(statusToggleTarget)}
+        isCurrentlyActive={Boolean(statusToggleTarget?.active)}
+        itemLabel={statusToggleTarget ? `${statusToggleTarget.name} (${statusToggleTarget.code})` : undefined}
+        onCancel={() => setStatusToggleTarget(null)}
+        onConfirm={async () => {
+          if (!statusToggleTarget) return;
+          await handleToggleActive(statusToggleTarget);
+        }}
+      />
+
+      {/* Delete Confirmation Modal with Referential Integrity Fallback */}
+      <DeleteConfirmationModal
+        open={Boolean(deleteTarget)}
+        itemLabel={deleteTarget ? `${deleteTarget.name} (${deleteTarget.row.code})` : undefined}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirmDelete={handleConfirmDelete}
+        onConfirmSoftDeactivate={
+          canEdit && deleteTarget?.row.active
+            ? async () => {
+                if (!deleteTarget) return;
+                await handleToggleActive(deleteTarget.row);
+              }
+            : undefined
+        }
+      />
+
       <KpiDrilldownModal data={drilldown} onClose={() => setDrilldown(null)} />
     </div>
   );

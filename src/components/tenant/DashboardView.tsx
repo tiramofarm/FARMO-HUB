@@ -20,7 +20,6 @@ import {
   ArrowUp,
   ArrowUpRight,
   Check,
-  ChevronDown,
   Combine,
   Eye,
   EyeOff,
@@ -34,7 +33,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import {
   computeDashboardMetrics,
   computeProductionForecast,
@@ -47,6 +46,8 @@ import { getTransitionForMode } from '../../config/motion';
 import { useMotionSettings } from '../../context/MotionContext';
 import { buildDashboardCardDrilldown } from '../../services/kpiService';
 import { KpiDrilldownModal } from '../dashboard/KpiDrilldownModal';
+import { MACOS_GLASS } from '../../styles/designTokens';
+import { MACOS_TRANSITIONS } from '../../styles/motionTokens';
 import type {
   AssetRecord,
   BaglogBatch,
@@ -65,8 +66,9 @@ import type {
   TransactionRecord,
 } from '../../types/farmo';
 import { PanelCard } from '../ui/Primitives';
-import { MotionButton, MotionCard } from '../motion/MotionPrimitives';
+import { MotionButton } from '../motion/MotionPrimitives';
 import { PeriodFilterBar } from '../common/PeriodFilterBar';
+import { SearchableDropdown } from '../shared/SearchableDropdown';
 
 interface DashboardViewProps {
   tenant: Tenant;
@@ -202,9 +204,11 @@ export function DashboardView({
   const storageKey = `farmo_dash_v2_layout_${uid || 'anon'}_${tenant.tenantId}`;
 
   const [editMode, setEditMode] = useState(false);
-  const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [soloChartKey, setSoloChartKey] = useState<SeriesKey | null>(null);
-  const [activeHeroCardId, setActiveHeroCardId] = useState<DashboardCardMetric['id'] | null>(null);
+  const [activeHeroCardState, setActiveHeroCardState] = useState<{
+    id: DashboardCardMetric['id'];
+    triggerEl: HTMLElement | null;
+  } | null>(null);
 
   const [layout, setLayout] = useState<DashboardLayoutPref>(() => {
     try {
@@ -293,11 +297,6 @@ export function DashboardView({
     }));
   };
 
-  const toggleExpandCard = (id: string) => {
-    haptic('selection');
-    setExpandedCards((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
-
   const toggleCombinedSeries = (key: SeriesKey) => {
     haptic('selection');
     setLayout((prev) => {
@@ -324,13 +323,16 @@ export function DashboardView({
   const budgetPct = summary.budgetTotal > 0 ? (summary.totalOpex / summary.budgetTotal) * 100 : 0;
 
   const activeHeroCard = useMemo(
-    () => (activeHeroCardId ? metrics.cards.find((c) => c.id === activeHeroCardId) || null : null),
-    [activeHeroCardId, metrics.cards],
+    () =>
+      activeHeroCardState
+        ? metrics.cards.find((c) => c.id === activeHeroCardState.id) || null
+        : null,
+    [activeHeroCardState, metrics.cards],
   );
 
   const heroDrilldownData = useMemo(() => {
     if (!activeHeroCard) return null;
-    return buildDashboardCardDrilldown({
+    const baseData = buildDashboardCardDrilldown({
       card: activeHeroCard,
       resolvedPeriod,
       transactions,
@@ -346,7 +348,7 @@ export function DashboardView({
           <button
             type="button"
             onClick={() => onExportExcel()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] text-xs font-medium hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] text-xs font-medium hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 text-[#6D9773]" />
             Ekspor Excel
@@ -354,7 +356,7 @@ export function DashboardView({
           <button
             type="button"
             onClick={() => onExportPdf()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] text-xs font-medium hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] text-xs font-medium hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
           >
             <FileText className="w-3.5 h-3.5 text-[#BB8A52]" />
             Ekspor PDF
@@ -362,8 +364,13 @@ export function DashboardView({
         </>
       ),
     });
+    return {
+      ...baseData,
+      returnFocusTo: activeHeroCardState?.triggerEl ?? null,
+    };
   }, [
     activeHeroCard,
+    activeHeroCardState,
     resolvedPeriod,
     transactions,
     sales,
@@ -397,7 +404,7 @@ export function DashboardView({
               haptic('selection');
               setEditMode((v) => !v);
             }}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border whitespace-nowrap transition-colors ${
+            className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-full border whitespace-nowrap transition-colors ${
               editMode
                 ? 'bg-[#BB8A52] text-white border-[#BB8A52]'
                 : 'border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]'
@@ -414,7 +421,7 @@ export function DashboardView({
                 haptic('success');
                 setLayout(DEFAULT_LAYOUT);
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-full border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] whitespace-nowrap"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Reset Tata Letak
@@ -427,7 +434,7 @@ export function DashboardView({
               haptic('tap');
               onExportExcel();
             }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-full border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] whitespace-nowrap"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 text-[#6D9773]" />
             Ekspor 17-Sheet Excel
@@ -438,7 +445,7 @@ export function DashboardView({
               haptic('tap');
               onExportPdf();
             }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-full bg-[#0C3B2E] text-white hover:bg-[#145240] whitespace-nowrap"
           >
             <FileText className="w-3.5 h-3.5" />
             Cetak Laporan PDF
@@ -449,10 +456,9 @@ export function DashboardView({
       {/* Global Flexible Period Filter Bar */}
       <PeriodFilterBar value={periodFilter} onChange={onPeriodChange} baglogs={baglogs} />
 
-      {/* 10 Expandable Cards Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-start">
+      {/* 10 Interactive KPI Cards Grid (No "Rincian" Button — Full Clickable Hero Drill-down) */}
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-stretch">
         {visibleCards.map((card, idx) => {
-          const isExpanded = Boolean(expandedCards[card.id]);
           const isHidden = layout.hiddenCards.includes(card.id);
           const formattedValue = card.unit === 'KG' ? formatKg(card.value) : formatIdr(card.value);
           const formattedPrev = card.unit === 'KG' ? formatKg(card.previousValue) : formatIdr(card.previousValue);
@@ -471,27 +477,50 @@ export function DashboardView({
           return (
             <motion.div
               key={card.id}
-              layout
+              layout={editMode}
               layoutId={effectiveMode === 'full' && !editMode ? `kpi-hero-${card.id}` : undefined}
-              transition={getTransitionForMode(effectiveMode, 'medium', true)}
+              transition={
+                editMode
+                  ? getTransitionForMode(effectiveMode, 'medium', true)
+                  : MACOS_TRANSITIONS.heroMorph
+              }
+              whileHover={
+                !editMode && effectiveMode === 'full'
+                  ? { y: -2, transition: MACOS_TRANSITIONS.micro }
+                  : undefined
+              }
+              whileTap={
+                !editMode && effectiveMode !== 'minimal'
+                  ? { scale: 0.99, transition: MACOS_TRANSITIONS.micro }
+                  : undefined
+              }
               role={editMode ? undefined : 'button'}
               tabIndex={editMode ? undefined : 0}
-              onClick={() => {
+              aria-label={editMode ? undefined : `Buka detail ${card.title}`}
+              onClick={(e) => {
                 if (editMode) return;
                 haptic('selection');
-                setActiveHeroCardId(card.id);
+                setActiveHeroCardState({
+                  id: card.id,
+                  triggerEl: e.currentTarget,
+                });
               }}
               onKeyDown={(e) => {
                 if (editMode) return;
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   haptic('selection');
-                  setActiveHeroCardId(card.id);
+                  setActiveHeroCardState({
+                    id: card.id,
+                    triggerEl: e.currentTarget,
+                  });
                 }
               }}
-              className={`bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-4 transition-colors ${
-                editMode ? '' : 'cursor-pointer hover:border-[#6D9773] dark:hover:border-[#6D9773]/70'
-              } ${isExpanded ? 'xl:col-span-2 ring-1 ring-[#6D9773]/40' : ''} ${isHidden ? 'opacity-45' : ''}`}
+              className={`group rounded-2xl p-4 sm:p-5 flex flex-col justify-between ${MACOS_GLASS.kpiCard} ${
+                editMode
+                  ? ''
+                  : `cursor-pointer ${MACOS_GLASS.kpiCardInteractive} focus:outline-none focus:ring-2 focus:ring-[#6D9773]/40`
+              } ${isHidden ? 'opacity-45' : ''}`}
             >
               {editMode && (
                 <div
@@ -505,7 +534,7 @@ export function DashboardView({
                       disabled={idx === 0}
                       onClick={() => moveCard(card.id, -1)}
                       aria-label={`Geser ${card.title} ke atas`}
-                      className="p-1 rounded hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] disabled:opacity-35"
+                      className="p-1 rounded-full hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] disabled:opacity-35"
                     >
                       <ArrowUp className="w-3.5 h-3.5" />
                     </button>
@@ -514,7 +543,7 @@ export function DashboardView({
                       disabled={idx === visibleCards.length - 1}
                       onClick={() => moveCard(card.id, 1)}
                       aria-label={`Geser ${card.title} ke bawah`}
-                      className="p-1 rounded hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] disabled:opacity-35"
+                      className="p-1 rounded-full hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] disabled:opacity-35"
                     >
                       <ArrowDown className="w-3.5 h-3.5" />
                     </button>
@@ -522,7 +551,7 @@ export function DashboardView({
                       type="button"
                       onClick={() => toggleHideCard(card.id)}
                       aria-label={isHidden ? `Tampilkan ${card.title}` : `Sembunyikan ${card.title}`}
-                      className="p-1 rounded hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+                      className="p-1 rounded-full hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
                     >
                       {isHidden ? <EyeOff className="w-3.5 h-3.5 text-[#BB8A52]" /> : <Eye className="w-3.5 h-3.5 text-[#16794B]" />}
                     </button>
@@ -532,38 +561,23 @@ export function DashboardView({
 
               {/* Card Summary Header */}
               <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#5B6D62] dark:text-[#96AEA0] truncate">
-                    <span className="truncate">{card.title}</span>
-                    {!editMode && <Maximize2 className="w-3 h-3 opacity-45 shrink-0" />}
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-semibold text-[#5B6D62] dark:text-[#96AEA0] truncate">
+                    {card.title}
                   </div>
-                  <div className={`mt-1 text-2xl font-bold tabular-nums tracking-[-0.025em] ${valueColor}`}>
+                  <div className={`mt-1.5 text-2xl font-bold tabular-nums tracking-[-0.025em] ${valueColor}`}>
                     {formattedValue}
                   </div>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleExpandCard(card.id);
-                  }}
-                  aria-expanded={isExpanded}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DCE6DE] dark:border-[#214132] text-[11px] font-medium text-[#0C3B2E] dark:text-[#86C390] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] shrink-0"
-                >
-                  <span>{isExpanded ? 'Tutup' : 'Rincian'}</span>
-                  <motion.span
-                    animate={{ rotate: isExpanded ? 180 : 0 }}
-                    transition={getTransitionForMode(effectiveMode, 'micro')}
-                    className="inline-flex"
-                  >
-                    <ChevronDown className="w-3.5 h-3.5" />
-                  </motion.span>
-                </button>
+                {!editMode && (
+                  <span className="w-7 h-7 rounded-full inline-flex items-center justify-center bg-[#F4F7F5] dark:bg-[#132920] text-[#6D9773] opacity-65 group-hover:opacity-100 group-hover:bg-[#EAF2EC] dark:group-hover:bg-[#1A382B] transition-all shrink-0">
+                    <Maximize2 className="w-3.5 h-3.5" />
+                  </span>
+                )}
               </div>
 
               {/* Delta & Mini Sparkline Strip */}
-              <div className="mt-3 flex items-center justify-between gap-3 pt-2.5 border-t border-[#F0F4F1] dark:border-[#162C22]">
+              <div className="mt-3.5 flex items-center justify-between gap-3 pt-2.5 border-t border-[#F0F4F1] dark:border-[#162C22]">
                 <div className="space-y-0.5 min-w-0">
                   <div className="flex items-center gap-1.5 text-[11px] font-medium">
                     {card.deltaPct === null ? (
@@ -590,93 +604,6 @@ export function DashboardView({
 
                 <MiniSparkline values={card.sparkline} positive={card.tone !== 'danger'} />
               </div>
-
-              {/* Expanded Card Detail Body */}
-              <AnimatePresence initial={false}>
-                {isExpanded && (
-                  <motion.div
-                    initial={effectiveMode === 'minimal' ? false : { opacity: 0, height: 0 }}
-                    animate={{ opacity: 1, height: 'auto' }}
-                    exit={effectiveMode === 'minimal' ? undefined : { opacity: 0, height: 0 }}
-                    transition={getTransitionForMode(effectiveMode, 'medium', true)}
-                    className="overflow-hidden"
-                  >
-                    <div className="mt-4 pt-4 border-t border-[#E2E8E3] dark:border-[#1B3529] space-y-4">
-                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                        {/* Detailed Breakdown Rows */}
-                        <div className="rounded-lg bg-[#F7FAF8] dark:bg-[#11241B] border border-[#E6EDE8] dark:border-[#1C372A] p-3 space-y-2 text-xs">
-                          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#5B6D62] dark:text-[#96AEA0]">
-                            Rincian Komponen ({resolvedPeriod.label})
-                          </div>
-                          <div className="divide-y divide-[#E9EFEA] dark:divide-[#1A3327]">
-                            {card.details.map((row, rIdx) => (
-                              <div key={rIdx} className="py-1.5 flex items-center justify-between gap-3">
-                                <span className="text-[#5B6D62] dark:text-[#96AEA0]">{row.label}</span>
-                                <span className="font-mono font-semibold text-[#111C17] dark:text-[#EDF3EF] text-right">
-                                  {row.value}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Period Comparison Bar */}
-                        <div className="rounded-lg bg-[#F7FAF8] dark:bg-[#11241B] border border-[#E6EDE8] dark:border-[#1C372A] p-3 flex flex-col justify-between">
-                          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#5B6D62] dark:text-[#96AEA0] mb-2">
-                            Perbandingan Periode
-                          </div>
-                          <div className="h-32">
-                            <ResponsiveContainer width="100%" height="100%">
-                              <BarChart
-                                data={[
-                                  { name: 'Periode Lalu', val: Math.max(0, card.previousValue) },
-                                  { name: 'Periode Aktif', val: Math.max(0, card.value) },
-                                ]}
-                              >
-                                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8E3" />
-                                <XAxis dataKey="name" tick={{ fontSize: 10 }} />
-                                <YAxis tick={{ fontSize: 10 }} />
-                                <Tooltip
-                                  formatter={(v) =>
-                                    card.unit === 'KG' ? formatKg(Number(v ?? 0)) : formatIdr(Number(v ?? 0))
-                                  }
-                                />
-                                <Bar
-                                  dataKey="val"
-                                  name={card.title}
-                                  fill={card.tone === 'danger' ? '#C2593F' : '#0C3B2E'}
-                                  radius={[4, 4, 0, 0]}
-                                />
-                              </BarChart>
-                            </ResponsiveContainer>
-                          </div>
-                          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[#6B7E72]">
-                            <span>Sumber: {card.dataSource}</span>
-                            <span>Update: {metrics.lastUpdatedLabel}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div
-                        onClick={(e) => e.stopPropagation()}
-                        className="flex flex-wrap items-center justify-between gap-2"
-                      >
-                        <span className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">
-                          Semua angka berasal dari transaksi/produksi terverifikasi pada rentang tanggal aktif.
-                        </span>
-                        <MotionButton
-                          type="button"
-                          onClick={() => onNavigate(card.drilldownTab)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0C3B2E] text-white text-xs font-semibold hover:bg-[#145240]"
-                        >
-                          {card.drilldownLabel}
-                          <ArrowUpRight className="w-3.5 h-3.5" />
-                        </MotionButton>
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
             </motion.div>
           );
         })}
@@ -841,29 +768,34 @@ export function DashboardView({
                         <div className="text-[11px] text-[#5B6D62]">Satuan: {meta.unit}</div>
                       </div>
                       <div className="flex items-center gap-1.5">
-                        <select
-                          value={cType}
-                          onChange={(e) =>
-                            setLayout((prev) => ({
-                              ...prev,
-                              chartTypes: {
-                                ...prev.chartTypes,
-                                [meta.key]: e.target.value as 'bar' | 'line' | 'area',
-                              },
-                            }))
-                          }
-                          aria-label={`Tipe grafik ${meta.label}`}
-                          className="px-2 py-1 rounded-md border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-[11px]"
-                        >
-                          <option value="bar">Bar</option>
-                          <option value="line">Line</option>
-                          <option value="area">Area</option>
-                        </select>
+                        <div className="w-28">
+                          <SearchableDropdown
+                            size="sm"
+                            value={cType}
+                            onChange={(val) =>
+                              setLayout((prev) => ({
+                                ...prev,
+                                chartTypes: {
+                                  ...prev.chartTypes,
+                                  [meta.key]: val as 'bar' | 'line' | 'area',
+                                },
+                              }))
+                            }
+                            options={[
+                              { value: 'bar', label: 'Bar' },
+                              { value: 'line', label: 'Line' },
+                              { value: 'area', label: 'Area' },
+                            ]}
+                            searchPlaceholder="Tipe grafik..."
+                            ariaLabel={`Tipe grafik ${meta.label}`}
+                            menuMinWidth={160}
+                          />
+                        </div>
                         <button
                           type="button"
                           onClick={() => setSoloChartKey(isSolo ? null : meta.key)}
                           title={isSolo ? 'Perkecil' : 'Perbesar Grafik'}
-                          className="p-1.5 rounded-md border border-[#D4DFD7] dark:border-[#244435] hover:bg-white dark:hover:bg-[#13281F]"
+                          className="p-2 rounded-full border border-[#D4DFD7] dark:border-[#244435] hover:bg-white dark:hover:bg-[#13281F]"
                         >
                           {isSolo ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
                         </button>
@@ -1022,7 +954,7 @@ export function DashboardView({
       {/* Universal Hero / Shared-Element Transition KPI Drill-Down Modal */}
       <KpiDrilldownModal
         data={heroDrilldownData}
-        onClose={() => setActiveHeroCardId(null)}
+        onClose={() => setActiveHeroCardState(null)}
       />
     </div>
   );

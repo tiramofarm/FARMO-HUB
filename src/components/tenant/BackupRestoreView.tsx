@@ -48,6 +48,7 @@ import type {
 import { KpiMetric, ModalDialog, PanelCard } from '../ui/Primitives';
 import { MotionButton } from '../motion/MotionPrimitives';
 import { KpiDrilldownModal, type KpiDrilldownData } from '../dashboard/KpiDrilldownModal';
+import { SearchableDropdown } from '../shared/SearchableDropdown';
 
 type BackupSubTab = 'drive' | 'schedule' | 'restore' | 'history';
 
@@ -866,15 +867,18 @@ export function BackupRestoreView({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-medium mb-1">Frekuensi</label>
-                  <select
+                  <SearchableDropdown
                     value={schedFreq}
-                    onChange={(e) => setSchedFreq(e.target.value as 'daily' | 'weekly' | 'monthly')}
-                    className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                  >
-                    <option value="daily">Harian (Daily)</option>
-                    <option value="weekly">Mingguan (Weekly)</option>
-                    <option value="monthly">Bulanan (Monthly)</option>
-                  </select>
+                    onChange={(val) => setSchedFreq(val as 'daily' | 'weekly' | 'monthly')}
+                    options={[
+                      { value: 'daily', label: 'Harian (Daily)' },
+                      { value: 'weekly', label: 'Mingguan (Weekly)' },
+                      { value: 'monthly', label: 'Bulanan (Monthly)' },
+                    ]}
+                    placeholder="Pilih frekuensi..."
+                    searchPlaceholder="Cari frekuensi..."
+                    ariaLabel="Frekuensi backup"
+                  />
                 </div>
 
                 <div>
@@ -883,7 +887,7 @@ export function BackupRestoreView({
                     type="time"
                     value={schedTime}
                     onChange={(e) => setSchedTime(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent tabular-nums"
+                    className="w-full px-3.5 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent tabular-nums"
                   />
                 </div>
               </div>
@@ -891,15 +895,17 @@ export function BackupRestoreView({
               {schedFreq === 'weekly' && (
                 <div>
                   <label className="block font-medium mb-1">Hari Pelaksanaan (Mingguan)</label>
-                  <select
-                    value={schedDow}
-                    onChange={(e) => setSchedDow(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                  >
-                    {DAY_NAMES.map((d, idx) => (
-                      <option key={d} value={idx}>{d}</option>
-                    ))}
-                  </select>
+                  <SearchableDropdown
+                    value={String(schedDow)}
+                    onChange={(val) => setSchedDow(Number(val))}
+                    options={DAY_NAMES.map((d, idx) => ({
+                      value: String(idx),
+                      label: d,
+                    }))}
+                    placeholder="Pilih hari..."
+                    searchPlaceholder="Cari hari..."
+                    ariaLabel="Hari Pelaksanaan"
+                  />
                 </div>
               )}
 
@@ -912,22 +918,25 @@ export function BackupRestoreView({
                     max={28}
                     value={schedDom}
                     onChange={(e) => setSchedDom(Math.min(28, Math.max(1, Number(e.target.value) || 1)))}
-                    className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent tabular-nums"
+                    className="w-full px-3.5 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent tabular-nums"
                   />
                 </div>
               )}
 
               <div>
                 <label className="block font-medium mb-1">Zona Waktu</label>
-                <select
+                <SearchableDropdown
                   value={schedTz}
-                  onChange={(e) => setSchedTz(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                >
-                  <option value="Asia/Jakarta">WIB — Asia/Jakarta (UTC+7)</option>
-                  <option value="Asia/Makassar">WITA — Asia/Makassar (UTC+8)</option>
-                  <option value="Asia/Jayapura">WIT — Asia/Jayapura (UTC+9)</option>
-                </select>
+                  onChange={(val) => setSchedTz(val)}
+                  options={[
+                    { value: 'Asia/Jakarta', label: 'WIB — Asia/Jakarta (UTC+7)' },
+                    { value: 'Asia/Makassar', label: 'WITA — Asia/Makassar (UTC+8)' },
+                    { value: 'Asia/Jayapura', label: 'WIT — Asia/Jayapura (UTC+9)' },
+                  ]}
+                  placeholder="Pilih zona waktu..."
+                  searchPlaceholder="Cari zona waktu..."
+                  ariaLabel="Zona Waktu"
+                />
               </div>
             </div>
 
@@ -1303,37 +1312,55 @@ export function BackupRestoreView({
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
                   placeholder="Cari nama file / ID..."
-                  className="px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                  className="px-3.5 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
                 />
-                <select
-                  value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value as 'all' | 'verified' | 'failed' | 'deleted')}
-                  className="px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                >
-                  <option value="all">Semua Status</option>
-                  <option value="verified">Terverifikasi</option>
-                  <option value="failed">Gagal</option>
-                  <option value="deleted">Dihapus Retensi</option>
-                </select>
-                <select
-                  value={typeFilter}
-                  onChange={(e) => setTypeFilter(e.target.value as 'all' | 'manual' | 'scheduled' | 'pre_restore')}
-                  className="px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                >
-                  <option value="all">Semua Tipe</option>
-                  <option value="manual">Manual</option>
-                  <option value="scheduled">Otomatis</option>
-                  <option value="pre_restore">Pre-Restore</option>
-                </select>
-                <select
-                  value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value as 'newest' | 'largest' | 'records')}
-                  className="px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                >
-                  <option value="newest">Terbaru</option>
-                  <option value="largest">Ukuran Terbesar</option>
-                  <option value="records">Record Terbanyak</option>
-                </select>
+                <div className="w-36">
+                  <SearchableDropdown
+                    size="sm"
+                    value={statusFilter}
+                    onChange={(val) => setStatusFilter(val as 'all' | 'verified' | 'failed' | 'deleted')}
+                    options={[
+                      { value: 'all', label: 'Semua Status' },
+                      { value: 'verified', label: 'Terverifikasi' },
+                      { value: 'failed', label: 'Gagal' },
+                      { value: 'deleted', label: 'Dihapus Retensi' },
+                    ]}
+                    searchPlaceholder="Cari status..."
+                    ariaLabel="Filter status backup"
+                    menuMinWidth={180}
+                  />
+                </div>
+                <div className="w-36">
+                  <SearchableDropdown
+                    size="sm"
+                    value={typeFilter}
+                    onChange={(val) => setTypeFilter(val as 'all' | 'manual' | 'scheduled' | 'pre_restore')}
+                    options={[
+                      { value: 'all', label: 'Semua Tipe' },
+                      { value: 'manual', label: 'Manual' },
+                      { value: 'scheduled', label: 'Otomatis' },
+                      { value: 'pre_restore', label: 'Pre-Restore' },
+                    ]}
+                    searchPlaceholder="Cari tipe..."
+                    ariaLabel="Filter tipe backup"
+                    menuMinWidth={180}
+                  />
+                </div>
+                <div className="w-40">
+                  <SearchableDropdown
+                    size="sm"
+                    value={sortBy}
+                    onChange={(val) => setSortBy(val as 'newest' | 'largest' | 'records')}
+                    options={[
+                      { value: 'newest', label: 'Terbaru' },
+                      { value: 'largest', label: 'Ukuran Terbesar' },
+                      { value: 'records', label: 'Record Terbanyak' },
+                    ]}
+                    searchPlaceholder="Cari urutan..."
+                    ariaLabel="Urutkan riwayat backup"
+                    menuMinWidth={180}
+                  />
+                </div>
               </div>
             }
           >

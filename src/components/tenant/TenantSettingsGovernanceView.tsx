@@ -26,6 +26,7 @@ import { PanelCard } from '../ui/Primitives';
 import { BrandLogo } from '../branding/BrandLogo';
 import { TenantLogo } from '../branding/TenantLogo';
 import { BackupRestoreView } from './BackupRestoreView';
+import { SearchableDropdown } from '../shared/SearchableDropdown';
 
 interface Props {
   tenant: Tenant;
@@ -665,23 +666,39 @@ export function TenantSettingsGovernanceView({
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <PanelCard title="Undang Anggota Workspace">
             <form onSubmit={handleInviteMember} className="space-y-3 text-xs">
-              <input required type="email" value={invEmail} onChange={(e) => setInvEmail(e.target.value)} placeholder="Email Google pengguna *" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              <select value={invRole} onChange={(e) => setInvRole(e.target.value as TenantRole)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                <option value="admin">Admin</option>
-                <option value="finance">Finance</option>
-                <option value="pengelola">Pengelola Farm</option>
-                <option value="investor">Investor (Portal Privat)</option>
-                <option value="anggota">Anggota</option>
-              </select>
+              <input required type="email" value={invEmail} onChange={(e) => setInvEmail(e.target.value)} placeholder="Email Google pengguna *" className="w-full px-3.5 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+              <SearchableDropdown
+                value={invRole}
+                onChange={(val) => setInvRole(val as TenantRole)}
+                options={[
+                  { value: 'admin', label: 'Admin' },
+                  { value: 'finance', label: 'Finance' },
+                  { value: 'pengelola', label: 'Pengelola Farm' },
+                  { value: 'investor', label: 'Investor (Portal Privat)' },
+                  { value: 'anggota', label: 'Anggota' },
+                ]}
+                placeholder="Pilih peran..."
+                searchPlaceholder="Cari peran..."
+                ariaLabel="Peran anggota"
+              />
               {invRole === 'investor' && (
-                <select value={invInvestorId} onChange={(e) => setInvInvestorId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                  <option value="">-- Tautkan Profil Investor --</option>
-                  {investors.map((inv) => (
-                    <option key={inv.id} value={inv.id}>{inv.name}</option>
-                  ))}
-                </select>
+                <SearchableDropdown
+                  value={invInvestorId}
+                  onChange={(val) => setInvInvestorId(val)}
+                  options={[
+                    { value: '', label: '-- Tautkan Profil Investor --' },
+                    ...investors.map((inv) => ({
+                      value: inv.id,
+                      label: inv.name,
+                      active: inv.status === 'active',
+                    })),
+                  ]}
+                  placeholder="-- Tautkan Profil Investor --"
+                  searchPlaceholder="Cari profil investor..."
+                  ariaLabel="Tautkan Profil Investor"
+                />
               )}
-              <button type="submit" disabled={!isTenantAdmin} className="w-full py-2.5 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
+              <button type="submit" disabled={!isTenantAdmin} className="w-full py-2.5 rounded-full bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
                 Kirim Undangan
               </button>
             </form>
@@ -728,18 +745,31 @@ export function TenantSettingsGovernanceView({
 
           <PanelCard title="Buat Tagihan Pembayaran / Upgrade Paket" subtitle="Mendukung VA, QRIS, E-Wallet, Transfer Bank (Verifikasi Webhook)">
             <form onSubmit={handleCreatePaymentInvoice} className="space-y-3 text-xs">
-              <select value={targetPlanId} onChange={(e) => setTargetPlanId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                {plans.map((p) => (
-                  <option key={p.planId} value={p.planId}>{p.name} — {formatIdr(p.monthlyPrice)}/bulan</option>
-                ))}
-              </select>
-              <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as 'va' | 'qris' | 'ewallet' | 'bank_transfer')} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                <option value="qris">QRIS</option>
-                <option value="va">Virtual Account (VA)</option>
-                <option value="ewallet">E-Wallet</option>
-                <option value="bank_transfer">Transfer Bank</option>
-              </select>
-              <button type="submit" disabled={!isTenantAdmin} className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
+              <SearchableDropdown
+                value={targetPlanId}
+                onChange={(val) => setTargetPlanId(val)}
+                options={plans.map((p) => ({
+                  value: p.planId,
+                  label: `${p.name} — ${formatIdr(p.monthlyPrice)}/bulan`,
+                }))}
+                placeholder="Pilih paket langganan..."
+                searchPlaceholder="Cari paket..."
+                ariaLabel="Pilih Paket Langganan"
+              />
+              <SearchableDropdown
+                value={payMethod}
+                onChange={(val) => setPayMethod(val as 'va' | 'qris' | 'ewallet' | 'bank_transfer')}
+                options={[
+                  { value: 'qris', label: 'QRIS' },
+                  { value: 'va', label: 'Virtual Account (VA)' },
+                  { value: 'ewallet', label: 'E-Wallet' },
+                  { value: 'bank_transfer', label: 'Transfer Bank' },
+                ]}
+                placeholder="Pilih metode pembayaran..."
+                searchPlaceholder="Cari metode..."
+                ariaLabel="Metode Pembayaran Paket"
+              />
+              <button type="submit" disabled={!isTenantAdmin} className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-full bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
                 <CreditCard className="w-3.5 h-3.5" />
                 Buat Invoice Pembayaran (Pending)
               </button>
@@ -752,15 +782,22 @@ export function TenantSettingsGovernanceView({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <PanelCard title="Kirim Tiket Dukungan Pelanggan">
             <form onSubmit={handleCreateSupportTicket} className="space-y-3 text-xs">
-              <input required value={tkSubject} onChange={(e) => setTkSubject(e.target.value)} placeholder="Subjek kendala / permintaan *" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              <select value={tkPriority} onChange={(e) => setTkPriority(e.target.value as 'low' | 'medium' | 'high' | 'urgent')} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                <option value="low">Prioritas Rendah</option>
-                <option value="medium">Prioritas Sedang</option>
-                <option value="high">Prioritas Tinggi</option>
-                <option value="urgent">Urgent</option>
-              </select>
-              <textarea required rows={3} value={tkDesc} onChange={(e) => setTkDesc(e.target.value)} placeholder="Jelaskan kendala Anda..." className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              <button type="submit" className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg bg-[#0C3B2E] text-white font-semibold">
+              <input required value={tkSubject} onChange={(e) => setTkSubject(e.target.value)} placeholder="Subjek kendala / permintaan *" className="w-full px-3.5 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+              <SearchableDropdown
+                value={tkPriority}
+                onChange={(val) => setTkPriority(val as 'low' | 'medium' | 'high' | 'urgent')}
+                options={[
+                  { value: 'low', label: 'Prioritas Rendah' },
+                  { value: 'medium', label: 'Prioritas Sedang' },
+                  { value: 'high', label: 'Prioritas Tinggi' },
+                  { value: 'urgent', label: 'Urgent' },
+                ]}
+                placeholder="Pilih prioritas..."
+                searchPlaceholder="Cari prioritas..."
+                ariaLabel="Prioritas Tiket"
+              />
+              <textarea required rows={3} value={tkDesc} onChange={(e) => setTkDesc(e.target.value)} placeholder="Jelaskan kendala Anda..." className="w-full px-3.5 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+              <button type="submit" className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-full bg-[#0C3B2E] text-white font-semibold">
                 <LifeBuoy className="w-3.5 h-3.5" />
                 Kirim Tiket Bantuan
               </button>
@@ -769,14 +806,21 @@ export function TenantSettingsGovernanceView({
 
           <PanelCard title="Izin Akses Dukungan Sementara (Privacy Guard)" subtitle="Support Admin hanya dapat membaca data Anda jika Anda memberi izin berbatas waktu">
             <form onSubmit={handleGrantSupportAccess} className="space-y-3 text-xs">
-              <input required value={grantSupportUid} onChange={(e) => setGrantSupportUid(e.target.value)} placeholder="UID Support Admin *" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
-              <input required value={grantReason} onChange={(e) => setGrantReason(e.target.value)} placeholder="Alasan & ruang lingkup bantuan *" className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
-              <select value={grantHours} onChange={(e) => setGrantHours(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                <option value="2">Berlaku 2 Jam (Read-Only)</option>
-                <option value="24">Berlaku 24 Jam (Read-Only)</option>
-                <option value="72">Berlaku 72 Jam (Read-Only)</option>
-              </select>
-              <button type="submit" disabled={!isTenantAdmin} className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg border border-[#0C3B2E] text-[#0C3B2E] dark:text-[#86C390] font-semibold disabled:opacity-50">
+              <input required value={grantSupportUid} onChange={(e) => setGrantSupportUid(e.target.value)} placeholder="UID Support Admin *" className="w-full px-3.5 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono" />
+              <input required value={grantReason} onChange={(e) => setGrantReason(e.target.value)} placeholder="Alasan & ruang lingkup bantuan *" className="w-full px-3.5 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+              <SearchableDropdown
+                value={grantHours}
+                onChange={(val) => setGrantHours(val)}
+                options={[
+                  { value: '2', label: 'Berlaku 2 Jam (Read-Only)' },
+                  { value: '24', label: 'Berlaku 24 Jam (Read-Only)' },
+                  { value: '72', label: 'Berlaku 72 Jam (Read-Only)' },
+                ]}
+                placeholder="Pilih durasi izin..."
+                searchPlaceholder="Cari durasi..."
+                ariaLabel="Durasi Izin Support"
+              />
+              <button type="submit" disabled={!isTenantAdmin} className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-full border border-[#0C3B2E] text-[#0C3B2E] dark:text-[#86C390] font-semibold disabled:opacity-50">
                 <ShieldCheck className="w-3.5 h-3.5" />
                 Berikan Izin Sementara
               </button>

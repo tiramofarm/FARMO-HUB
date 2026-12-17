@@ -124,6 +124,29 @@
   box-shadow: 0 0 0 3px rgba(109, 151, 115, 0.18);
 }
 
+.farmo-thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(109, 151, 115, 0.35) transparent;
+}
+
+.farmo-thin-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.farmo-thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.farmo-thin-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(109, 151, 115, 0.35);
+  border-radius: 9999px;
+}
+
+.farmo-thin-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(109, 151, 115, 0.55);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     scroll-behavior: auto !important;

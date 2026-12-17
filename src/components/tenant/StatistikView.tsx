@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import type { StatistikSubId } from '../../config/navigation';
 import { extractClimateTargets } from '../../lib/accountingConfig';
+import { SearchableDropdown } from '../shared/SearchableDropdown';
 import {
   computeDashboardMetrics,
   computeProductionForecast,
@@ -936,24 +937,27 @@ export function StatistikView({
                 value={saleProdFilter}
                 onChange={(e) => setSaleProdFilter(e.target.value)}
                 placeholder="Cari produk (mis. Grade A)..."
-                className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                className="px-3.5 py-2 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
               />
               <input
                 value={saleCustFilter}
                 onChange={(e) => setSaleCustFilter(e.target.value)}
                 placeholder="Cari nama pelanggan..."
-                className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                className="px-3.5 py-2 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
               />
-              <select
+              <SearchableDropdown
                 value={saleChannelFilter}
-                onChange={(e) => setSaleChannelFilter(e.target.value)}
-                className="px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-              >
-                <option value="all">Semua Kanal</option>
-                <option value="tiramo_revenue">Penjualan Aktual (Tiramo Revenue)</option>
-                <option value="consignment">Konsinyasi</option>
-                <option value="free_non_revenue">Sampel / Gratis (Non-Omzet)</option>
-              </select>
+                onChange={(val) => setSaleChannelFilter(val)}
+                options={[
+                  { value: 'all', label: 'Semua Kanal' },
+                  { value: 'tiramo_revenue', label: 'Penjualan Aktual (Tiramo Revenue)' },
+                  { value: 'consignment', label: 'Konsinyasi' },
+                  { value: 'free_non_revenue', label: 'Sampel / Gratis (Non-Omzet)' },
+                ]}
+                placeholder="Semua Kanal"
+                searchPlaceholder="Cari kanal penjualan..."
+                ariaLabel="Filter kanal penjualan"
+              />
             </div>
           </PanelCard>
 
@@ -1236,16 +1240,20 @@ export function StatistikView({
             <div className="flex items-center gap-2 text-xs">
               <Thermometer className="w-4 h-4 text-[#6D9773]" />
               <span className="font-semibold">Filter Lokasi Kumbung:</span>
-              <select
-                value={climateLocFilter}
-                onChange={(e) => setClimateLocFilter(e.target.value)}
-                className="px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-              >
-                <option value="all">Semua Kumbung</option>
-                {climateStats.locations.map((loc) => (
-                  <option key={loc} value={loc}>{loc}</option>
-                ))}
-              </select>
+              <div className="w-52">
+                <SearchableDropdown
+                  size="sm"
+                  value={climateLocFilter}
+                  onChange={(val) => setClimateLocFilter(val)}
+                  options={[
+                    { value: 'all', label: 'Semua Kumbung' },
+                    ...climateStats.locations.map((loc) => ({ value: loc, label: loc })),
+                  ]}
+                  placeholder="Semua Kumbung"
+                  searchPlaceholder="Cari lokasi kumbung..."
+                  ariaLabel="Filter Lokasi Kumbung"
+                />
+              </div>
             </div>
           </div>
 

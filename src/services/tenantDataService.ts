@@ -12,6 +12,7 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { generateDocId } from '../lib/formatters';
+import { sanitizeFirestorePayload } from '../lib/firestoreSanitize';
 
 export type TenantSubcollection =
   | 'master_items'
@@ -70,9 +71,10 @@ export async function createTenantDoc<T extends Record<string, unknown>>(
 ): Promise<string> {
   const docId = customId || generateDocId(prefix);
   const path = `tenants/${tenantId}/${subCol}/${docId}`;
+  const cleanPayload = sanitizeFirestorePayload(payload);
   try {
     await setDoc(doc(db, 'tenants', tenantId, subCol, docId), {
-      ...payload,
+      ...cleanPayload,
       tenantId,
       createdBy: uid,
       createdAt: serverTimestamp(),
@@ -91,9 +93,10 @@ export async function updateTenantDoc(
   patch: Record<string, unknown>
 ): Promise<void> {
   const path = `tenants/${tenantId}/${subCol}/${docId}`;
+  const cleanPatch = sanitizeFirestorePayload(patch);
   try {
     await updateDoc(doc(db, 'tenants', tenantId, subCol, docId), {
-      ...patch,
+      ...cleanPatch,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {

@@ -1,6 +1,13 @@
 import express, { NextFunction, Request, Response } from 'express';
 import crypto from 'crypto';
 import { DecodedIdToken } from 'firebase-admin/auth';
+import {
+  commitFirestoreWrites,
+  fetchFirestoreCollection,
+  fetchFirestoreDoc,
+  FirestoreWrite,
+  toFields,
+} from './serverFirestoreRest';
 
 export interface CrudRouterDeps {
   projectId: string;
@@ -84,119 +91,6 @@ function setIdempotencyCached(key: string, payload: Record<string, unknown>) {
     }
   }
   idempotencyCache.set(key, { expiresAt: Date.now() + 60_000, payload });
-}
-
-function fromFirestoreValue(val: Record<string, unknown>): unknown {
-  if ('stringValue' in val) return val.stringValue;
-  if ('integerValue' in val) return Number(val.integerValue);
-  if ('doubleValue' in val) return Number(val.doubleValue);
-  if ('booleanValue' in val) return val.booleanValue;
-  if ('nullValue' in val) return null;
-  if ('timestampValue' in val) return val.timestampValue;
-  if ('arrayValue' in val) {
-    const arr = (val.arrayValue as { values?: Record<string, unknown>[] })?.values ?? [];
-    return arr.map(fromFirestoreValue);
-  }
-  if ('mapValue' in val) {
-    const fields = (val.mapValue as { fields?: Record<string, Record<string, unknown>> })?.fields ?? {};
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(fields)) {
-      out[k] = fromFirestoreValue(v);
-    }
-    return out;
-  }
-  return null;
-}
-
-function decodeDoc(doc: { name?: string; fields?: Record<string, Record<string, unknown>> }) {
-  const out: Record<string, unknown> = {};
-  if (doc.name) {
-    const parts = doc.name.split('/');
-    out.id = parts[parts.length - 1];
-  }
-  if (doc.fields) {
-    for (const [k, v] of Object.entries(doc.fields)) {
-      out[k] = fromFirestoreValue(v);
-    }
-  }
-  return out;
-}
-
-function toFirestoreValue(val: unknown): Record<string, unknown> {
-  if (val === null || val === undefined) return { nullValue: null };
-  if (typeof val === 'boolean') return { booleanValue: val };
-  if (typeof val === 'number') {
-    if (!Number.isFinite(val)) return { doubleValue: 0 };
-    if (Number.isInteger(val)) return { integerValue: String(val) };
-    return { doubleValue: val };
-  }
-  if (typeof val === 'string') return { stringValue: val };
-  if (Array.isArray(val)) {
-    return { arrayValue: { values: val.map((item) => toFirestoreValue(item)) } };
-  }
-  if (typeof val === 'object') {
-    const fields: Record<string, Record<string, unknown>> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      if (v === undefined) continue;
-      fields[k] = toFirestoreValue(v);
-    }
-    return { mapValue: { fields } };
-  }
-  return { stringValue: String(val) };
-}
-
-function toFields(obj: Record<string, unknown>): Record<string, Record<string, unknown>> {
-  const fields: Record<string, Record<string, unknown>> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v === undefined) continue;
-    fields[k] = toFirestoreValue(v);
-  }
-  return fields;
-}
-
-async function fetchDoc(firestoreBase: string, docPath: string, idToken: string) {
-  const resp = await fetch(`${firestoreBase}/${docPath}`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
-  if (resp.status === 404) return null;
-  if (!resp.ok) {
-    const txt = await resp.text();
-    throw new Error(`Firestore GET ${docPath} (${resp.status}): ${txt}`);
-  }
-  return decodeDoc((await resp.json()) as { name?: string; fields?: Record<string, Record<string, unknown>> });
-}
-
-async function fetchCollection(firestoreBase: string, colPath: string, idToken: string, pageSize = 200) {
-  const resp = await fetch(`${firestoreBase}/${colPath}?pageSize=${pageSize}`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
-  if (resp.status === 403 || resp.status === 404) return [];
-  if (!resp.ok) {
-    const txt = await resp.text();
-    throw new Error(`Firestore LIST ${colPath} (${resp.status}): ${txt}`);
-  }
-  const json = (await resp.json()) as { documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }> };
-  return (json.documents ?? []).map(decodeDoc);
-}
-
-async function commitWrites(firestoreBase: string, idToken: string, writes: Array<Record<string, unknown>>) {
-  if (writes.length === 0) return;
-  const commitUrl = firestoreBase.replace(/\/documents$/, '/documents:commit');
-  const CHUNK = 150;
-  for (let i = 0; i < writes.length; i += CHUNK) {
-    const resp = await fetch(commitUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ writes: writes.slice(i, i + CHUNK) }),
-    });
-    if (!resp.ok) {
-      const txt = await resp.text();
-      throw new Error(`Firestore commit failed (${resp.status}): ${txt}`);
-    }
-  }
 }
 
 function dbDocPath(deps: CrudRouterDeps, tenantId: string, subCol: string, docId: string) {
@@ -823,7 +717,7 @@ async function checkDependenciesBeforeDelete(
   if (col === 'baglog_batches') {
     const code = String(existing.batchCode || '').trim();
     if (code) {
-      const prods = await fetchCollection(deps.firestoreBase, `tenants/${tenantId}/production_records`, idToken, 200);
+      const prods = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${tenantId}/production_records`, idToken, 200);
       const count = prods.filter((p) => String(p.batchCode || '').trim() === code).length;
       if (count > 0) {
         return {
@@ -837,7 +731,7 @@ async function checkDependenciesBeforeDelete(
 
   if (col === 'employees') {
     const empName = String(existing.name || '').trim().toLowerCase();
-    const pays = await fetchCollection(deps.firestoreBase, `tenants/${tenantId}/attendance_payroll`, idToken, 200);
+    const pays = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${tenantId}/attendance_payroll`, idToken, 200);
     const count = pays.filter(
       (p) => p.employeeId === docId || (empName && String(p.employeeName || '').trim().toLowerCase() === empName),
     ).length;
@@ -852,7 +746,7 @@ async function checkDependenciesBeforeDelete(
 
   if (col === 'customers') {
     const custName = String(existing.name || '').trim().toLowerCase();
-    const sales = await fetchCollection(deps.firestoreBase, `tenants/${tenantId}/sales`, idToken, 200);
+    const sales = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${tenantId}/sales`, idToken, 200);
     const count = sales.filter(
       (s) => s.customerId === docId || (custName && String(s.customerName || '').trim().toLowerCase() === custName),
     ).length;
@@ -867,7 +761,7 @@ async function checkDependenciesBeforeDelete(
 
   if (col === 'suppliers') {
     const supName = String(existing.name || '').trim().toLowerCase();
-    const pos = await fetchCollection(deps.firestoreBase, `tenants/${tenantId}/purchase_orders`, idToken, 200);
+    const pos = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${tenantId}/purchase_orders`, idToken, 200);
     const count = pos.filter(
       (p) => p.supplierId === docId || (supName && String(p.supplierName || '').trim().toLowerCase() === supName),
     ).length;
@@ -882,7 +776,7 @@ async function checkDependenciesBeforeDelete(
 
   if (col === 'inventory_items') {
     const itemName = String(existing.name || '').trim().toLowerCase();
-    const movs = await fetchCollection(deps.firestoreBase, `tenants/${tenantId}/inventory_movements`, idToken, 200);
+    const movs = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${tenantId}/inventory_movements`, idToken, 200);
     const count = movs.filter(
       (m) => m.itemId === docId || (itemName && String(m.itemName || '').trim().toLowerCase() === itemName),
     ).length;
@@ -896,7 +790,7 @@ async function checkDependenciesBeforeDelete(
   }
 
   if (col === 'investors') {
-    const cycles = await fetchCollection(deps.firestoreBase, `tenants/${tenantId}/profit_sharing`, idToken, 200);
+    const cycles = await fetchFirestoreCollection(deps.firestoreBase, `tenants/${tenantId}/profit_sharing`, idToken, 200);
     const count = cycles.filter((c) => {
       const list = Array.isArray(c.allocations)
         ? c.allocations
@@ -932,7 +826,7 @@ export function createCrudRouter(deps: CrudRouterDeps) {
     }
     const uid = req.authUser!.uid;
     const idToken = req.idToken!;
-    const membership = await fetchDoc(deps.firestoreBase, `tenant_memberships/${tenantId}_${uid}`, idToken);
+    const membership = await fetchFirestoreDoc(deps.firestoreBase, `tenant_memberships/${tenantId}_${uid}`, idToken);
     if (!membership || membership.status !== 'active' || membership.tenantId !== tenantId) {
       res.status(403).json({ error: 'Akses ditolak: Anda bukan anggota aktif tenant ini.' });
       return null;
@@ -993,7 +887,7 @@ export function createCrudRouter(deps: CrudRouterDeps) {
       if (!preMembership) return;
 
       const existing = isEditIntent
-        ? await fetchDoc(deps.firestoreBase, `tenants/${preMembership.tenantId}/${col}/${docId}`, preMembership.idToken)
+        ? await fetchFirestoreDoc(deps.firestoreBase, `tenants/${preMembership.tenantId}/${col}/${docId}`, preMembership.idToken)
         : null;
 
       if (isEditIntent && !existing) {
@@ -1014,29 +908,37 @@ export function createCrudRouter(deps: CrudRouterDeps) {
       };
 
       const docPath = dbDocPath(deps, preMembership.tenantId, col, docId);
-      const writes: Array<Record<string, unknown>> = [];
+      const writes: FirestoreWrite[] = [];
 
       const entityFields = toFields(finalDoc);
-      if (existing?.createdAt) {
-        entityFields.createdAt = { timestampValue: String(existing.createdAt) };
-      }
 
-      writes.push({
-        update: {
-          name: docPath,
-          fields: entityFields,
-        },
-        updateTransforms: [
-          ...(!existing ? [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }] : []),
-          { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-        ],
-      });
+      if (existing) {
+        writes.push({
+          update: {
+            name: docPath,
+            fields: entityFields,
+          },
+          updateMask: { fieldPaths: Object.keys(entityFields) },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        });
+      } else {
+        writes.push({
+          update: {
+            name: docPath,
+            fields: entityFields,
+          },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+        });
+      }
 
       // Atomic inventory stock adjustment when creating new inventory_movements
       if (col === 'inventory_movements' && !existing && finalDoc.itemId) {
         const itemId = String(finalDoc.itemId);
         if (deps.validIdRegex.test(itemId)) {
-          const itemDoc = await fetchDoc(
+          const itemDoc = await fetchFirestoreDoc(
             deps.firestoreBase,
             `tenants/${preMembership.tenantId}/inventory_items/${itemId}`,
             preMembership.idToken,
@@ -1053,21 +955,12 @@ export function createCrudRouter(deps: CrudRouterDeps) {
                   : mType === 'adjustment'
                     ? Math.max(0, curStock + qty)
                     : qty;
-            const itemFields = toFields({
-              ...itemDoc,
-              tenantId: preMembership.tenantId,
-              createdBy: String(itemDoc.createdBy || preMembership.uid),
-              currentStock: nextStock,
-            });
-            delete itemFields.id;
-            if (itemDoc.createdAt) {
-              itemFields.createdAt = { timestampValue: String(itemDoc.createdAt) };
-            }
             writes.push({
               update: {
                 name: dbDocPath(deps, preMembership.tenantId, 'inventory_items', itemId),
-                fields: itemFields,
+                fields: toFields({ currentStock: nextStock }),
               },
+              updateMask: { fieldPaths: ['currentStock'] },
               updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
             });
           }
@@ -1093,7 +986,7 @@ export function createCrudRouter(deps: CrudRouterDeps) {
         updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
       });
 
-      await commitWrites(deps.firestoreBase, preMembership.idToken, writes);
+      await commitFirestoreWrites(deps.firestoreBase, preMembership.idToken, writes);
 
       const responsePayload = { success: true, docId, collection: col, mode: existing ? 'edit' : 'create' };
       if (idempKey) {
@@ -1137,7 +1030,7 @@ export function createCrudRouter(deps: CrudRouterDeps) {
       );
       if (!ctx) return;
 
-      const existing = await fetchDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/${col}/${docId}`, ctx.idToken);
+      const existing = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${ctx.tenantId}/${col}/${docId}`, ctx.idToken);
       if (!existing) {
         res.status(404).json({ error: 'Data tidak ditemukan atau sudah dihapus.' });
         return;
@@ -1156,29 +1049,19 @@ export function createCrudRouter(deps: CrudRouterDeps) {
       }
 
       const docPath = dbDocPath(deps, ctx.tenantId, col, docId);
-      const writes: Array<Record<string, unknown>> = [];
+      const writes: FirestoreWrite[] = [];
 
       if (mode === 'soft') {
-        const softFieldsObj: Record<string, unknown> = {
-          ...existing,
-          tenantId: ctx.tenantId,
-          createdBy: String(existing.createdBy || ctx.uid),
-        };
-        delete softFieldsObj.id;
-        if ('active' in existing || ['customers', 'inventory_items', 'employees', 'suppliers'].includes(col)) {
-          softFieldsObj.active = false;
-        } else {
-          softFieldsObj.status = 'inactive';
-        }
-        const softFields = toFields(softFieldsObj);
-        if (existing.createdAt) {
-          softFields.createdAt = { timestampValue: String(existing.createdAt) };
-        }
+        const statusPatch: Record<string, unknown> =
+          'active' in existing || ['customers', 'inventory_items', 'employees', 'suppliers'].includes(col)
+            ? { active: false }
+            : { status: 'inactive' };
         writes.push({
           update: {
             name: docPath,
-            fields: softFields,
+            fields: toFields(statusPatch),
           },
+          updateMask: { fieldPaths: Object.keys(statusPatch) },
           updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         });
       } else {
@@ -1204,7 +1087,7 @@ export function createCrudRouter(deps: CrudRouterDeps) {
         updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
       });
 
-      await commitWrites(deps.firestoreBase, ctx.idToken, writes);
+      await commitFirestoreWrites(deps.firestoreBase, ctx.idToken, writes);
       res.json({ success: true, docId, collection: col, mode });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menghapus data.' });

@@ -21,6 +21,7 @@ import {
   OperationType,
 } from '../firebase';
 import { logTenantAudit } from './bootstrapService';
+import { safeNumber, sanitizeFirestorePayload } from '../lib/firestoreSanitize';
 import type {
   BackupConnectionRecord,
   BackupHistoryRecord,
@@ -274,7 +275,7 @@ export async function syncPlatformBackupTelemetry(params: {
 }) {
   const verified = params.history.filter((h) => h.status === 'verified');
   const failed = params.history.filter((h) => h.status === 'failed');
-  const totalStorageBytes = verified.reduce((s, h) => s + Number(h.fileSizeBytes || 0), 0);
+  const totalStorageBytes = verified.reduce((s, h) => s + Math.max(0, safeNumber(h.fileSizeBytes)), 0);
   const latest = params.history[0];
 
   try {
@@ -404,11 +405,11 @@ export async function saveBackupSchedule(params: {
   const docRef = doc(db, 'tenants', params.tenant.tenantId, 'backup_schedules', 'default');
   const existing = await getDoc(docRef);
 
-  const payload = {
+  const payload = sanitizeFirestorePayload({
     tenantId: params.tenant.tenantId,
     ...params.schedule,
     nextRunAt,
-  };
+  });
 
   if (existing.exists()) {
     await updateDoc(docRef, {

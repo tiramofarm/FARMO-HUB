@@ -1,12 +1,11 @@
 import React from 'react';
-import { Maximize2 } from 'lucide-react';
 import {
   MotionButton,
   MotionCard,
   MotionModal,
-  MotionNumber,
   MotionStatus,
 } from '../motion/MotionPrimitives';
+import { UniversalKpiCard } from '../dashboard/UniversalKpiCard';
 
 export function PanelCard({
   title,
@@ -38,7 +37,7 @@ export function PanelCard({
       jiggleIndex={jiggleIndex}
       layoutAnimate={layoutAnimate}
       onClick={onClick}
-      className={`bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl ${className}`}
+      className={`bg-white/95 dark:bg-[#0D1E17]/95 backdrop-blur-md border border-[#E2E8E3] dark:border-[#1B3529] rounded-2xl ${className}`}
     >
       {(title || action) && (
         <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 border-b border-[#EBF0EC] dark:border-[#183025]">
@@ -60,80 +59,8 @@ export function PanelCard({
   );
 }
 
-export function KpiMetric({
-  label,
-  value,
-  numericValue,
-  formatter,
-  meta,
-  tone = 'neutral',
-  onClick,
-  layoutId,
-}: {
-  label: string;
-  value: string;
-  numericValue?: number;
-  formatter?: (n: number) => string;
-  meta?: string;
-  tone?: 'neutral' | 'positive' | 'warning' | 'danger';
-  onClick?: () => void;
-  layoutId?: string;
-}) {
-  const toneClass =
-    tone === 'positive'
-      ? 'text-[#0C3B2E] dark:text-[#86C390]'
-      : tone === 'warning'
-        ? 'text-[#B27A3B] dark:text-[#E2B279]'
-        : tone === 'danger'
-          ? 'text-red-700 dark:text-red-400'
-          : 'text-[#111C17] dark:text-[#EDF3EF]';
-
-  return (
-    <MotionCard
-      interactive={Boolean(onClick)}
-      layoutId={layoutId}
-      onClick={onClick}
-      role={onClick ? 'button' : undefined}
-      tabIndex={onClick ? 0 : undefined}
-      onKeyDown={
-        onClick
-          ? (e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onClick();
-              }
-            }
-          : undefined
-      }
-      className={`group bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-4 ${
-        onClick
-          ? 'cursor-pointer hover:border-[#6D9773] dark:hover:border-[#6D9773] hover:shadow-sm transition-all text-left focus:outline-none focus:ring-2 focus:ring-[#6D9773]/40'
-          : ''
-      }`}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <div className="text-xs font-medium text-[#5B6D62] dark:text-[#96AEA0] truncate">
-          {label}
-        </div>
-        {onClick && (
-          <Maximize2 className="w-3 h-3 shrink-0 text-[#6D9773] opacity-40 group-hover:opacity-100 transition-opacity" />
-        )}
-      </div>
-      <div className={`mt-1.5 text-xl font-bold tabular-nums tracking-[-0.025em] ${toneClass}`}>
-        {typeof numericValue === 'number' && formatter ? (
-          <MotionNumber value={numericValue} formatter={formatter} />
-        ) : (
-          value
-        )}
-      </div>
-      {meta && (
-        <div className="mt-1 text-xs text-[#6B7E72] dark:text-[#849B8D] truncate">{meta}</div>
-      )}
-    </MotionCard>
-  );
-}
-
-export const UniversalKpiCard = KpiMetric;
+export const KpiMetric = UniversalKpiCard;
+export { UniversalKpiCard };
 
 export function EmptyState({
   title,

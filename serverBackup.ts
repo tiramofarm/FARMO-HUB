@@ -2,6 +2,12 @@ import express, { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import JSZip from 'jszip';
 import { DecodedIdToken } from 'firebase-admin/auth';
+import {
+  commitFirestoreWrites,
+  fetchFirestoreCollectionAll,
+  fetchFirestoreDoc,
+  toFirestoreValue,
+} from './serverFirestoreRest';
 
 export interface BackupRouterDeps {
   projectId: string;
@@ -179,166 +185,7 @@ function decryptSnapshot(encryptedBlob: Buffer, tenantId: string, projectId: str
   }
 }
 
-// -----------------------------------------------------------------------------
-// Firestore REST Value Serialization & Paginated Helpers
-// -----------------------------------------------------------------------------
-function fromFirestoreValue(val: Record<string, unknown>): unknown {
-  if ('stringValue' in val) return val.stringValue;
-  if ('integerValue' in val) return Number(val.integerValue);
-  if ('doubleValue' in val) return Number(val.doubleValue);
-  if ('booleanValue' in val) return val.booleanValue;
-  if ('nullValue' in val) return null;
-  if ('timestampValue' in val) return val.timestampValue;
-  if ('arrayValue' in val) {
-    const arr = (val.arrayValue as { values?: Record<string, unknown>[] })?.values ?? [];
-    return arr.map(fromFirestoreValue);
-  }
-  if ('mapValue' in val) {
-    const fields = (val.mapValue as { fields?: Record<string, Record<string, unknown>> })?.fields ?? {};
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(fields)) {
-      out[k] = fromFirestoreValue(v);
-    }
-    return out;
-  }
-  return null;
-}
-
-function decodeFirestoreDoc(doc: { name?: string; fields?: Record<string, Record<string, unknown>> }) {
-  const out: Record<string, unknown> = {};
-  if (doc.name) {
-    const parts = doc.name.split('/');
-    out.id = parts[parts.length - 1];
-  }
-  if (doc.fields) {
-    for (const [k, v] of Object.entries(doc.fields)) {
-      out[k] = fromFirestoreValue(v);
-    }
-  }
-  return out;
-}
-
-function toFirestoreValue(val: unknown): Record<string, unknown> {
-  if (val === null || val === undefined) {
-    return { nullValue: null };
-  }
-  if (typeof val === 'boolean') {
-    return { booleanValue: val };
-  }
-  if (typeof val === 'number') {
-    if (!Number.isFinite(val)) return { doubleValue: 0 };
-    if (Number.isInteger(val)) return { integerValue: String(val) };
-    return { doubleValue: val };
-  }
-  if (typeof val === 'string') {
-    return { stringValue: val };
-  }
-  if (Array.isArray(val)) {
-    return {
-      arrayValue: {
-        values: val.map((item) => toFirestoreValue(item)),
-      },
-    };
-  }
-  if (typeof val === 'object') {
-    const fields: Record<string, Record<string, unknown>> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      if (v === undefined) continue;
-      fields[k] = toFirestoreValue(v);
-    }
-    return { mapValue: { fields } };
-  }
-  return { stringValue: String(val) };
-}
-
-async function fetchFirestoreDoc(
-  firestoreBase: string,
-  docPath: string,
-  idToken: string
-): Promise<Record<string, unknown> | null> {
-  const resp = await fetch(`${firestoreBase}/${docPath}`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
-  if (resp.status === 404) return null;
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(`Firestore GET ${docPath} failed (${resp.status}): ${text}`);
-  }
-  const json = (await resp.json()) as {
-    name?: string;
-    fields?: Record<string, Record<string, unknown>>;
-  };
-  return decodeFirestoreDoc(json);
-}
-
-async function fetchFirestoreCollectionAll(
-  firestoreBase: string,
-  colPath: string,
-  idToken: string
-): Promise<Record<string, unknown>[]> {
-  const results: Record<string, unknown>[] = [];
-  let pageToken = '';
-  for (let page = 0; page < 30; page += 1) {
-    const url = `${firestoreBase}/${colPath}?pageSize=200${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
-    const resp = await fetch(url, {
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
-    if (resp.status === 403 || resp.status === 404) break;
-    if (!resp.ok) {
-      const text = await resp.text();
-      throw new Error(`Firestore LIST ${colPath} failed (${resp.status}): ${text}`);
-    }
-    const json = (await resp.json()) as {
-      documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }>;
-      nextPageToken?: string;
-    };
-    if (json.documents) {
-      for (const d of json.documents) {
-        results.push(decodeFirestoreDoc(d));
-      }
-    }
-    if (!json.nextPageToken) break;
-    pageToken = json.nextPageToken;
-  }
-  return results;
-}
-
-async function commitFirestoreWrites(
-  firestoreBase: string,
-  idToken: string,
-  writes: Array<Record<string, unknown>>
-): Promise<void> {
-  if (writes.length === 0) return;
-  const commitUrl = firestoreBase.replace(/\/documents$/, '/documents:commit');
-  const CHUNK_SIZE = 150;
-  for (let i = 0; i < writes.length; i += CHUNK_SIZE) {
-    const chunk = writes.slice(i, i + CHUNK_SIZE);
-    let lastError: Error | null = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const resp = await fetch(commitUrl, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ writes: chunk }),
-      });
-      if (resp.ok) {
-        lastError = null;
-        break;
-      }
-      const errText = await resp.text();
-      lastError = new Error(`Firestore commit failed (${resp.status}): ${errText}`);
-      if (resp.status >= 400 && resp.status < 500 && resp.status !== 429) {
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
-    }
-    if (lastError) {
-      throw lastError;
-    }
-  }
-}
+// Firestore REST helpers imported from ./serverFirestoreRest
 
 // -----------------------------------------------------------------------------
 // Google Drive REST v3 Helpers

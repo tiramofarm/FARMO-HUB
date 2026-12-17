@@ -42,6 +42,7 @@ import type {
 } from '../../types/farmo';
 import { PanelCard } from '../ui/Primitives';
 import { MotionButton, MotionModal } from '../motion/MotionPrimitives';
+import { SearchableDropdown } from '../shared/SearchableDropdown';
 
 interface StructuredTransactionFormProps {
   tenantId: string;
@@ -590,21 +591,25 @@ export function StructuredTransactionForm({
           </div>
           <div>
             <label className="block font-medium mb-1">3. Jenis Transaksi *</label>
-            <select
+            <SearchableDropdown
               value={selectedTxTypeId}
-              onChange={(e) => {
-                const chosen = masterTxTypes.find((t) => t.id === e.target.value);
+              onChange={(val) => {
+                const chosen = masterTxTypes.find((t) => t.id === val);
                 if (chosen) {
                   setSelectedTxTypeId(chosen.id);
                   setTxKind(chosen.kind);
                 }
               }}
-              className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              {masterTxTypes.map((t) => (
-                <option key={t.id} value={t.id}>{t.name}</option>
-              ))}
-            </select>
+              options={masterTxTypes.map((t) => ({
+                value: t.id,
+                label: t.name,
+                meta: t.code,
+                active: t.active,
+              }))}
+              placeholder="Pilih jenis transaksi..."
+              searchPlaceholder="Cari jenis transaksi..."
+              ariaLabel="Jenis Transaksi"
+            />
           </div>
           <div>
             <div className="flex items-center justify-between mb-1">
@@ -621,22 +626,25 @@ export function StructuredTransactionForm({
                   value={newCategoryName}
                   onChange={(e) => setNewCategoryName(e.target.value)}
                   placeholder="Nama kategori..."
-                  className="flex-1 px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                  className="flex-1 px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
                 />
-                <button type="button" onClick={() => void handleQuickAddCategory()} className="px-2.5 py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold">
+                <button type="button" onClick={() => void handleQuickAddCategory()} className="px-3 py-2 rounded-full bg-[#0C3B2E] text-white font-semibold">
                   Ok
                 </button>
               </div>
             ) : (
-              <select
+              <SearchableDropdown
                 value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-              >
-                {availableCategories.map((c) => (
-                  <option key={c.name} value={c.name}>{c.name}</option>
-                ))}
-              </select>
+                onChange={(val) => setCategory(val)}
+                options={availableCategories.map((c) => ({
+                  value: c.name,
+                  label: c.name,
+                  active: c.active,
+                }))}
+                placeholder="Pilih kategori..."
+                searchPlaceholder="Cari kategori..."
+                ariaLabel="Kategori Transaksi"
+              />
             )}
           </div>
         </div>
@@ -645,19 +653,21 @@ export function StructuredTransactionForm({
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div>
             <label className="block font-medium mb-1">5. Nama Pemilik (Penanggung Jawab)</label>
-            <select
+            <SearchableDropdown
               value={ownerUid}
-              onChange={(e) => {
-                setOwnerUid(e.target.value);
-                const found = ownerOptions.find((o) => o.uid === e.target.value);
+              onChange={(val) => {
+                setOwnerUid(val);
+                const found = ownerOptions.find((o) => o.uid === val);
                 if (found) setOwnerName(found.name);
               }}
-              className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              {ownerOptions.map((o) => (
-                <option key={o.uid} value={o.uid}>{o.name}</option>
-              ))}
-            </select>
+              options={ownerOptions.map((o) => ({
+                value: o.uid,
+                label: o.name,
+              }))}
+              placeholder="Pilih penanggung jawab..."
+              searchPlaceholder="Cari pemilik / pekerja..."
+              ariaLabel="Nama Pemilik"
+            />
           </div>
           <div>
             <div className="flex items-center justify-between mb-1">
@@ -674,35 +684,39 @@ export function StructuredTransactionForm({
                   value={newPartyName}
                   onChange={(e) => setNewPartyName(e.target.value)}
                   placeholder="Nama pihak..."
-                  className="flex-1 px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                  className="flex-1 px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
                 />
-                <button type="button" onClick={() => void handleQuickAddParty()} className="px-2.5 py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold">
+                <button type="button" onClick={() => void handleQuickAddParty()} className="px-3 py-2 rounded-full bg-[#0C3B2E] text-white font-semibold">
                   Ok
                 </button>
               </div>
             ) : (
               <div className="space-y-1">
-                <select
+                <SearchableDropdown
                   value={partyId}
-                  onChange={(e) => {
-                    const pid = e.target.value;
+                  onChange={(pid) => {
                     setPartyId(pid);
                     const found = partyOptions.find((p) => p.id === pid);
                     setPartyName(found ? found.name : '');
                   }}
-                  className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                >
-                  <option value="">-- Pilih atau Ketik Manual --</option>
-                  {partyOptions.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </select>
+                  options={[
+                    { value: '', label: '-- Pilih atau Ketik Manual --' },
+                    ...partyOptions.map((p) => ({
+                      value: p.id,
+                      label: p.name,
+                      meta: p.type.toUpperCase(),
+                    })),
+                  ]}
+                  placeholder="Pilih pihak terkait..."
+                  searchPlaceholder="Cari pelanggan / vendor..."
+                  ariaLabel="Pelanggan / Vendor / Pihak Terkait"
+                />
                 {!partyId && (
                   <input
                     value={partyName}
                     onChange={(e) => setPartyName(e.target.value)}
                     placeholder="Atau ketik nama pihak terkait..."
-                    className="w-full px-3 py-1.5 rounded-lg border border-[#E2E8E3] dark:border-[#1B3529] bg-transparent text-[11px]"
+                    className="w-full px-3 py-1.5 rounded-2xl border border-[#E2E8E3] dark:border-[#1B3529] bg-transparent text-[11px]"
                   />
                 )}
               </div>
@@ -710,59 +724,70 @@ export function StructuredTransactionForm({
           </div>
           <div>
             <label className="block font-medium mb-1">Akun Kas / Bank</label>
-            <select
+            <SearchableDropdown
               value={cashAccount}
-              onChange={(e) => setCashAccount(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              {cashAccountsList.map((acc) => (
-                <option key={acc} value={acc}>{acc}</option>
-              ))}
-            </select>
+              onChange={(val) => setCashAccount(val)}
+              options={cashAccountsList.map((acc) => ({
+                value: acc,
+                label: acc,
+              }))}
+              placeholder="Pilih akun kas..."
+              searchPlaceholder="Cari akun kas..."
+              ariaLabel="Akun Kas / Bank"
+            />
             {txKind === 'transfer' && (
               <div className="mt-1.5">
                 <label className="block text-[11px] text-[#5B6D62] mb-0.5">Rekening Tujuan Transfer</label>
-                <select
+                <SearchableDropdown
+                  size="sm"
                   value={transferTargetAccount}
-                  onChange={(e) => setTransferTargetAccount(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-[11px]"
-                >
-                  {cashAccountsList.map((acc) => (
-                    <option key={acc} value={acc}>{acc}</option>
-                  ))}
-                </select>
+                  onChange={(val) => setTransferTargetAccount(val)}
+                  options={cashAccountsList.map((acc) => ({
+                    value: acc,
+                    label: acc,
+                  }))}
+                  placeholder="Pilih rekening tujuan..."
+                  searchPlaceholder="Cari rekening tujuan..."
+                  ariaLabel="Rekening Tujuan Transfer"
+                />
               </div>
             )}
           </div>
           <div className="space-y-2">
             <div>
               <label className="block font-medium mb-1">Klasifikasi Data</label>
-              <select
+              <SearchableDropdown
                 value={classification}
-                onChange={(e) => setClassification(e.target.value as DataClassification)}
-                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-              >
-                <option value="actual">Actual (Riil)</option>
-                <option value="estimate">Estimate (Estimasi)</option>
-                <option value="adjustment">Adjustment (Penyesuaian)</option>
-                <option value="unverified">Unverified</option>
-              </select>
+                onChange={(val) => setClassification(val as DataClassification)}
+                options={[
+                  { value: 'actual', label: 'Actual (Riil)' },
+                  { value: 'estimate', label: 'Estimate (Estimasi)' },
+                  { value: 'adjustment', label: 'Adjustment (Penyesuaian)' },
+                  { value: 'unverified', label: 'Unverified' },
+                ]}
+                placeholder="Pilih klasifikasi..."
+                searchPlaceholder="Cari klasifikasi..."
+                ariaLabel="Klasifikasi Data"
+              />
             </div>
             {masterCycles.length > 0 && (
               <div>
                 <label className="block text-[11px] font-medium mb-0.5 text-[#5B6D62]">Siklus Produksi (Opsional)</label>
-                <select
+                <SearchableDropdown
+                  size="sm"
                   value={cycle}
-                  onChange={(e) => setCycle(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-[11px]"
-                >
-                  <option value="">Otomatis ({txDate.slice(0, 7)})</option>
-                  {masterCycles.map((c) => (
-                    <option key={c.id} value={c.cycleCode}>
-                      {c.cycleCode} · {c.kumbung} ({c.status})
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setCycle(val)}
+                  options={[
+                    { value: '', label: `Otomatis (${txDate.slice(0, 7)})` },
+                    ...masterCycles.map((c) => ({
+                      value: c.cycleCode,
+                      label: `${c.cycleCode} · ${c.kumbung} (${c.status})`,
+                    })),
+                  ]}
+                  placeholder={`Otomatis (${txDate.slice(0, 7)})`}
+                  searchPlaceholder="Cari siklus produksi..."
+                  ariaLabel="Siklus Produksi"
+                />
               </div>
             )}
           </div>
@@ -828,10 +853,10 @@ export function StructuredTransactionForm({
                     )}
                   </div>
                   {!row.isCustom && catalogProducts.length > 0 ? (
-                    <select
+                    <SearchableDropdown
                       value={row.itemId || ''}
-                      onChange={(e) => {
-                        const prod = catalogProducts.find((p) => p.id === e.target.value);
+                      onChange={(val) => {
+                        const prod = catalogProducts.find((p) => p.id === val);
                         if (prod) {
                           updateItemRow(idx, {
                             itemId: prod.id,
@@ -843,19 +868,24 @@ export function StructuredTransactionForm({
                           updateItemRow(idx, { itemId: '', productName: '' });
                         }
                       }}
-                      className="w-full px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                    >
-                      <option value="">-- Pilih Item --</option>
-                      {catalogProducts.map((p) => (
-                        <option key={p.id} value={p.id}>{p.name} ({p.unit})</option>
-                      ))}
-                    </select>
+                      options={[
+                        { value: '', label: '-- Pilih Item --' },
+                        ...catalogProducts.map((p) => ({
+                          value: p.id,
+                          label: `${p.name} (${p.unit})`,
+                          meta: formatIdr(p.unitPrice),
+                        })),
+                      ]}
+                      placeholder="-- Pilih Item --"
+                      searchPlaceholder="Cari produk / item..."
+                      ariaLabel="Produk / Item"
+                    />
                   ) : (
                     <input
                       value={row.productName}
                       onChange={(e) => updateItemRow(idx, { productName: e.target.value })}
                       placeholder="Nama produk / layanan..."
-                      className="w-full px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                      className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
                     />
                   )}
                 </div>
@@ -868,21 +898,24 @@ export function StructuredTransactionForm({
                     min="0.01"
                     value={row.quantity}
                     onChange={(e) => updateItemRow(idx, { quantity: Number(e.target.value) })}
-                    className="w-full px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                    className="w-full px-3 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
                   />
                 </div>
 
                 <div className="md:col-span-2">
                   <label className="block text-[11px] font-medium mb-1">10. Satuan</label>
-                  <select
+                  <SearchableDropdown
                     value={row.unit}
-                    onChange={(e) => updateItemRow(idx, { unit: e.target.value })}
-                    className="w-full px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                  >
-                    {accountingConfig.units.map((u) => (
-                      <option key={u} value={u}>{u}</option>
-                    ))}
-                  </select>
+                    onChange={(val) => updateItemRow(idx, { unit: val })}
+                    options={accountingConfig.units.map((u) => ({
+                      value: u,
+                      label: u,
+                    }))}
+                    placeholder="Satuan..."
+                    searchPlaceholder="Cari satuan..."
+                    ariaLabel="Satuan"
+                    menuMinWidth={160}
+                  />
                 </div>
 
                 <div className="md:col-span-2">
@@ -956,37 +989,45 @@ export function StructuredTransactionForm({
             <div className="grid grid-cols-2 gap-2.5">
               <div>
                 <label className="block text-[11px] text-[#5B6D62] mb-1">Status Bayar</label>
-                <select
+                <SearchableDropdown
                   value={paymentStatus}
-                  onChange={(e) => setPaymentStatus(e.target.value as TransactionPaymentStatus)}
-                  className="w-full px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                >
-                  {masterPaymentStatuses.map((st) => (
-                    <option key={st.id} value={st.code}>{st.name}</option>
-                  ))}
-                </select>
+                  onChange={(val) => setPaymentStatus(val as TransactionPaymentStatus)}
+                  options={masterPaymentStatuses.map((st) => ({
+                    value: st.code,
+                    label: st.name,
+                    active: st.active,
+                  }))}
+                  placeholder="Pilih status bayar..."
+                  searchPlaceholder="Cari status bayar..."
+                  ariaLabel="Status Bayar"
+                />
               </div>
               <div>
                 <label className="block text-[11px] text-[#5B6D62] mb-1">Metode Pembayaran</label>
-                <select
+                <SearchableDropdown
                   value={paymentMethod}
-                  onChange={(e) => {
-                    const chosen = e.target.value;
+                  onChange={(chosen) => {
                     setPaymentMethod(chosen);
                     const pmObj = masterPaymentMethods.find((m) => m.name === chosen);
                     if (pmObj?.cashAccount) {
                       setCashAccount(pmObj.cashAccount);
                     }
                   }}
-                  className="w-full px-2.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                >
-                  {masterPaymentMethods.map((pm) => (
-                    <option key={pm.id} value={pm.name}>{pm.name}</option>
-                  ))}
-                  {!masterPaymentMethods.some((pm) => pm.name === paymentMethod) && (
-                    <option value={paymentMethod}>{paymentMethod}</option>
-                  )}
-                </select>
+                  options={[
+                    ...masterPaymentMethods.map((pm) => ({
+                      value: pm.name,
+                      label: pm.name,
+                      meta: pm.cashAccount,
+                      active: pm.active,
+                    })),
+                    ...(!masterPaymentMethods.some((pm) => pm.name === paymentMethod) && paymentMethod
+                      ? [{ value: paymentMethod, label: paymentMethod, active: false }]
+                      : []),
+                  ]}
+                  placeholder="Pilih metode pembayaran..."
+                  searchPlaceholder="Cari metode pembayaran..."
+                  ariaLabel="Metode Pembayaran"
+                />
               </div>
               <div>
                 <label className="block text-[11px] text-[#5B6D62] mb-1">Nominal Dibayar (IDR)</label>

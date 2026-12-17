@@ -9,6 +9,7 @@ import {
 import { useMotionSettings } from '../../context/MotionContext';
 import type { BaglogBatch, PeriodFilterState, PeriodPreset } from '../../types/farmo';
 import { MotionDropdown } from '../motion/MotionPrimitives';
+import { SearchableDropdown } from '../shared/SearchableDropdown';
 
 interface PeriodFilterBarProps {
   value: PeriodFilterState;
@@ -35,10 +36,10 @@ export function PeriodFilterBar({ value, onChange, baglogs }: PeriodFilterBarPro
   const resolved = useMemo(() => resolvePeriodRange(value, baglogs), [value, baglogs]);
 
   return (
-    <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-3.5 space-y-3">
+    <div className="bg-white/95 dark:bg-[#0D1E17]/95 backdrop-blur-md border border-[#E2E8E3] dark:border-[#1B3529] rounded-2xl p-3.5 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         {/* Preset Switcher */}
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EFF3F0] dark:bg-[#13281F] rounded-lg">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EFF3F0] dark:bg-[#13281F] rounded-full">
           {PRESETS.map((p) => {
             const active = value.preset === p.id;
             return (
@@ -60,7 +61,7 @@ export function PeriodFilterBar({ value, onChange, baglogs }: PeriodFilterBarPro
                     cycleKey: p.id === 'cycle' && !value.cycleKey && cycles[0] ? cycles[0].key : value.cycleKey,
                   });
                 }}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                className={`px-3.5 py-1.5 text-xs font-medium rounded-full transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-[#0C3B2E] text-white shadow-sm'
                     : 'text-[#44544A] dark:text-[#96AEA0] hover:text-[#0C3B2E] dark:hover:text-[#EAF3ED]'
@@ -75,34 +76,37 @@ export function PeriodFilterBar({ value, onChange, baglogs }: PeriodFilterBarPro
         {/* Navigation & Context Controls */}
         <div className="flex flex-wrap items-center gap-2 text-xs relative">
           {value.preset === 'week' && (
-            <select
-              value={value.weekStartsOn}
-              onChange={(e) => onChange({ ...value, weekStartsOn: Number(e.target.value) as 0 | 1 })}
-              aria-label="Awal Minggu"
-              className="px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-xs"
-            >
-              <option value={1}>Minggu mulai Senin</option>
-              <option value={0}>Minggu mulai Minggu</option>
-            </select>
+            <div className="w-44">
+              <SearchableDropdown
+                size="sm"
+                value={String(value.weekStartsOn)}
+                onChange={(v) => onChange({ ...value, weekStartsOn: Number(v) as 0 | 1 })}
+                options={[
+                  { value: '1', label: 'Minggu mulai Senin' },
+                  { value: '0', label: 'Minggu mulai Minggu' },
+                ]}
+                searchPlaceholder="Cari awal minggu..."
+                ariaLabel="Awal Minggu"
+              />
+            </div>
           )}
 
           {value.preset === 'cycle' && (
-            <select
-              value={value.cycleKey}
-              onChange={(e) => onChange({ ...value, cycleKey: e.target.value })}
-              aria-label="Pilih Siklus Baglog"
-              className="px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-xs"
-            >
-              {cycles.length === 0 ? (
-                <option value="">Siklus Operasional (30 Hari)</option>
-              ) : (
-                cycles.map((c) => (
-                  <option key={c.key} value={c.key}>
-                    {c.label}
-                  </option>
-                ))
-              )}
-            </select>
+            <div className="w-56">
+              <SearchableDropdown
+                size="sm"
+                value={value.cycleKey}
+                onChange={(v) => onChange({ ...value, cycleKey: v })}
+                options={
+                  cycles.length === 0
+                    ? [{ value: '', label: 'Siklus Operasional (30 Hari)' }]
+                    : cycles.map((c) => ({ value: c.key, label: c.label }))
+                }
+                placeholder="Pilih Siklus Baglog"
+                searchPlaceholder="Cari siklus baglog..."
+                ariaLabel="Pilih Siklus Baglog"
+              />
+            </div>
           )}
 
           {value.preset !== 'cycle' && value.preset !== 'custom' && (
@@ -113,7 +117,7 @@ export function PeriodFilterBar({ value, onChange, baglogs }: PeriodFilterBarPro
                 if (e.target.value) onChange({ ...value, anchorDate: e.target.value });
               }}
               aria-label="Tanggal Referensi Periode"
-              className="px-2.5 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono text-xs"
+              className="px-3 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono text-xs"
             />
           )}
 

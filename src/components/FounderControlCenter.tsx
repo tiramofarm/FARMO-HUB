@@ -15,6 +15,7 @@ import { ArrowLeft, Check, Megaphone, Shield, Users } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { approveTenantRequest, logPlatformAudit } from '../services/bootstrapService';
 import { formatIdr, generateDocId } from '../lib/formatters';
+import { safeNumber } from '../lib/firestoreSanitize';
 import type {
   FeatureFlag,
   PlatformAnnouncement,
@@ -32,6 +33,7 @@ import { KpiMetric, PanelCard } from './ui/Primitives';
 import { AppIcon } from './branding/AppIcon';
 import { LoadingIndicator } from './branding/LoadingIndicator';
 import { formatBytes } from '../services/backupService';
+import { SearchableDropdown } from './shared/SearchableDropdown';
 
 interface FounderControlCenterProps {
   user: User;
@@ -240,15 +242,15 @@ export function FounderControlCenter({
       await updateDoc(doc(db, 'subscription_plans', editingPlan.planId), {
         name: editingPlan.name,
         description: editingPlan.description,
-        monthlyPrice: Number(editingPlan.monthlyPrice),
-        annualPrice: Number(editingPlan.annualPrice),
-        trialDays: Number(editingPlan.trialDays),
-        maxUsers: Number(editingPlan.maxUsers),
-        maxLocations: Number(editingPlan.maxLocations),
-        storageQuotaMb: Number(editingPlan.storageQuotaMb),
-        aiQuotaMonthly: Number(editingPlan.aiQuotaMonthly),
-        features: editingPlan.features,
-        active: editingPlan.active,
+        monthlyPrice: Math.max(0, safeNumber(editingPlan.monthlyPrice)),
+        annualPrice: Math.max(0, safeNumber(editingPlan.annualPrice)),
+        trialDays: Math.max(0, Math.round(safeNumber(editingPlan.trialDays))),
+        maxUsers: Math.max(1, Math.round(safeNumber(editingPlan.maxUsers, 1))),
+        maxLocations: Math.max(1, Math.round(safeNumber(editingPlan.maxLocations, 1))),
+        storageQuotaMb: Math.max(10, Math.round(safeNumber(editingPlan.storageQuotaMb, 10))),
+        aiQuotaMonthly: Math.max(0, Math.round(safeNumber(editingPlan.aiQuotaMonthly))),
+        features: Array.isArray(editingPlan.features) ? editingPlan.features.filter((f) => typeof f === 'string') : [],
+        active: Boolean(editingPlan.active),
         updatedAt: serverTimestamp(),
       });
       await logPlatformAudit({
@@ -826,12 +828,19 @@ export function FounderControlCenter({
                     </div>
                     <div>
                       <label className="block font-medium mb-1">Peran</label>
-                      <select value={staffRole} onChange={(e) => setStaffRole(e.target.value as 'platform_admin' | 'support_admin')} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                        <option value="support_admin">Support Admin</option>
-                        <option value="platform_admin">Platform Admin</option>
-                      </select>
+                      <SearchableDropdown
+                        value={staffRole}
+                        onChange={(val) => setStaffRole(val as 'platform_admin' | 'support_admin')}
+                        options={[
+                          { value: 'support_admin', label: 'Support Admin' },
+                          { value: 'platform_admin', label: 'Platform Admin' },
+                        ]}
+                        placeholder="Pilih peran..."
+                        searchPlaceholder="Cari peran..."
+                        ariaLabel="Peran Staf Platform"
+                      />
                     </div>
-                    <button type="submit" disabled={!isFounder} className="w-full py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
+                    <button type="submit" disabled={!isFounder} className="w-full py-2.5 rounded-full bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
                       Simpan Staf Platform
                     </button>
                   </form>
@@ -921,26 +930,40 @@ export function FounderControlCenter({
                     </div>
                     <div>
                       <label className="block font-medium mb-1">Kategori</label>
-                      <select value={annType} onChange={(e) => setAnnType(e.target.value as PlatformAnnouncement['type'])} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                        <option value="feature">Fitur Baru</option>
-                        <option value="maintenance">Maintenance</option>
-                        <option value="update">Pembaruan</option>
-                        <option value="billing">Informasi Pembayaran</option>
-                        <option value="important">Pengumuman Penting</option>
-                      </select>
+                      <SearchableDropdown
+                        value={annType}
+                        onChange={(val) => setAnnType(val as PlatformAnnouncement['type'])}
+                        options={[
+                          { value: 'feature', label: 'Fitur Baru' },
+                          { value: 'maintenance', label: 'Maintenance' },
+                          { value: 'update', label: 'Pembaruan' },
+                          { value: 'billing', label: 'Informasi Pembayaran' },
+                          { value: 'important', label: 'Pengumuman Penting' },
+                        ]}
+                        placeholder="Pilih kategori..."
+                        searchPlaceholder="Cari kategori..."
+                        ariaLabel="Kategori Pengumuman"
+                      />
                     </div>
                     <div>
                       <label className="block font-medium mb-1">Target</label>
-                      <select value={annScope} onChange={(e) => setAnnScope(e.target.value as PlatformAnnouncement['targetScope'])} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]">
-                        <option value="all">Semua Tenant</option>
-                        <option value="plan">Paket Tertentu</option>
-                      </select>
+                      <SearchableDropdown
+                        value={annScope}
+                        onChange={(val) => setAnnScope(val as PlatformAnnouncement['targetScope'])}
+                        options={[
+                          { value: 'all', label: 'Semua Tenant' },
+                          { value: 'plan', label: 'Paket Tertentu' },
+                        ]}
+                        placeholder="Pilih target..."
+                        searchPlaceholder="Cari target..."
+                        ariaLabel="Target Pengumuman"
+                      />
                     </div>
                     <div>
                       <label className="block font-medium mb-1">Isi Pengumuman *</label>
-                      <textarea required rows={4} value={annBody} onChange={(e) => setAnnBody(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
+                      <textarea required rows={4} value={annBody} onChange={(e) => setAnnBody(e.target.value)} className="w-full px-3.5 py-2 rounded-2xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent" />
                     </div>
-                    <button type="submit" disabled={!isFounder} className="w-full inline-flex items-center justify-center gap-2 py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
+                    <button type="submit" disabled={!isFounder} className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-full bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
                       <Megaphone className="w-3.5 h-3.5" />
                       Terbitkan Pengumuman
                     </button>

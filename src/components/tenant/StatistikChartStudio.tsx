@@ -33,6 +33,7 @@ import {
   Save,
   Trash2,
 } from 'lucide-react';
+import { SearchableDropdown } from '../shared/SearchableDropdown';
 import { extractSavedCharts } from '../../lib/accountingConfig';
 import { formatIdr } from '../../lib/formatters';
 import type { ResolvedPeriodRange } from '../../lib/periodFilterEngine';
@@ -366,59 +367,59 @@ export function StatistikChartStudio({
           </div>
           <div>
             <label className="block font-medium mb-1">Sumber Data</label>
-            <select
+            <SearchableDropdown
               value={newSource}
-              onChange={(e) => {
-                const src = e.target.value as CustomChartSource;
+              onChange={(val) => {
+                const src = val as CustomChartSource;
                 setNewSource(src);
                 const firstMetric = SOURCES.find((s) => s.id === src)?.metrics[0]?.id || 'total';
                 setNewMetric(firstMetric);
               }}
-              className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              {SOURCES.map((s) => (
-                <option key={s.id} value={s.id}>{s.label}</option>
-              ))}
-            </select>
+              options={SOURCES.map((s) => ({ value: s.id, label: s.label }))}
+              placeholder="Sumber data..."
+              searchPlaceholder="Cari sumber data..."
+              ariaLabel="Sumber Data Grafik"
+            />
           </div>
           <div>
             <label className="block font-medium mb-1">Metrik</label>
-            <select
+            <SearchableDropdown
               value={newMetric}
-              onChange={(e) => setNewMetric(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              {activeSourceMeta.metrics.map((m) => (
-                <option key={m.id} value={m.id}>{m.label}</option>
-              ))}
-            </select>
+              onChange={(val) => setNewMetric(val)}
+              options={activeSourceMeta.metrics.map((m) => ({ value: m.id, label: m.label }))}
+              placeholder="Pilih metrik..."
+              searchPlaceholder="Cari metrik..."
+              ariaLabel="Metrik Grafik"
+            />
           </div>
           <div>
             <label className="block font-medium mb-1">Tipe Grafik</label>
-            <select
+            <SearchableDropdown
               value={newType}
-              onChange={(e) => setNewType(e.target.value as CustomChartType)}
-              className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              {CHART_TYPES.map((t) => (
-                <option key={t.id} value={t.id}>{t.label}</option>
-              ))}
-            </select>
+              onChange={(val) => setNewType(val as CustomChartType)}
+              options={CHART_TYPES.map((t) => ({ value: t.id, label: t.label }))}
+              placeholder="Tipe grafik..."
+              searchPlaceholder="Cari tipe grafik..."
+              ariaLabel="Tipe Grafik"
+            />
           </div>
           <div>
             <label className="block font-medium mb-1">Kelompokkan (X)</label>
-            <select
+            <SearchableDropdown
               value={newGroup}
-              onChange={(e) => setNewGroup(e.target.value as SavedChartConfig['groupBy'])}
-              className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-            >
-              <option value="day">Harian</option>
-              <option value="month">Bulanan</option>
-              <option value="category">Kategori / Batch</option>
-              <option value="location">Lokasi / Kumbung</option>
-              <option value="product">Produk</option>
-              <option value="customer">Pelanggan / Pekerja</option>
-            </select>
+              onChange={(val) => setNewGroup(val as SavedChartConfig['groupBy'])}
+              options={[
+                { value: 'day', label: 'Harian' },
+                { value: 'month', label: 'Bulanan' },
+                { value: 'category', label: 'Kategori / Batch' },
+                { value: 'location', label: 'Lokasi / Kumbung' },
+                { value: 'product', label: 'Produk' },
+                { value: 'customer', label: 'Pelanggan / Pekerja' },
+              ]}
+              placeholder="Kelompokkan (X)..."
+              searchPlaceholder="Cari kelompok..."
+              ariaLabel="Kelompokkan sumbu X"
+            />
           </div>
           <div className="sm:col-span-2 lg:col-span-4">
             <label className="block font-medium mb-1">Filter Kategori / Lokasi / Produk (Opsional)</label>
@@ -485,21 +486,23 @@ export function StatistikChartStudio({
                 className={cfg.expanded ? 'lg:col-span-2' : ''}
                 action={
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <select
-                      value={cfg.chartType}
-                      onChange={(e) => updateChartLocal(cfg.id, { chartType: e.target.value as CustomChartType })}
-                      aria-label={`Ubah tipe ${cfg.title}`}
-                      className="px-2 py-1 rounded-md border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-[11px]"
-                    >
-                      {CHART_TYPES.map((t) => (
-                        <option key={t.id} value={t.id}>{t.label}</option>
-                      ))}
-                    </select>
+                    <div className="w-36">
+                      <SearchableDropdown
+                        size="sm"
+                        value={cfg.chartType}
+                        onChange={(val) => updateChartLocal(cfg.id, { chartType: val as CustomChartType })}
+                        options={CHART_TYPES.map((t) => ({ value: t.id, label: t.label }))}
+                        placeholder="Tipe grafik..."
+                        searchPlaceholder="Cari tipe..."
+                        ariaLabel={`Ubah tipe ${cfg.title}`}
+                        menuMinWidth={170}
+                      />
+                    </div>
                     <button
                       type="button"
                       onClick={() => updateChartLocal(cfg.id, { expanded: !cfg.expanded })}
                       title={cfg.expanded ? 'Perkecil' : 'Perbesar'}
-                      className="p-1.5 rounded-md border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+                      className="p-2 rounded-full border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
                     >
                       {cfg.expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
                     </button>

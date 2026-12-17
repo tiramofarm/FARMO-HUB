@@ -90,7 +90,7 @@ export function DataTable<T extends { id?: string }>({
 
   return (
     <div className="space-y-3">
-      <div className="overflow-x-auto rounded-xl border border-[#E2E8E3] dark:border-[#1B3529]">
+      <div className="overflow-x-auto rounded-2xl border border-[#E2E8E3] dark:border-[#1B3529]">
         <table className="w-full text-xs text-left border-collapse">
           <thead>
             <tr className="bg-[#FAFBF9] dark:bg-[#0B1913] border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62] dark:text-[#96AEA0]">
@@ -198,7 +198,7 @@ export function DataTable<T extends { id?: string }>({
               type="button"
               disabled={safePage <= 1}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#D4DFD7] dark:border-[#244435] disabled:opacity-40 hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] disabled:opacity-40 hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
               Sebelumnya
@@ -207,7 +207,7 @@ export function DataTable<T extends { id?: string }>({
               type="button"
               disabled={safePage >= totalPages}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#D4DFD7] dark:border-[#244435] disabled:opacity-40 hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#D4DFD7] dark:border-[#244435] disabled:opacity-40 hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
             >
               Berikutnya
               <ChevronRight className="w-3.5 h-3.5" />

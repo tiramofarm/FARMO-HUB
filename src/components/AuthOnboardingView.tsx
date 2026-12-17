@@ -11,6 +11,7 @@ import { BrandLogo } from './branding/BrandLogo';
 import { AppIcon } from './branding/AppIcon';
 import { TenantLogo } from './branding/TenantLogo';
 import { PWAInstallButton } from './branding/PWAInstallButton';
+import { SearchableDropdown } from './shared/SearchableDropdown';
 
 interface AuthOnboardingViewProps {
   authReady: boolean;
@@ -359,25 +360,25 @@ export function AuthOnboardingView({
                 </div>
                 <div className="md:col-span-2">
                   <label className="block text-xs font-medium mb-1">Pilih Paket Langganan</label>
-                  <select
+                  <SearchableDropdown
                     value={selectedPlanId}
-                    onChange={(e) => setSelectedPlanId(e.target.value)}
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17]"
-                  >
-                    {plans.length > 0 ? (
-                      plans.map((p) => (
-                        <option key={p.planId} value={p.planId}>
-                          {p.name} — {formatIdr(p.monthlyPrice)}/bulan (Trial {p.trialDays} hari)
-                        </option>
-                      ))
-                    ) : (
-                      <>
-                        <option value="plan_starter">FARMO STARTER</option>
-                        <option value="plan_professional">FARMO PROFESSIONAL</option>
-                        <option value="plan_enterprise">FARMO ENTERPRISE</option>
-                      </>
-                    )}
-                  </select>
+                    onChange={(val) => setSelectedPlanId(val)}
+                    options={
+                      plans.length > 0
+                        ? plans.map((p) => ({
+                            value: p.planId,
+                            label: `${p.name} — ${formatIdr(p.monthlyPrice)}/bulan (Trial ${p.trialDays} hari)`,
+                          }))
+                        : [
+                            { value: 'plan_starter', label: 'FARMO STARTER' },
+                            { value: 'plan_professional', label: 'FARMO PROFESSIONAL' },
+                            { value: 'plan_enterprise', label: 'FARMO ENTERPRISE' },
+                          ]
+                    }
+                    placeholder="Pilih paket langganan..."
+                    searchPlaceholder="Cari paket langganan..."
+                    ariaLabel="Pilih Paket Langganan"
+                  />
                 </div>
                 <div className="md:col-span-2 flex justify-end gap-3 pt-2">
                   <button
