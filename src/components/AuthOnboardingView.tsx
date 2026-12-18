@@ -1,11 +1,15 @@
-import React, { useState } from 'react';
-import { motion, useMotionValue, useSpring } from 'motion/react';
+import React, { useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Ban,
   Building2,
-  CheckCircle2,
+  Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Info,
   Lock,
@@ -14,16 +18,217 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { FIREBASE_PROJECT_ID, getFirebaseAuthErrorDetails, signInWithGoogle } from '../firebase';
-import type { PlatformSetting, PlatformUser, SubscriptionPlan, Tenant, TenantMembership, TenantRequest } from '../types/farmo';
+import { FARMO_BRAND } from '../config/branding';
+import type {
+  PlatformSetting,
+  PlatformUser,
+  SubscriptionPlan,
+  Tenant,
+  TenantMembership,
+  TenantRequest,
+} from '../types/farmo';
 import type { RegistrationEligibilityResult } from '../services/governanceService';
 import { formatIdr } from '../lib/formatters';
-import { useMotionSettings } from '../context/MotionContext';
 import { MotionButton, MotionCard, MotionModal } from './motion/MotionPrimitives';
-import { BrandLogo } from './branding/BrandLogo';
 import { AppIcon } from './branding/AppIcon';
 import { TenantLogo } from './branding/TenantLogo';
 import { PWAInstallButton } from './branding/PWAInstallButton';
 import { SearchableDropdown } from './shared/SearchableDropdown';
+
+type OnboardingStep = 'landing' | 'profile' | 'plans' | 'success';
+type BillingCycle = 'monthly' | 'annual';
+type FooterInfoTopic = 'ekosistem' | 'operasional' | 'akuntansi';
+
+interface RegistrationResult {
+  mode: 'automatic' | 'approval_required';
+  tenantId?: string;
+  message?: string;
+}
+
+interface CompletedRegistrationSummary {
+  companyName: string;
+  businessType: string;
+  planId: string;
+  planName: string;
+  billingCycle: BillingCycle;
+  mode: 'automatic' | 'approval_required';
+  tenantId?: string;
+}
+
+interface PlanCardMeta {
+  planId: string;
+  shortLabel: string;
+  name: string;
+  subtitle: string;
+  monthlyPrice: number;
+  annualPrice: number;
+  billingCaption: string;
+  popular?: boolean;
+  ctaLabel: string;
+  features: string[];
+}
+
+const DEFAULT_ONBOARDING_PLANS: PlanCardMeta[] = [
+  {
+    planId: 'plan_starter',
+    shortLabel: 'Starter',
+    name: 'FARMO STARTER',
+    subtitle: 'Untuk petani & usaha skala kecil',
+    monthlyPrice: 149000,
+    annualPrice: 1430400,
+    billingCaption: 'atau billed annually',
+    ctaLabel: 'Pilih Starter',
+    features: [
+      'Transaksi & Produksi',
+      'Siklus Baglog & Kumbung',
+      'Penjualan & OPEX/CAPEX',
+      'Dashboard Dasar',
+      'Ekspor Excel/PDF',
+    ],
+  },
+  {
+    planId: 'plan_professional',
+    shortLabel: 'Professional',
+    name: 'FARMO PROFESSIONAL',
+    subtitle: 'Untuk usaha jamur berkembang',
+    monthlyPrice: 349000,
+    annualPrice: 3350400,
+    billingCaption: 'atau billed annually',
+    popular: true,
+    ctaLabel: 'Pilih Professional',
+    features: [
+      'Semua fitur Starter',
+      'Investor Management & Profit Sharing',
+      'Financial Intelligence & Cash Flow',
+      'Inventory & CRM',
+      'Budget & Approval',
+    ],
+  },
+  {
+    planId: 'plan_enterprise',
+    shortLabel: 'Enterprise',
+    name: 'FARMO ENTERPRISE',
+    subtitle: 'Untuk perusahaan & farm skala besar',
+    monthlyPrice: 899000,
+    annualPrice: 8630400,
+    billingCaption: 'atau custom/billed annually',
+    ctaLabel: 'Pilih Enterprise',
+    features: [
+      'Semua fitur Professional',
+      'Analisis FARMO AI',
+      'Production Forecasting',
+      'IoT Iklim ESP32',
+      'Multi-lokasi & Dedicated Support',
+    ],
+  },
+];
+
+const BUSINESS_TYPE_OPTIONS = [
+  { value: 'Budidaya Jamur Tiram', label: 'Budidaya Jamur Tiram' },
+  { value: 'Budidaya Jamur Kuping', label: 'Budidaya Jamur Kuping' },
+  { value: 'Budidaya Jamur Merang', label: 'Budidaya Jamur Merang' },
+  { value: 'Budidaya Jamur Shiitake', label: 'Budidaya Jamur Shiitake' },
+  { value: 'Budidaya Jamur Enoki', label: 'Budidaya Jamur Enoki' },
+  { value: 'Budidaya Multi-Komoditas Jamur', label: 'Budidaya Multi-Komoditas Jamur' },
+  { value: 'Produksi Baglog & Bibit Jamur', label: 'Produksi Baglog & Bibit Jamur' },
+  { value: 'Koperasi & Distributor Jamur', label: 'Koperasi & Distributor Jamur' },
+];
+
+const FOOTER_TOPIC_CONTENT: Record<
+  FooterInfoTopic,
+  {
+    title: string;
+    subtitle: string;
+    points: Array<{ heading: string; detail: string }>;
+  }
+> = {
+  ekosistem: {
+    title: 'Ekosistem FARMO HUB',
+    subtitle: 'Arsitektur SaaS multi-tenant terisolasi untuk agribisnis jamur modern Indonesia.',
+    points: [
+      {
+        heading: 'Isolasi Data Multi-Tenant',
+        detail:
+          'Setiap perusahaan memiliki workspace dan penyimpanan Cloud Firestore terpisah dengan Role-Based Access Control (RBAC).',
+      },
+      {
+        heading: 'Kompatibel 17 Sheet Workbook IMS',
+        detail:
+          'Dukungan ekspor & impor penuh laporan operasional, neraca, panen, dan distribusi hasil ke format Excel/PDF.',
+      },
+      {
+        heading: 'Backup Terenkripsi & Pemulihan Data',
+        detail:
+          'Integrasi Google Drive Backup AES-256-GCM, snapshot lokal SHA-256, serta audit log immutable.',
+      },
+    ],
+  },
+  operasional: {
+    title: 'Operasional Kumbung & Smart Farm',
+    subtitle: 'Pantau seluruh siklus produksi jamur dari inokulasi baglog hingga panen harian.',
+    points: [
+      {
+        heading: 'Manajemen Siklus Baglog & Kumbung',
+        detail:
+          'Lacak batch baglog, umur kumbung, tingkat kegagalan, serta pencatatan panen grade A/B/C per rak.',
+      },
+      {
+        heading: 'Monitoring Iklim IoT ESP32',
+        detail:
+          'Pantau suhu ruangan, kelembapan relatif (RH), dan anomali lingkungan kumbung secara terukur.',
+      },
+      {
+        heading: 'Gudang, Penjualan & Upah Pekerja',
+        detail:
+          'Kelola stok bahan baku, pembelian (PR/PO), invoice pelanggan CRM, serta payroll harian/berbasis kilogram.',
+      },
+    ],
+  },
+  akuntansi: {
+    title: 'Akuntansi Double-Entry & Profit Sharing',
+    subtitle: 'Satu input transaksi terhubung otomatis ke buku besar, arus kas, dan laporan investor.',
+    points: [
+      {
+        heading: '9 Jenis Transaksi & Jurnal Otomatis',
+        detail:
+          'Setiap transaksi kas, CAPEX, OPEX, utang, piutang, dan penjualan langsung menghasilkan jurnal seimbang.',
+      },
+      {
+        heading: 'Financial Intelligence, Cost/KG & BEP',
+        detail:
+          'Hitung HPP per kilogram jamur, titik impas (Break-Even Point), anggaran OPEX, dan proyeksi arus kas.',
+      },
+      {
+        heading: 'Portal Investor & Bagi Hasil',
+        detail:
+          'Transparansi setoran modal, perhitungan Zakat 2,5%, laba ditahan, serta pembagian dividen investor.',
+      },
+    ],
+  },
+};
+
+function GoogleGIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.3h6.44a5.5 5.5 0 0 1-2.39 3.61v3h3.87c2.26-2.08 3.57-5.15 3.57-8.64Z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.24 0 5.96-1.07 7.95-2.91l-3.87-3c-1.07.72-2.45 1.15-4.08 1.15-3.14 0-5.8-2.12-6.75-4.97H1.25v3.1A12 12 0 0 0 12 24Z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.25 14.27A7.2 7.2 0 0 1 4.88 12c0-.79.14-1.56.37-2.27V6.63H1.25A12 12 0 0 0 0 12c0 1.94.46 3.77 1.25 5.37l4-3.1Z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.76c1.76 0 3.34.61 4.59 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.25 6.63l4 3.1C6.2 6.88 8.86 4.76 12 4.76Z"
+      />
+    </svg>
+  );
+}
 
 function formatTenantRoleLabel(role: string): string {
   switch (role) {
@@ -74,6 +279,29 @@ function formatPlanLabel(planId: string | undefined, plans: SubscriptionPlan[]):
     .join(' ');
 }
 
+function OnboardingBackdrop({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="relative min-h-screen flex flex-col overflow-hidden bg-[#F7FAF8] dark:bg-[#07130E] text-[#111C17] dark:text-[#EDF3EF]">
+      {/* Soft central botanical glow behind the floating card */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_50%_46%,_rgba(24,142,92,0.095)_0%,_rgba(109,151,115,0.04)_34%,_rgba(247,250,248,0)_64%)] dark:bg-[radial-gradient(circle_at_50%_46%,_rgba(45,168,112,0.14)_0%,_rgba(7,19,14,0)_64%)]"
+      />
+      {/* Top-right translucent frosted geometric facet */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none select-none fixed -top-20 -right-20 w-72 h-72 sm:w-80 sm:h-80 rounded-[48px] rotate-45 bg-gradient-to-br from-[#ECF3EE]/90 to-white/40 dark:from-[#122B20]/70 dark:to-[#0A1B14]/30 border border-white/80 dark:border-[#1E3B2E]/60 shadow-[0_24px_60px_-24px_rgba(10,49,38,0.10)]"
+      />
+      {/* Bottom-left translucent frosted geometric facet */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none select-none fixed -bottom-24 -left-24 w-72 h-72 sm:w-80 sm:h-80 rounded-[48px] rotate-45 bg-gradient-to-tr from-[#E9F1EC]/90 to-white/40 dark:from-[#10271D]/70 dark:to-[#0A1B14]/30 border border-white/80 dark:border-[#1E3B2E]/60 shadow-[0_24px_60px_-24px_rgba(10,49,38,0.10)]"
+      />
+      <div className="relative z-10 flex-1 flex flex-col">{children}</div>
+    </div>
+  );
+}
+
 interface AuthOnboardingViewProps {
   authReady: boolean;
   userEmail: string | null;
@@ -88,14 +316,17 @@ interface AuthOnboardingViewProps {
   registrationEligibility?: RegistrationEligibilityResult | null;
   onSelectTenant: (tenantId: string) => void;
   onEnterFounderCenter: () => void;
-  onRegisterTenant: (data: {
-    companyName: string;
-    email: string;
-    phone: string;
-    address: string;
-    businessType: string;
-    planId: string;
-  }) => Promise<void>;
+  onRegisterTenant: (
+    data: {
+      companyName: string;
+      email: string;
+      phone: string;
+      address: string;
+      businessType: string;
+      planId: string;
+    },
+    userOverride?: User,
+  ) => Promise<RegistrationResult | void>;
   onSignOut: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -118,75 +349,50 @@ export function AuthOnboardingView({
   onSignOut,
   onNotify,
 }: AuthOnboardingViewProps) {
-  const [showRegisterModal, setShowRegisterModal] = useState(false);
+  const [onboardingStep, setOnboardingStep] = useState<OnboardingStep>('landing');
+  const [previousStepBeforePlans, setPreviousStepBeforePlans] = useState<'landing' | 'profile'>('profile');
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>('annual');
   const [companyName, setCompanyName] = useState('');
   const [contactEmail, setContactEmail] = useState(userEmail ?? '');
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
+  const [showOptionalContact, setShowOptionalContact] = useState(false);
   const [businessType, setBusinessType] = useState('Budidaya Jamur Tiram');
-  const [selectedPlanId, setSelectedPlanId] = useState(plans[0]?.planId || 'plan_starter');
+  const [selectedPlanId, setSelectedPlanId] = useState('plan_starter');
   const [submitting, setSubmitting] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+  const [completedRegistration, setCompletedRegistration] = useState<CompletedRegistrationSummary | null>(null);
+  const [registrationInlineError, setRegistrationInlineError] = useState<string | null>(null);
+  const [footerInfoTopic, setFooterInfoTopic] = useState<FooterInfoTopic | null>(null);
+  const [fullLogoFailed, setFullLogoFailed] = useState(false);
+  const [symbolLogoFailed, setSymbolLogoFailed] = useState(false);
   const [authError, setAuthError] = useState<{
     userMessage: string;
     isUnauthorizedDomain: boolean;
     hostname: string;
   } | null>(null);
-  const { effectiveMode } = useMotionSettings();
 
-  const heroPx = useMotionValue(0);
-  const heroPy = useMotionValue(0);
-  const heroSpringX = useSpring(heroPx, { stiffness: 140, damping: 24 });
-  const heroSpringY = useSpring(heroPy, { stiffness: 140, damping: 24 });
+  // Build harmonized SaaS tier cards (merges live Firestore plan prices if loaded)
+  const displayPlans = useMemo<PlanCardMeta[]>(() => {
+    const liveMap = new Map(plans.map((p) => [p.planId, p]));
+    return DEFAULT_ONBOARDING_PLANS.map((fallback) => {
+      const live = liveMap.get(fallback.planId);
+      if (!live) return fallback;
+      const monthly = Number(live.monthlyPrice) > 0 ? Number(live.monthlyPrice) : fallback.monthlyPrice;
+      const annual = Number(live.annualPrice) > 0 ? Number(live.annualPrice) : Math.round(monthly * 12 * 0.8);
+      return {
+        ...fallback,
+        name: live.name || fallback.name,
+        monthlyPrice: monthly,
+        annualPrice: annual,
+      };
+    });
+  }, [plans]);
 
-  const handleHeroParallax = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (effectiveMode !== 'full') return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const nx = ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * -14;
-    const ny = ((e.clientY - rect.top) / Math.max(1, rect.height) - 0.5) * -10;
-    heroPx.set(nx);
-    heroPy.set(ny);
-  };
-
-  const handleGoogleLogin = async () => {
-    setAuthError(null);
-    try {
-      await signInWithGoogle();
-    } catch (err) {
-      const details = getFirebaseAuthErrorDetails(err);
-      const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
-      setAuthError({
-        userMessage: details.userMessage,
-        isUnauthorizedDomain: details.isUnauthorizedDomain,
-        hostname,
-      });
-      onNotify(details.userMessage, 'error');
-    }
-  };
-
-  const handleSubmitRegistration = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!companyName.trim() || !contactEmail.trim()) {
-      onNotify('Nama perusahaan dan email wajib diisi.', 'error');
-      return;
-    }
-    setSubmitting(true);
-    try {
-      await onRegisterTenant({
-        companyName: companyName.trim(),
-        email: contactEmail.trim(),
-        phone: phone.trim(),
-        address: address.trim(),
-        businessType: businessType.trim(),
-        planId: selectedPlanId || plans[0]?.planId || 'plan_starter',
-      });
-      setShowRegisterModal(false);
-      setCompanyName('');
-      setPhone('');
-      setAddress('');
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  const activePlanMeta = useMemo(
+    () => displayPlans.find((p) => p.planId === selectedPlanId) || displayPlans[0],
+    [displayPlans, selectedPlanId],
+  );
 
   const isAccountDeactivated =
     Boolean(platformUser) && (platformUser?.active === false || platformUser?.deleted === true);
@@ -198,9 +404,7 @@ export function AuthOnboardingView({
     ['founder', 'platform_admin', 'support_admin'].includes(platformUser.platformRole);
 
   // Determine Single Tenant Registration Policy eligibility (server-verified + client fallback)
-  const localOwnedTenant = Object.values(tenantsMap).find(
-    (t) => userUid && t.ownerUid === userUid,
-  );
+  const localOwnedTenant = Object.values(tenantsMap).find((t) => userUid && t.ownerUid === userUid);
   const localPendingReq = pendingRequests.find((r) => r.status === 'pending');
 
   const canRegisterTenant = registrationEligibility
@@ -215,6 +419,130 @@ export function AuthOnboardingView({
         ? `Akun Google ini sudah memiliki permohonan pendaftaran tenant "${localPendingReq.companyName}" yang sedang diproses.`
         : null);
 
+  const handleGoogleLogin = async () => {
+    setAuthError(null);
+    setRegistrationInlineError(null);
+    setSigningIn(true);
+    try {
+      await signInWithGoogle();
+      setOnboardingStep('landing');
+    } catch (err) {
+      const details = getFirebaseAuthErrorDetails(err);
+      const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+      setAuthError({
+        userMessage: details.userMessage,
+        isUnauthorizedDomain: details.isUnauthorizedDomain,
+        hostname,
+      });
+      onNotify(details.userMessage, 'error');
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const executeRegistration = async (overridePlanId?: string) => {
+    const chosenPlanId = overridePlanId || selectedPlanId || 'plan_starter';
+    const trimmedName = companyName.trim();
+
+    if (!trimmedName) {
+      setSelectedPlanId(chosenPlanId);
+      setOnboardingStep('profile');
+      setRegistrationInlineError('Masukkan Nama Perusahaan / Farm terlebih dahulu sebelum melanjutkan.');
+      onNotify('Nama Perusahaan / Farm wajib diisi.', 'error');
+      return;
+    }
+
+    setAuthError(null);
+    setRegistrationInlineError(null);
+    setSubmitting(true);
+
+    try {
+      let authedUser: User | undefined;
+      let resolvedEmail = (contactEmail || userEmail || '').trim();
+
+      if (!userEmail) {
+        const cred = await signInWithGoogle();
+        authedUser = cred.user;
+        resolvedEmail = resolvedEmail || (cred.user.email ?? '');
+        if (!contactEmail && cred.user.email) {
+          setContactEmail(cred.user.email);
+        }
+      }
+
+      if (!resolvedEmail) {
+        throw new Error('Alamat email akun Google tidak ditemukan.');
+      }
+
+      const result = await onRegisterTenant(
+        {
+          companyName: trimmedName,
+          email: resolvedEmail,
+          phone: phone.trim(),
+          address: address.trim(),
+          businessType: businessType.trim() || 'Budidaya Jamur Tiram',
+          planId: chosenPlanId,
+        },
+        authedUser,
+      );
+
+      const chosenMeta = displayPlans.find((p) => p.planId === chosenPlanId) || activePlanMeta;
+      setSelectedPlanId(chosenPlanId);
+      setCompletedRegistration({
+        companyName: trimmedName,
+        businessType: businessType.trim() || 'Budidaya Jamur Tiram',
+        planId: chosenPlanId,
+        planName: chosenMeta?.name || 'FARMO PROFESSIONAL',
+        billingCycle,
+        mode: result?.mode || (platformSettings?.registrationMode === 'automatic' ? 'automatic' : 'approval_required'),
+        tenantId: result?.tenantId,
+      });
+      setOnboardingStep('success');
+      setCompanyName('');
+      setPhone('');
+      setAddress('');
+    } catch (err) {
+      const details = getFirebaseAuthErrorDetails(err);
+      const isAuthFailure =
+        err instanceof Error &&
+        (err.message.toLowerCase().includes('auth/') || details.isUnauthorizedDomain);
+      if (isAuthFailure) {
+        const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+        setAuthError({
+          userMessage: details.userMessage,
+          isUnauthorizedDomain: details.isUnauthorizedDomain,
+          hostname,
+        });
+      } else {
+        const msg = err instanceof Error ? err.message : 'Pendaftaran perusahaan tidak dapat diproses.';
+        setRegistrationInlineError(msg);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleProfileFormSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeRegistration(selectedPlanId);
+  };
+
+  const openPlansStep = (from: 'landing' | 'profile') => {
+    setPreviousStepBeforePlans(from);
+    setRegistrationInlineError(null);
+    setOnboardingStep('plans');
+  };
+
+  const handleBackNavigation = () => {
+    setRegistrationInlineError(null);
+    setAuthError(null);
+    if (onboardingStep === 'plans') {
+      setOnboardingStep(previousStepBeforePlans);
+      return;
+    }
+    setOnboardingStep('landing');
+  };
+
+  // Deactivated / Soft-Deleted Platform Account View
   if (userEmail && authReady && isAccountDeactivated) {
     return (
       <div className="min-h-screen bg-[#F8FAF9] dark:bg-[#07130E] text-[#111C17] dark:text-[#EDF3EF] flex flex-col">
@@ -268,7 +596,8 @@ export function AuthOnboardingView({
     );
   }
 
-  if (userEmail && authReady) {
+  // Authenticated Workspace Selector (shown when signed in AND not actively inside the 3-step registration wizard)
+  if (userEmail && authReady && onboardingStep === 'landing') {
     const quotaLabel = !canRegisterTenant
       ? localPendingReq && !localOwnedTenant
         ? 'Kuota: 1/1 Permohonan Diproses'
@@ -356,7 +685,8 @@ export function AuthOnboardingView({
                     type="button"
                     onClick={() => {
                       setContactEmail(userEmail);
-                      setShowRegisterModal(true);
+                      setRegistrationInlineError(null);
+                      setOnboardingStep('profile');
                     }}
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[#0A3126] text-white hover:bg-[#134A3B] shadow-[0_4px_12px_-4px_rgba(10,49,38,0.4)] transition-colors whitespace-nowrap"
                   >
@@ -506,7 +836,8 @@ export function AuthOnboardingView({
                         type="button"
                         onClick={() => {
                           setContactEmail(userEmail);
-                          setShowRegisterModal(true);
+                          setRegistrationInlineError(null);
+                          setOnboardingStep('profile');
                         }}
                         className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold rounded-xl bg-[#0A3126] text-white hover:bg-[#134A3B] shadow-[0_8px_18px_-8px_rgba(10,49,38,0.45)] transition-colors"
                       >
@@ -560,184 +891,148 @@ export function AuthOnboardingView({
             </div>
           </section>
         </main>
-
-        {/* Tenant Registration Modal (opened cleanly on demand when user has quota) */}
-        <MotionModal
-          open={showRegisterModal && canRegisterTenant}
-          title="Registrasi Perusahaan / Farm Baru"
-          subtitle="Formulir pengajuan tenant baru pada platform FARMO HUB"
-          onClose={() => setShowRegisterModal(false)}
-          maxWidthClass="max-w-xl"
-        >
-          <form onSubmit={handleSubmitRegistration} className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
-                Nama Perusahaan / Farm *
-              </label>
-              <input
-                required
-                value={companyName}
-                onChange={(e) => setCompanyName(e.target.value)}
-                placeholder="Contoh: Koperasi Jamur Makmur"
-                className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-[#0A3126]/20"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
-                Email Bisnis *
-              </label>
-              <input
-                required
-                type="email"
-                value={contactEmail}
-                onChange={(e) => setContactEmail(e.target.value)}
-                className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-[#0A3126]/20"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
-                Nomor Kontak / WhatsApp
-              </label>
-              <input
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                placeholder="+62 812..."
-                className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-[#0A3126]/20"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
-                Jenis Usaha Budidaya
-              </label>
-              <input
-                value={businessType}
-                onChange={(e) => setBusinessType(e.target.value)}
-                className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-[#0A3126]/20"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
-                Alamat Lengkap Farm
-              </label>
-              <input
-                value={address}
-                onChange={(e) => setAddress(e.target.value)}
-                placeholder="Kabupaten, Provinsi"
-                className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-[#0A3126]/20"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <label className="block text-xs font-medium text-[#30453A] dark:text-[#B8CCC0] mb-1.5">
-                Pilih Paket Langganan
-              </label>
-              <SearchableDropdown
-                value={selectedPlanId}
-                onChange={(val) => setSelectedPlanId(val)}
-                options={
-                  plans.length > 0
-                    ? plans.map((p) => ({
-                        value: p.planId,
-                        label: `${p.name} — ${formatIdr(p.monthlyPrice)}/bulan (Trial ${p.trialDays} hari)`,
-                      }))
-                    : [
-                        { value: 'plan_starter', label: 'FARMO STARTER' },
-                        { value: 'plan_professional', label: 'FARMO PROFESSIONAL' },
-                        { value: 'plan_enterprise', label: 'FARMO ENTERPRISE' },
-                      ]
-                }
-                placeholder="Pilih paket langganan..."
-                searchPlaceholder="Cari paket langganan..."
-                ariaLabel="Pilih Paket Langganan"
-              />
-            </div>
-            <div className="md:col-span-2 flex justify-end gap-2.5 pt-3 border-t border-[#EDF2EF] dark:border-[#183025]">
-              <button
-                type="button"
-                onClick={() => setShowRegisterModal(false)}
-                className="px-4 py-2 text-xs font-medium rounded-xl border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#F2F6F3] dark:hover:bg-[#152B21] transition-colors"
-              >
-                Batal
-              </button>
-              <MotionButton
-                type="submit"
-                motionState={submitting ? 'loading' : 'idle'}
-                loadingLabel="Memproses..."
-                className="px-5 py-2 text-xs font-semibold rounded-xl bg-[#0A3126] text-white hover:bg-[#134A3B] transition-colors"
-              >
-                Kirim Pendaftaran Perusahaan
-              </MotionButton>
-            </div>
-          </form>
-        </MotionModal>
       </div>
     );
   }
 
-  // Public Unauthenticated Landing + Sign-In Portal
+  // Shared 4-Screen Minimalist macOS-Inspired Landing & Onboarding Flow
+  const showBackButton = onboardingStep === 'profile' || onboardingStep === 'plans';
+
   return (
-    <div className="min-h-screen bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF]">
-      {/* Strict 3-Zone Top Bar */}
-      <header className="border-b border-[#E2E8E3] dark:border-[#1B3529] bg-white/95 dark:bg-[#0D1E17]/95 backdrop-blur sticky top-0 z-30">
-        <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
-          <a href="#top" className="inline-flex items-center gap-2.5 text-lg font-bold tracking-tight text-[#0C3B2E] dark:text-[#EAF3ED] whitespace-nowrap shrink-0">
-            <AppIcon size="xs" />
-            <span>FARMO HUB</span>
-          </a>
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#5B6D62] dark:text-[#96AEA0]">
-            <a href="#ekosistem" className="hover:text-[#0C3B2E] dark:hover:text-white whitespace-nowrap shrink-0">Ekosistem</a>
-            <a href="#fitur" className="hover:text-[#0C3B2E] dark:hover:text-white whitespace-nowrap shrink-0">Operasional</a>
-            <a href="#keuangan" className="hover:text-[#0C3B2E] dark:hover:text-white whitespace-nowrap shrink-0">Akuntansi</a>
-            <a href="#paket" className="hover:text-[#0C3B2E] dark:hover:text-white whitespace-nowrap shrink-0">Paket SaaS</a>
-          </nav>
-          <MotionButton
+    <OnboardingBackdrop>
+      {/* Top Floating Brand & Back Bar */}
+      <header className="w-full px-5 sm:px-8 pt-5 sm:pt-6 flex items-center justify-between gap-4">
+        <div className="flex items-center gap-2.5">
+          <button
             type="button"
-            onClick={handleGoogleLogin}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors whitespace-nowrap shrink-0"
+            onClick={() => {
+              setRegistrationInlineError(null);
+              setAuthError(null);
+              setOnboardingStep('landing');
+            }}
+            className="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-white/95 dark:bg-[#0E221A]/95 border border-[#E4ECE7] dark:border-[#1E3B2E] shadow-[0_4px_16px_-6px_rgba(10,49,38,0.12)] hover:border-[#C9D8CE] dark:hover:border-[#2A4E3D] transition-colors whitespace-nowrap shrink-0"
           >
-            Masuk dengan Google
-          </MotionButton>
+            <img
+              src={FARMO_BRAND.assets.symbolIcon}
+              alt="FARMO HUB"
+              referrerPolicy="no-referrer"
+              className="w-5 h-5 object-contain"
+            />
+            <span className="text-[13px] font-extrabold tracking-tight text-[#0A3126] dark:text-[#EAF3ED]">
+              FARMO HUB
+            </span>
+          </button>
+
+          {showBackButton && (
+            <button
+              type="button"
+              onClick={handleBackNavigation}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/95 dark:bg-[#0E221A]/95 border border-[#E4ECE7] dark:border-[#1E3B2E] text-xs font-medium text-[#2C4237] dark:text-[#C5DACD] shadow-[0_4px_16px_-6px_rgba(10,49,38,0.10)] hover:bg-[#F3F7F4] dark:hover:bg-[#143024] transition-colors whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Kembali
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2.5 shrink-0">
+          <PWAInstallButton compact />
+          {userEmail && onboardingStep !== 'success' && (
+            <button
+              type="button"
+              onClick={() => setOnboardingStep('landing')}
+              className="px-3.5 py-2 rounded-xl bg-white/95 dark:bg-[#0E221A]/95 border border-[#E4ECE7] dark:border-[#1E3B2E] text-xs font-semibold text-[#0A3126] dark:text-[#EAF3ED] shadow-[0_4px_16px_-6px_rgba(10,49,38,0.10)] hover:bg-[#F3F7F4] dark:hover:bg-[#143024] transition-colors whitespace-nowrap"
+            >
+              Workspace Saya
+            </button>
+          )}
         </div>
       </header>
 
-      <main id="top" className="max-w-7xl mx-auto px-6 py-10 space-y-14">
-        {/* Hero 2-Column Split featuring official FARMO HUB logo */}
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-          <div className="lg:col-span-6 flex flex-col justify-between bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-2xl p-8">
-            <div className="space-y-5">
-              <div className="flex flex-col items-start gap-2">
-                <BrandLogo variant="full" size="md" />
-                <div className="text-xs font-semibold text-[#6D9773] pt-1">
-                  FARMO HUB · Integrated Mushroom Management System
-                </div>
+      {/* Main Centered Stage */}
+      <main className="flex-1 flex items-center justify-center px-4 sm:px-6 py-8 sm:py-10">
+        <AnimatePresence mode="wait">
+          {/* SCREEN 1: MASUK KE FARMO HUB (Landing Entry Card) */}
+          {onboardingStep === 'landing' && (
+            <motion.section
+              key="step-landing"
+              initial={{ opacity: 0, y: 12, scale: 0.985 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.985 }}
+              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              aria-label="Masuk ke FARMO HUB"
+              className="w-full max-w-[440px] rounded-[28px] bg-white/96 dark:bg-[#0D1F18]/96 backdrop-blur-xl border border-[#E5ECE7] dark:border-[#1B3529] shadow-[0_28px_72px_-20px_rgba(10,49,38,0.15),0_4px_16px_-4px_rgba(10,49,38,0.04)] dark:shadow-[0_28px_72px_-20px_rgba(0,0,0,0.65)] px-7 sm:px-10 py-10 sm:py-11 text-center"
+            >
+              {/* Official Full FARMO HUB Logo */}
+              <div className="flex justify-center mb-5">
+                {fullLogoFailed ? (
+                  <div className="inline-flex flex-col items-center gap-1">
+                    <AppIcon size="lg" />
+                    <span className="text-lg font-extrabold tracking-tight text-[#0A3126] dark:text-[#EAF3ED]">
+                      FARMO <span className="text-[#BB8A52]">HUB</span>
+                    </span>
+                  </div>
+                ) : (
+                  <div className="inline-flex items-center justify-center rounded-2xl dark:bg-[#F7FAF8] dark:px-4 dark:py-2">
+                    <img
+                      src={FARMO_BRAND.assets.fullLogo}
+                      alt={`${FARMO_BRAND.name} — ${FARMO_BRAND.subtitle}`}
+                      referrerPolicy="no-referrer"
+                      onError={() => setFullLogoFailed(true)}
+                      className="w-36 sm:w-40 h-auto object-contain select-none"
+                    />
+                  </div>
+                )}
               </div>
-              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#0C3B2E] dark:text-[#EAF3ED] leading-tight" style={{ textWrap: 'balance' }}>
-                Platform Smart Farm, Akuntansi &amp; Business Intelligence Jamur Terintegrasi
-              </h1>
-              <p className="text-sm sm:text-base text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
-                Satu ekosistem SaaS multi-perusahaan untuk mengelola produksi kumbung, siklus baglog, akuntansi double-entry, profit sharing investor, iklim ESP32, dan analisis FARMO AI.
-              </p>
-            </div>
 
-            <div className="pt-8 space-y-4">
-              <div className="flex flex-wrap items-center gap-3">
+              <h1
+                className="text-2xl sm:text-[26px] font-extrabold tracking-tight text-[#0A3126] dark:text-[#EAF3ED] leading-tight"
+                style={{ textWrap: 'balance' }}
+              >
+                Masuk ke FARMO HUB
+              </h1>
+              <p className="mt-2.5 text-[13.5px] sm:text-sm text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed max-w-[300px] mx-auto">
+                Platform Smart Farm, Akuntansi &amp; BI Jamur Terintegrasi
+              </p>
+
+              {/* Actions */}
+              <div className="mt-8 space-y-4">
                 <MotionButton
                   type="button"
                   onClick={handleGoogleLogin}
-                  className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold rounded-xl bg-[#0C3B2E] text-white hover:bg-[#145240] transition-colors"
+                  motionState={signingIn ? 'loading' : 'idle'}
+                  loadingLabel="Menghubungkan Google..."
+                  className="w-full inline-flex items-center justify-center gap-2.5 py-3.5 px-6 rounded-full bg-[#0A3126] hover:bg-[#124737] text-white text-sm font-semibold shadow-[0_12px_26px_-10px_rgba(10,49,38,0.65)] transition-colors whitespace-nowrap"
                 >
-                  Masuk / Daftar Perusahaan
-                  <ArrowRight className="w-4 h-4" />
+                  <GoogleGIcon className="w-[18px] h-[18px] shrink-0" />
+                  <span>Masuk dengan Google</span>
                 </MotionButton>
-                <PWAInstallButton />
-              </div>
-              <p className="text-xs text-[#6B7E72] dark:text-[#849B8D]">
-                Isolasi tenant penuh berbasis Cloud Firestore · Role-Based Access Control · Rekonsiliasi &amp; Audit Log
-              </p>
 
+                {/* Hairline Divider */}
+                <div className="relative flex items-center py-0.5">
+                  <div className="flex-1 border-t border-[#E5ECE7] dark:border-[#1B3529]" />
+                  <span className="px-3.5 text-xs text-[#7D8F84] dark:text-[#7D9889]">atau</span>
+                  <div className="flex-1 border-t border-[#E5ECE7] dark:border-[#1B3529]" />
+                </div>
+
+                <MotionButton
+                  type="button"
+                  onClick={() => {
+                    setAuthError(null);
+                    setRegistrationInlineError(null);
+                    setOnboardingStep('profile');
+                  }}
+                  className="w-full inline-flex items-center justify-center py-3.5 px-6 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#10241C] hover:bg-[#F4F8F5] dark:hover:bg-[#163126] text-[#0A3126] dark:text-[#EAF3ED] text-sm font-semibold transition-colors whitespace-nowrap"
+                >
+                  Daftar Perusahaan Baru
+                </MotionButton>
+              </div>
+
+              {/* Firebase Auth Error Box */}
               {authError && (
                 <div
                   role="alert"
-                  className="rounded-xl border border-red-200 dark:border-red-900 bg-red-50/90 dark:bg-red-950/40 p-4 text-xs text-red-900 dark:text-red-200 space-y-2"
+                  className="mt-6 text-left rounded-2xl border border-red-200 dark:border-red-900/70 bg-red-50/90 dark:bg-red-950/40 p-4 text-xs text-red-900 dark:text-red-200 space-y-2"
                 >
                   <div className="flex items-start gap-2 font-semibold">
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
@@ -746,12 +1041,11 @@ export function AuthOnboardingView({
                   {authError.isUnauthorizedDomain && authError.hostname && (
                     <div className="space-y-1.5 pl-6 text-[11px] leading-relaxed">
                       <p>
-                        Buka <strong>Firebase Console</strong> → Project{' '}
+                        Tambahkan domain berikut di <strong>Firebase Console</strong> →{' '}
                         <code className="font-mono font-semibold">{FIREBASE_PROJECT_ID}</code> →{' '}
-                        <strong>Authentication</strong> → <strong>Settings</strong> →{' '}
-                        <strong>Authorized domains</strong> → klik <strong>Add domain</strong>, lalu tambahkan:
+                        <strong>Authentication → Authorized domains</strong>:
                       </p>
-                      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-[#0D1E17] border border-red-200 dark:border-red-800">
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/90 dark:bg-[#0D1E17] border border-red-200 dark:border-red-800">
                         <code className="font-mono font-semibold select-all truncate">
                           {authError.hostname}
                         </code>
@@ -761,7 +1055,7 @@ export function AuthOnboardingView({
                             void navigator.clipboard?.writeText(authError.hostname);
                             onNotify(`Domain ${authError.hostname} disalin.`);
                           }}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-red-100 dark:bg-red-900/50 hover:bg-red-200 dark:hover:bg-red-900 shrink-0"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-red-100 dark:bg-red-900/50 hover:bg-red-200 shrink-0"
                         >
                           <Copy className="w-3 h-3" />
                           Salin
@@ -771,122 +1065,648 @@ export function AuthOnboardingView({
                   )}
                 </div>
               )}
-            </div>
-          </div>
+            </motion.section>
+          )}
 
-          <div
-            onMouseMove={handleHeroParallax}
-            onMouseLeave={() => {
-              heroPx.set(0);
-              heroPy.set(0);
-            }}
-            className="lg:col-span-6 rounded-2xl overflow-hidden border border-[#E2E8E3] dark:border-[#1B3529] bg-[#0C3B2E] relative min-h-[320px]"
+          {/* SCREEN 2: STEP 1 — DAFTAR PERUSAHAAN BARU (PROFIL USAHA) */}
+          {onboardingStep === 'profile' && (
+            <motion.section
+              key="step-profile"
+              initial={{ opacity: 0, y: 12, scale: 0.985 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.985 }}
+              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              aria-label="Daftar Perusahaan Baru"
+              className="w-full max-w-[468px] rounded-[28px] bg-white/96 dark:bg-[#0D1F18]/96 backdrop-blur-xl border border-[#E5ECE7] dark:border-[#1B3529] shadow-[0_28px_72px_-20px_rgba(10,49,38,0.15),0_4px_16px_-4px_rgba(10,49,38,0.04)] dark:shadow-[0_28px_72px_-20px_rgba(0,0,0,0.65)] px-7 sm:px-9 py-8 sm:py-9"
+            >
+              {/* Emblem & Heading */}
+              <div className="text-center">
+                <div className="flex justify-center mb-3.5">
+                  {symbolLogoFailed ? (
+                    <AppIcon size="lg" />
+                  ) : (
+                    <div className="inline-flex items-center justify-center rounded-2xl dark:bg-[#F7FAF8] dark:p-2">
+                      <img
+                        src={FARMO_BRAND.assets.symbolIcon}
+                        alt="FARMO HUB"
+                        referrerPolicy="no-referrer"
+                        onError={() => setSymbolLogoFailed(true)}
+                        className="w-16 h-16 object-contain select-none"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <h1 className="text-2xl sm:text-[26px] font-extrabold tracking-tight text-[#0A3126] dark:text-[#EAF3ED]">
+                  Daftar Perusahaan Baru
+                </h1>
+                <p className="mt-1.5 text-[13px] sm:text-sm text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed max-w-[330px] mx-auto">
+                  Lengkapi profil usaha jamur Anda untuk membuat workspace.
+                </p>
+
+                {/* 2-Step Interactive Progress Segmented Pill */}
+                <div className="mt-5 inline-flex items-center gap-1 p-1 rounded-full bg-[#EEF3F0] dark:bg-[#132920] border border-[#E1EAE4] dark:border-[#1E3B2E]">
+                  <span className="px-3.5 py-1 rounded-full text-xs font-semibold bg-[#0A3126] text-white whitespace-nowrap">
+                    1. Profil Usaha
+                  </span>
+                  <span className="text-[#9AB0A3] text-xs px-0.5" aria-hidden="true">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openPlansStep('profile')}
+                    className="px-3.5 py-1 rounded-full text-xs font-medium text-[#556A5E] dark:text-[#9AB3A4] hover:text-[#0A3126] dark:hover:text-white transition-colors whitespace-nowrap"
+                  >
+                    2. Pilih Paket
+                  </button>
+                </div>
+              </div>
+
+              {/* Registration Form */}
+              <form onSubmit={handleProfileFormSubmit} className="mt-6 space-y-4">
+                <div>
+                  <label
+                    htmlFor="farmo-company-name"
+                    className="block text-xs font-semibold text-[#1E3329] dark:text-[#C5DACD] mb-1.5"
+                  >
+                    Nama Perusahaan / Farm
+                  </label>
+                  <input
+                    id="farmo-company-name"
+                    required
+                    value={companyName}
+                    onChange={(e) => {
+                      setCompanyName(e.target.value);
+                      if (registrationInlineError) setRegistrationInlineError(null);
+                    }}
+                    placeholder="Contoh: Tiramo Farm"
+                    className="w-full px-4 py-2.5 text-sm rounded-xl border border-[#CFDAD3] dark:border-[#244435] bg-white dark:bg-[#0A1A14] text-[#0A3126] dark:text-[#EAF3ED] placeholder:text-[#93A59B] focus:outline-none focus:border-[#0A3126] focus:ring-2 focus:ring-[#0A3126]/15 transition-all"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#1E3329] dark:text-[#C5DACD] mb-1.5">
+                    Jenis Budidaya
+                  </label>
+                  <SearchableDropdown
+                    value={businessType}
+                    onChange={setBusinessType}
+                    options={BUSINESS_TYPE_OPTIONS}
+                    placeholder="Pilih jenis budidaya..."
+                    searchPlaceholder="Cari jenis budidaya..."
+                    ariaLabel="Jenis Budidaya"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label className="text-xs font-semibold text-[#1E3329] dark:text-[#C5DACD]">
+                      Pilih Paket SaaS
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => openPlansStep('profile')}
+                      className="text-[11px] font-semibold text-[#0A3126] dark:text-[#86C390] hover:underline whitespace-nowrap"
+                    >
+                      Bandingkan fitur →
+                    </button>
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label="Pilih Paket SaaS"
+                    className="grid grid-cols-3 gap-1 p-1 rounded-full bg-[#EEF3F0] dark:bg-[#132920] border border-[#DCE5DF] dark:border-[#1E3B2E]"
+                  >
+                    {displayPlans.map((plan) => {
+                      const active = selectedPlanId === plan.planId;
+                      return (
+                        <button
+                          key={plan.planId}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => setSelectedPlanId(plan.planId)}
+                          className={`py-2 px-2 rounded-full text-xs font-semibold transition-all whitespace-nowrap ${
+                            active
+                              ? 'bg-[#0A3126] text-white shadow-[0_4px_12px_-4px_rgba(10,49,38,0.5)]'
+                              : 'text-[#485E52] dark:text-[#9AB3A4] hover:text-[#0A3126] dark:hover:text-white'
+                          }`}
+                        >
+                          {plan.shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Optional Contact & Address Expandable Row */}
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setShowOptionalContact((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[#5B6D62] dark:text-[#8FA89A] hover:text-[#0A3126] dark:hover:text-[#EAF3ED] transition-colors"
+                  >
+                    {showOptionalContact ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
+                    <span>Detail Kontak &amp; Lokasi Farm (Opsional)</span>
+                  </button>
+
+                  {showOptionalContact && (
+                    <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3.5 rounded-2xl bg-[#F5F9F6] dark:bg-[#0A1A14] border border-[#E2EAE4] dark:border-[#1C362A]">
+                      {userEmail && (
+                        <div className="sm:col-span-2">
+                          <label className="block text-[11px] font-medium text-[#4F6358] dark:text-[#96AEA0] mb-1">
+                            Email Bisnis
+                          </label>
+                          <input
+                            type="email"
+                            value={contactEmail}
+                            onChange={(e) => setContactEmail(e.target.value)}
+                            placeholder={userEmail}
+                            className="w-full px-3 py-2 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] focus:outline-none focus:border-[#0A3126]"
+                          />
+                        </div>
+                      )}
+                      <div>
+                        <label className="block text-[11px] font-medium text-[#4F6358] dark:text-[#96AEA0] mb-1">
+                          Nomor WhatsApp
+                        </label>
+                        <input
+                          value={phone}
+                          onChange={(e) => setPhone(e.target.value)}
+                          placeholder="+62 812..."
+                          className="w-full px-3 py-2 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] focus:outline-none focus:border-[#0A3126]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-[#4F6358] dark:text-[#96AEA0] mb-1">
+                          Kota / Alamat Farm
+                        </label>
+                        <input
+                          value={address}
+                          onChange={(e) => setAddress(e.target.value)}
+                          placeholder="Kabupaten, Provinsi"
+                          className="w-full px-3 py-2 text-xs rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] focus:outline-none focus:border-[#0A3126]"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Inline Validation / Single-Tenant Policy Alert */}
+                {registrationInlineError && (
+                  <div
+                    role="alert"
+                    className="rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/90 dark:bg-amber-950/35 p-3.5 text-xs text-amber-950 dark:text-amber-200 space-y-2"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                      <span>{registrationInlineError}</span>
+                    </div>
+                    {userEmail && memberships.length > 0 && (
+                      <div className="pl-6">
+                        <button
+                          type="button"
+                          onClick={() => setOnboardingStep('landing')}
+                          className="inline-flex items-center gap-1 font-semibold underline text-[#0A3126] dark:text-[#86C390]"
+                        >
+                          Buka Workspace Saya
+                          <ArrowRight className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {authError && (
+                  <div
+                    role="alert"
+                    className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50/90 dark:bg-red-950/40 p-3.5 text-xs text-red-900 dark:text-red-200"
+                  >
+                    {authError.userMessage}
+                  </div>
+                )}
+
+                {/* Primary CTA */}
+                <div className="pt-1 space-y-3">
+                  <MotionButton
+                    type="submit"
+                    motionState={submitting ? 'loading' : 'idle'}
+                    loadingLabel={userEmail ? 'Membuat Workspace...' : 'Menghubungkan & Mendaftar...'}
+                    className="w-full inline-flex items-center justify-center gap-2.5 py-3.5 px-6 rounded-full bg-[#0A3126] hover:bg-[#124737] text-white text-sm font-semibold shadow-[0_12px_26px_-10px_rgba(10,49,38,0.65)] transition-colors whitespace-nowrap"
+                  >
+                    {!userEmail && <GoogleGIcon className="w-[18px] h-[18px] shrink-0" />}
+                    <span>{userEmail ? 'Buat Workspace Sekarang' : 'Lanjutkan dengan Google'}</span>
+                    <ArrowRight className="w-4 h-4 shrink-0" />
+                  </MotionButton>
+
+                  {!userEmail && (
+                    <p className="text-center text-xs text-[#617569] dark:text-[#8FA89A]">
+                      Sudah memiliki akun?{' '}
+                      <button
+                        type="button"
+                        onClick={handleGoogleLogin}
+                        className="font-semibold text-[#0A3126] dark:text-[#86C390] hover:underline"
+                      >
+                        Masuk ke Dashboard
+                      </button>
+                    </p>
+                  )}
+                </div>
+              </form>
+            </motion.section>
+          )}
+
+          {/* SCREEN 3: STEP 2 — PILIH PAKET SAAS */}
+          {onboardingStep === 'plans' && (
+            <motion.section
+              key="step-plans"
+              initial={{ opacity: 0, y: 12, scale: 0.985 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.985 }}
+              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              aria-label="Pilih Paket SaaS"
+              className="w-full max-w-[940px] rounded-[28px] bg-white/96 dark:bg-[#0D1F18]/96 backdrop-blur-xl border border-[#E5ECE7] dark:border-[#1B3529] shadow-[0_28px_72px_-20px_rgba(10,49,38,0.15),0_4px_16px_-4px_rgba(10,49,38,0.04)] dark:shadow-[0_28px_72px_-20px_rgba(0,0,0,0.65)] px-5 sm:px-9 py-8 sm:py-10"
+            >
+              {/* Header */}
+              <div className="text-center">
+                <div className="flex justify-center mb-3.5">
+                  {symbolLogoFailed ? (
+                    <AppIcon size="lg" />
+                  ) : (
+                    <div className="inline-flex items-center justify-center rounded-2xl dark:bg-[#F7FAF8] dark:p-2">
+                      <img
+                        src={FARMO_BRAND.assets.symbolIcon}
+                        alt="FARMO HUB"
+                        referrerPolicy="no-referrer"
+                        onError={() => setSymbolLogoFailed(true)}
+                        className="w-16 h-16 object-contain select-none"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <h1 className="text-2xl sm:text-[28px] font-extrabold tracking-tight text-[#0A3126] dark:text-[#EAF3ED]">
+                  Pilih Paket SaaS
+                </h1>
+                <p className="mt-1.5 text-[13px] sm:text-sm text-[#5B6D62] dark:text-[#96AEA0]">
+                  Pilih paket yang sesuai dengan skala usaha budidaya jamur Anda.
+                </p>
+
+                {/* Stepper + Billing Toggle */}
+                <div className="mt-5 flex flex-col items-center gap-3">
+                  <div className="inline-flex items-center gap-1 p-1 rounded-full bg-[#EEF3F0] dark:bg-[#132920] border border-[#E1EAE4] dark:border-[#1E3B2E]">
+                    <button
+                      type="button"
+                      onClick={() => setOnboardingStep('profile')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs font-medium text-[#475E52] dark:text-[#9AB3A4] hover:text-[#0A3126] dark:hover:text-white transition-colors whitespace-nowrap"
+                    >
+                      <Check className="w-3.5 h-3.5 text-[#1B8A5A]" />
+                      1. Profil Usaha
+                    </button>
+                    <span className="text-[#9AB0A3] text-xs px-0.5" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="px-3.5 py-1 rounded-full text-xs font-semibold bg-[#0A3126] text-white whitespace-nowrap">
+                      2. Pilih Paket
+                    </span>
+                  </div>
+
+                  {/* Monthly / Annual Billing Switch */}
+                  <div
+                    role="radiogroup"
+                    aria-label="Siklus Tagihan"
+                    className="inline-flex items-center gap-1 p-1 rounded-full bg-[#EEF3F0] dark:bg-[#132920] border border-[#DCE5DF] dark:border-[#1E3B2E]"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={billingCycle === 'monthly'}
+                      onClick={() => setBillingCycle('monthly')}
+                      className={`px-4 py-1.5 rounded-full text-xs font-semibold transition-all whitespace-nowrap ${
+                        billingCycle === 'monthly'
+                          ? 'bg-white dark:bg-[#0D211A] text-[#0A3126] dark:text-[#EAF3ED] shadow-xs'
+                          : 'text-[#556A5E] dark:text-[#9AB3A4] hover:text-[#0A3126]'
+                      }`}
+                    >
+                      Bulanan
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={billingCycle === 'annual'}
+                      onClick={() => setBillingCycle('annual')}
+                      className={`px-4 py-1.5 rounded-full text-xs font-semibold transition-all whitespace-nowrap ${
+                        billingCycle === 'annual'
+                          ? 'bg-white dark:bg-[#0D211A] text-[#0A3126] dark:text-[#EAF3ED] shadow-xs'
+                          : 'text-[#556A5E] dark:text-[#9AB3A4] hover:text-[#0A3126]'
+                      }`}
+                    >
+                      Tahunan (Hemat 20%)
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {registrationInlineError && (
+                <div
+                  role="alert"
+                  className="mt-5 max-w-xl mx-auto rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/90 dark:bg-amber-950/35 p-3.5 text-xs text-amber-950 dark:text-amber-200 flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <span>{registrationInlineError}</span>
+                </div>
+              )}
+
+              {/* 3 Pricing Cards */}
+              <div className="mt-8 grid grid-cols-1 md:grid-cols-3 gap-5 items-stretch">
+                {displayPlans.map((plan) => {
+                  const isHighlighted = Boolean(plan.popular);
+                  const isSelected = selectedPlanId === plan.planId;
+                  const displayMonthly =
+                    billingCycle === 'annual'
+                      ? Math.round(plan.annualPrice / 12)
+                      : plan.monthlyPrice;
+
+                  return (
+                    <div
+                      key={plan.planId}
+                      className={`relative rounded-[22px] p-6 flex flex-col justify-between transition-all ${
+                        isHighlighted
+                          ? 'bg-white dark:bg-[#10251D] border-2 border-[#0A3126] dark:border-[#4C9A6E] shadow-[0_18px_44px_-18px_rgba(10,49,38,0.22)]'
+                          : isSelected
+                            ? 'bg-white dark:bg-[#10241C] border border-[#0A3126]/60 dark:border-[#4C9A6E]/70 shadow-[0_12px_30px_-16px_rgba(10,49,38,0.14)]'
+                            : 'bg-white/90 dark:bg-[#0E2019] border border-[#E2EAE4] dark:border-[#1E3B2E] shadow-[0_8px_24px_-14px_rgba(10,49,38,0.08)] hover:border-[#BFD1C5] dark:hover:border-[#2C5240]'
+                      }`}
+                    >
+                      {isHighlighted && (
+                        <div className="absolute -top-3 left-1/2 -translate-x-1/2">
+                          <span className="inline-flex items-center px-3.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#2E7D5B] text-white shadow-xs whitespace-nowrap">
+                            Populer
+                          </span>
+                        </div>
+                      )}
+
+                      <div>
+                        <div className="text-center pb-5 border-b border-[#EDF2EF] dark:border-[#183025]">
+                          <h2 className="text-[15px] font-extrabold tracking-tight text-[#0A3126] dark:text-[#EAF3ED]">
+                            {plan.name}
+                          </h2>
+                          <p className="text-xs text-[#617569] dark:text-[#8FA89A] mt-1">
+                            {plan.subtitle}
+                          </p>
+                          <div className="mt-4 flex items-baseline justify-center gap-1 tabular-nums">
+                            <span className="text-2xl font-extrabold tracking-tight text-[#0A3126] dark:text-[#EAF3ED]">
+                              {formatIdr(displayMonthly)}
+                            </span>
+                            <span className="text-xs font-medium text-[#617569] dark:text-[#8FA89A]">
+                              / bln
+                            </span>
+                          </div>
+                          <div className="mt-1 text-[11px] text-[#7A8E82] dark:text-[#7D9889]">
+                            {billingCycle === 'annual'
+                              ? `Ditagih ${formatIdr(plan.annualPrice)} / tahun`
+                              : plan.billingCaption}
+                          </div>
+                        </div>
+
+                        <ul className="mt-5 space-y-2.5 text-xs text-[#30453A] dark:text-[#C5DACD]">
+                          {plan.features.map((feat) => (
+                            <li key={feat} className="flex items-start gap-2.5">
+                              <Check className="w-3.5 h-3.5 text-[#1B8A5A] dark:text-[#6EE7B7] shrink-0 mt-0.5" />
+                              <span className="leading-snug">{feat}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      <div className="mt-7">
+                        <MotionButton
+                          type="button"
+                          motionState={submitting && selectedPlanId === plan.planId ? 'loading' : 'idle'}
+                          loadingLabel="Memproses..."
+                          onClick={() => {
+                            setSelectedPlanId(plan.planId);
+                            if (!companyName.trim()) {
+                              setOnboardingStep('profile');
+                              return;
+                            }
+                            void executeRegistration(plan.planId);
+                          }}
+                          className={`w-full py-2.5 px-4 rounded-full text-xs font-semibold transition-colors whitespace-nowrap ${
+                            isHighlighted
+                              ? 'bg-[#0A3126] hover:bg-[#134A3B] text-white shadow-[0_10px_22px_-10px_rgba(10,49,38,0.6)]'
+                              : 'border border-[#C9D6CE] dark:border-[#274B3A] bg-white dark:bg-[#10241C] text-[#0A3126] dark:text-[#EAF3ED] hover:bg-[#F2F7F4] dark:hover:bg-[#173227]'
+                          }`}
+                        >
+                          {plan.ctaLabel}
+                        </MotionButton>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </motion.section>
+          )}
+
+          {/* SCREEN 4: WORKSPACE ANDA SIAP! (Confirmation Screen) */}
+          {onboardingStep === 'success' && completedRegistration && (
+            <motion.section
+              key="step-success"
+              initial={{ opacity: 0, y: 12, scale: 0.985 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.985 }}
+              transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+              aria-label="Workspace Anda Siap"
+              className="w-full max-w-[468px] rounded-[28px] bg-white/96 dark:bg-[#0D1F18]/96 backdrop-blur-xl border border-[#E5ECE7] dark:border-[#1B3529] shadow-[0_28px_72px_-20px_rgba(10,49,38,0.15),0_4px_16px_-4px_rgba(10,49,38,0.04)] dark:shadow-[0_28px_72px_-20px_rgba(0,0,0,0.65)] px-7 sm:px-9 py-9 sm:py-10 text-center"
+            >
+              {/* Luminous Layered Emerald Checkmark Badge */}
+              <div className="flex justify-center mb-5">
+                <div className="relative w-24 h-24 rounded-full bg-gradient-to-br from-[#D6F3E4] to-[#EBF9F2] dark:from-[#123D2B] dark:to-[#0C291D] flex items-center justify-center shadow-[0_14px_34px_-10px_rgba(22,155,98,0.4)]">
+                  <div className="w-[74px] h-[74px] rounded-full bg-gradient-to-br from-[#34B67A] to-[#1D8C59] flex items-center justify-center ring-4 ring-white/70 dark:ring-[#0D1F18]/70 shadow-inner">
+                    <div className="w-11 h-11 rounded-full border-2 border-white/85 flex items-center justify-center">
+                      <Check className="w-6 h-6 text-white stroke-[2.8]" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <h1 className="text-2xl sm:text-[26px] font-extrabold tracking-tight text-[#0A3126] dark:text-[#EAF3ED]">
+                Workspace Anda Siap!
+              </h1>
+              <p className="mt-2 text-[13.5px] sm:text-sm text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed max-w-[340px] mx-auto">
+                Perusahaan <strong className="text-[#0A3126] dark:text-[#EAF3ED]">{completedRegistration.companyName}</strong> berhasil didaftarkan dengan paket{' '}
+                <strong className="text-[#0A3126] dark:text-[#EAF3ED]">{completedRegistration.planName}</strong>.
+              </p>
+
+              {/* Structured Summary Box */}
+              <div className="mt-6 rounded-2xl bg-[#F4F7F5] dark:bg-[#10241C] border border-[#E2EAE4] dark:border-[#1E3B2E] divide-y divide-[#E4ECE7] dark:divide-[#1B3529] text-xs">
+                <div className="px-4 py-3.5 flex items-center justify-between gap-4">
+                  <span className="text-[#617569] dark:text-[#8FA89A]">Nama Perusahaan</span>
+                  <span className="font-bold text-[#0A3126] dark:text-[#EAF3ED] text-right truncate">
+                    {completedRegistration.companyName}
+                  </span>
+                </div>
+                <div className="px-4 py-3.5 flex items-center justify-between gap-4">
+                  <span className="text-[#617569] dark:text-[#8FA89A]">Paket Aktif</span>
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#DCEFE4] dark:bg-[#163D2C] text-[#0A3126] dark:text-[#86E0B3] border border-[#C3E2D0] dark:border-[#245941] whitespace-nowrap">
+                    {completedRegistration.planName}
+                  </span>
+                </div>
+                <div className="px-4 py-3.5 flex items-center justify-between gap-4">
+                  <span className="text-[#617569] dark:text-[#8FA89A]">Status</span>
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#0A3126] dark:text-[#EAF3ED]">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        completedRegistration.mode === 'automatic' ? 'bg-[#1D9A64]' : 'bg-[#D97706]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    {completedRegistration.mode === 'automatic'
+                      ? 'Trial Aktif'
+                      : 'Menunggu Persetujuan Founder'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Action Buttons */}
+              <div className="mt-7 space-y-3">
+                <MotionButton
+                  type="button"
+                  onClick={() => {
+                    if (completedRegistration.mode === 'automatic' && completedRegistration.tenantId) {
+                      onSelectTenant(completedRegistration.tenantId);
+                    } else {
+                      setOnboardingStep('landing');
+                    }
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-2 py-3.5 px-6 rounded-full bg-[#0A3126] hover:bg-[#124737] text-white text-sm font-semibold shadow-[0_12px_26px_-10px_rgba(10,49,38,0.65)] transition-colors whitespace-nowrap"
+                >
+                  <span>
+                    {completedRegistration.mode === 'automatic' && completedRegistration.tenantId
+                      ? 'Masuk ke Workspace'
+                      : 'Buka Pemilih Workspace'}
+                  </span>
+                  <ArrowRight className="w-4 h-4" />
+                </MotionButton>
+
+                <MotionButton
+                  type="button"
+                  onClick={() => {
+                    setCompletedRegistration(null);
+                    setOnboardingStep('landing');
+                  }}
+                  className="w-full inline-flex items-center justify-center py-3 px-6 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#10241C] hover:bg-[#F4F8F5] dark:hover:bg-[#163126] text-[#0A3126] dark:text-[#EAF3ED] text-sm font-semibold transition-colors whitespace-nowrap"
+                >
+                  Kembali ke Beranda
+                </MotionButton>
+              </div>
+            </motion.section>
+          )}
+        </AnimatePresence>
+      </main>
+
+      {/* Quiet Minimalist Footer Links (All Interactive) */}
+      <footer className="w-full px-6 pb-6 pt-2 flex items-center justify-center">
+        <nav
+          aria-label="Informasi FARMO HUB"
+          className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs font-medium text-[#4D6256] dark:text-[#8FA89A]"
+        >
+          <button
+            type="button"
+            onClick={() => setFooterInfoTopic('ekosistem')}
+            className="hover:text-[#0A3126] dark:hover:text-white transition-colors whitespace-nowrap"
           >
-            <motion.img
-              src="/src/assets/images/hero_mushroom_farm_1797429290569.jpg"
-              alt="Budidaya Jamur Pintar FARMO HUB"
-              referrerPolicy="no-referrer"
-              style={
-                effectiveMode === 'full'
-                  ? { x: heroSpringX, y: heroSpringY, scale: 1.05 }
-                  : undefined
-              }
-              className="w-full h-full object-cover will-change-transform"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent flex items-end p-6">
-              <div className="text-white space-y-1">
-                <div className="text-xs font-medium text-[#E5C59A]">
-                  RECORD → PROCESS → ANALYZE → PREDICT → RECOMMEND
+            Ekosistem
+          </button>
+          <span aria-hidden="true" className="text-[#B5C4BB] dark:text-[#355344]">
+            ·
+          </span>
+          <button
+            type="button"
+            onClick={() => setFooterInfoTopic('operasional')}
+            className="hover:text-[#0A3126] dark:hover:text-white transition-colors whitespace-nowrap"
+          >
+            Operasional
+          </button>
+          <span aria-hidden="true" className="text-[#B5C4BB] dark:text-[#355344]">
+            ·
+          </span>
+          <button
+            type="button"
+            onClick={() => setFooterInfoTopic('akuntansi')}
+            className="hover:text-[#0A3126] dark:hover:text-white transition-colors whitespace-nowrap"
+          >
+            Akuntansi
+          </button>
+          <span aria-hidden="true" className="text-[#B5C4BB] dark:text-[#355344]">
+            ·
+          </span>
+          <button
+            type="button"
+            onClick={() => openPlansStep(onboardingStep === 'profile' ? 'profile' : 'landing')}
+            className="hover:text-[#0A3126] dark:hover:text-white transition-colors whitespace-nowrap"
+          >
+            Paket SaaS
+          </button>
+        </nav>
+      </footer>
+
+      {/* Feature Info Modal for Ekosistem / Operasional / Akuntansi Footer Links */}
+      <MotionModal
+        open={footerInfoTopic !== null}
+        title={footerInfoTopic ? FOOTER_TOPIC_CONTENT[footerInfoTopic].title : ''}
+        subtitle={footerInfoTopic ? FOOTER_TOPIC_CONTENT[footerInfoTopic].subtitle : ''}
+        onClose={() => setFooterInfoTopic(null)}
+        maxWidthClass="max-w-lg"
+      >
+        {footerInfoTopic && (
+          <div className="space-y-4">
+            <div className="space-y-3">
+              {FOOTER_TOPIC_CONTENT[footerInfoTopic].points.map((item) => (
+                <div
+                  key={item.heading}
+                  className="rounded-2xl bg-[#F6FAF7] dark:bg-[#0B1C15] border border-[#E3ECE6] dark:border-[#1B3529] p-4"
+                >
+                  <div className="flex items-center gap-2 text-xs font-bold text-[#0A3126] dark:text-[#EAF3ED]">
+                    <ShieldCheck className="w-4 h-4 text-[#1B8A5A] shrink-0" />
+                    <span>{item.heading}</span>
+                  </div>
+                  <p className="mt-1.5 text-xs text-[#55695E] dark:text-[#96AEA0] leading-relaxed">
+                    {item.detail}
+                  </p>
                 </div>
-                <div className="text-sm font-semibold">
-                  Tiramo Farm &amp; Mitra Agribisnis Jamur Indonesia
-                </div>
-              </div>
+              ))}
             </div>
-          </div>
-        </section>
 
-        {/* Full-Width 4-Column Proof Strip */}
-        <section id="ekosistem" className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5">
-            <div className="text-2xl font-bold font-mono text-[#0C3B2E] dark:text-[#86C390]">17 Sheet</div>
-            <div className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-1">Kompatibel Ekspor &amp; Impor Workbook IMS</div>
-          </div>
-          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5">
-            <div className="text-2xl font-bold font-mono text-[#0C3B2E] dark:text-[#86C390]">Double-Entry</div>
-            <div className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-1">Jurnal Otomatis, Cost/KG, BEP &amp; Cash Flow</div>
-          </div>
-          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5">
-            <div className="text-2xl font-bold font-mono text-[#0C3B2E] dark:text-[#86C390]">Multi-Tenant</div>
-            <div className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-1">Isolasi Data Privat Antar Perusahaan</div>
-          </div>
-          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-5">
-            <div className="text-2xl font-bold font-mono text-[#BB8A52]">FARMO AI</div>
-            <div className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-1">Analis Keuangan, Panen &amp; Anomali Real-Time</div>
-          </div>
-        </section>
-
-        {/* Operational Pillars */}
-        <section id="fitur" className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-6 space-y-2">
-            <Building2 className="w-5 h-5 text-[#6D9773]" />
-            <h3 className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">Operasional Kumbung &amp; Baglog</h3>
-            <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
-              Pantau panen harian per rak &amp; grade A/B/C, umur baglog, tingkat kegagalan, suhu &amp; kelembapan ESP32, serta upah pekerja berbasis harian &amp; kg.
-            </p>
-          </div>
-          <div id="keuangan" className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-6 space-y-2">
-            <CheckCircle2 className="w-5 h-5 text-[#6D9773]" />
-            <h3 className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">Akuntansi, Investor &amp; Profit Sharing</h3>
-            <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
-              Satu input transaksi terhubung ke OPEX, CAPEX, penyusutan, dan jurnal. Dilengkapi portal privat investor, Zakat 2,5%, dan laba ditahan.
-            </p>
-          </div>
-          <div className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-6 space-y-2">
-            <ShieldCheck className="w-5 h-5 text-[#BB8A52]" />
-            <h3 className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">Tata Kelola SaaS &amp; Persetujuan</h3>
-            <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
-              Kendali penuh Founder Control Center untuk paket langganan, onboarding tenant, feature flags, audit log, dan izin dukungan berbatas waktu.
-            </p>
-          </div>
-        </section>
-
-        {/* SaaS Tier Overview */}
-        <section id="paket" className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          {[
-            {
-              name: 'FARMO STARTER',
-              target: 'Untuk petani & usaha skala kecil',
-              desc: 'Transaksi, Produksi, Baglog, Penjualan, OPEX, CAPEX, Dashboard Dasar, dan Ekspor Excel/PDF.',
-            },
-            {
-              name: 'FARMO PROFESSIONAL',
-              target: 'Untuk usaha jamur berkembang',
-              desc: 'Semua fitur Starter + Investor Management, Profit Sharing, Financial Intelligence, Inventory, CRM, Budget & Approval.',
-            },
-            {
-              name: 'FARMO ENTERPRISE',
-              target: 'Untuk perusahaan & farm skala besar',
-              desc: 'Semua fitur Professional + FARMO AI, Production Forecasting, IoT ESP32, Multi-lokasi & Dedicated Support.',
-            },
-          ].map((tier) => (
-            <div key={tier.name} className="bg-white dark:bg-[#0D1E17] border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-6 flex flex-col justify-between gap-4">
-              <div>
-                <div className="text-xs font-medium text-[#6D9773]">{tier.target}</div>
-                <h3 className="text-lg font-bold text-[#0C3B2E] dark:text-[#EAF3ED] mt-1">{tier.name}</h3>
-                <p className="text-xs text-[#5B6D62] dark:text-[#96AEA0] mt-2 leading-relaxed">{tier.desc}</p>
-              </div>
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-[#EDF2EF] dark:border-[#183025]">
               <button
                 type="button"
-                onClick={handleGoogleLogin}
-                className="w-full py-2.5 text-xs font-semibold rounded-lg border border-[#0C3B2E] text-[#0C3B2E] dark:border-[#6D9773] dark:text-[#86C390] hover:bg-[#0C3B2E] hover:text-white transition-colors"
+                onClick={() => {
+                  setFooterInfoTopic(null);
+                  openPlansStep(onboardingStep === 'profile' ? 'profile' : 'landing');
+                }}
+                className="px-4 py-2 text-xs font-semibold rounded-full border border-[#D4DFD7] dark:border-[#244435] text-[#0A3126] dark:text-[#EAF3ED] hover:bg-[#F3F7F4] dark:hover:bg-[#152B21] transition-colors"
               >
-                Mulai Trial Gratis
+                Lihat Paket SaaS
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFooterInfoTopic(null);
+                  setOnboardingStep('profile');
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-full bg-[#0A3126] text-white hover:bg-[#134A3B] transition-colors"
+              >
+                <span>Daftar Perusahaan Baru</span>
+                <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
-          ))}
-        </section>
-      </main>
-    </div>
+          </div>
+        )}
+      </MotionModal>
+    </OnboardingBackdrop>
   );
 }

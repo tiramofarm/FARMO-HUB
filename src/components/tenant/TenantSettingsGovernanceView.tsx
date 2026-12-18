@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { collection, doc, getDocs, limit, query, serverTimestamp, setDoc, Timestamp, where } from 'firebase/firestore';
-import { CheckCircle2, CreditCard, Download, FileSpreadsheet, ImagePlus, LifeBuoy, RotateCcw, ShieldCheck, Sparkles, Trash2, Upload } from 'lucide-react';
+import { CheckCircle2, CreditCard, FileSpreadsheet, ImagePlus, LifeBuoy, RotateCcw, ShieldCheck, Sparkles, Upload } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../firebase';
-import { createTenantDoc, resetTenantOperationalData } from '../../services/tenantDataService';
+import { createTenantDoc } from '../../services/tenantDataService';
 import { logTenantAudit } from '../../services/bootstrapService';
 import { parseImportWorkbookPreview, type WorkbookPreviewRow } from '../../services/reportExportService';
 import { resizeLogoImageFile, saveTenantLogoUrl } from '../../services/tenantBrandingService';
@@ -26,6 +26,7 @@ import { PanelCard } from '../ui/Primitives';
 import { BrandLogo } from '../branding/BrandLogo';
 import { TenantLogo } from '../branding/TenantLogo';
 import { BackupRestoreView } from './BackupRestoreView';
+import { ComprehensiveResetPanel } from './ComprehensiveResetPanel';
 import { SearchableDropdown } from '../shared/SearchableDropdown';
 
 interface Props {
@@ -94,7 +95,6 @@ export function TenantSettingsGovernanceView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialSubTab]);
-  const isSuperAdmin = role === 'tenant_super_admin';
   const isTenantAdmin = role === 'tenant_super_admin' || role === 'admin';
 
   // Excel import preview state
@@ -119,11 +119,6 @@ export function TenantSettingsGovernanceView({
   // Payment checkout form
   const [payMethod, setPayMethod] = useState<'va' | 'qris' | 'ewallet' | 'bank_transfer'>('qris');
   const [targetPlanId, setTargetPlanId] = useState(tenant.planId);
-
-  // Reset confirmation
-  const [resetPhrase, setResetPhrase] = useState('');
-  const [resetReason, setResetReason] = useState('');
-  const [backupDownloaded, setBackupDownloaded] = useState(false);
 
   const loadMembers = async () => {
     try {
@@ -338,80 +333,15 @@ export function TenantSettingsGovernanceView({
     }
   };
 
-  const handleBackupDownload = () => {
-    const backup = {
-      exportedAt: new Date().toISOString(),
-      tenant,
-      transactions,
-      production,
-      investors,
-    };
-    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `BACKUP_${tenant.tenantId}_${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    setBackupDownloaded(true);
-    onNotify('Backup JSON tenant selesai diunduh.');
-  };
-
-  const handleResetOperationalData = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isSuperAdmin) return;
-    if (!backupDownloaded) {
-      onNotify('Unduh backup JSON terlebih dahulu sebelum reset data.', 'error');
-      return;
-    }
-    if (resetPhrase !== `RESET ${tenant.tenantId}`) {
-      onNotify(`Ketik persis: RESET ${tenant.tenantId}`, 'error');
-      return;
-    }
-    if (!resetReason.trim()) {
-      onNotify('Alasan penghapusan data wajib diisi.', 'error');
-      return;
-    }
-    const count = await resetTenantOperationalData(tenant.tenantId, [
-      'transactions',
-      'journal_entries',
-      'opex_budgets',
-      'production_records',
-      'climate_records',
-      'attendance_payroll',
-      'sales',
-      'inventory_movements',
-      'purchase_orders',
-      'simulations',
-      'tasks',
-      'approvals',
-    ]);
-    await logTenantAudit({
-      tenantId: tenant.tenantId,
-      actorUid: uid,
-      actorEmail: userEmail,
-      role,
-      module: 'Reset Data',
-      action: 'RESET_TENANT_OPERATIONAL_DATA',
-      beforeValue: 'Operational records present',
-      afterValue: `${count} dokumen dihapus`,
-      reason: resetReason.trim(),
-    });
-    setResetPhrase('');
-    setResetReason('');
-    onNotify(`${count} catatan operasional berhasil direset. Akun Founder, platform, dan tenant lain tetap aman.`);
-    await onRefresh();
-  };
-
   const sectionTitles: Record<SubTab, string> = {
     import_export: 'Impor & Ekspor Excel (17 Sheet)',
-    backup_restore: 'Backup & Restore (Google Drive)',
+    backup_restore: 'Backup, Pulihkan & Reset Data',
     branding: 'Logo & Identitas Tenant',
     motion_prefs: 'Preferensi Motion',
     team: 'Tim & Role RBAC',
     subscription: 'Paket & Pembayaran SaaS',
     support: 'Bantuan & Izin Support',
-    audit_reset: 'Audit Log & Reset Data',
+    audit_reset: 'Audit Log & Reset Data Menyeluruh',
   };
 
   return (
@@ -830,8 +760,22 @@ export function TenantSettingsGovernanceView({
       )}
 
       {subTab === 'audit_reset' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <PanelCard title="Audit Log Tenant (Immutable)" className="lg:col-span-2">
+        <div className="space-y-6">
+          <ComprehensiveResetPanel
+            tenant={tenant}
+            role={role}
+            onRefreshTenantData={onRefresh}
+            onOpenRestoreTab={() => {
+              setSubTab('backup_restore');
+              onSubTabChange?.('backup_restore');
+            }}
+            onNotify={onNotify}
+          />
+
+          <PanelCard
+            title="Audit Log Tenant (Immutable)"
+            subtitle="Seluruh aktivitas ekspor cadangan, pemulihan data, dan reset tercatat permanen"
+          >
             <div className="overflow-x-auto max-h-96 overflow-y-auto">
               <table className="w-full text-xs text-left">
                 <thead>
@@ -860,45 +804,6 @@ export function TenantSettingsGovernanceView({
                   ))}
                 </tbody>
               </table>
-            </div>
-          </PanelCard>
-
-          <PanelCard title="Backup & Reset Data Operasional" subtitle="Hanya Tenant Super Admin · Memerlukan backup & konfirmasi berlapis">
-            <div className="space-y-4 text-xs">
-              <button
-                type="button"
-                onClick={handleBackupDownload}
-                className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg border border-[#0C3B2E] text-[#0C3B2E] dark:text-[#86C390] font-semibold"
-              >
-                <Download className="w-3.5 h-3.5" />
-                1. Unduh Backup JSON Tenant
-              </button>
-
-              <form onSubmit={handleResetOperationalData} className="space-y-3 pt-3 border-t border-[#EBF0EC] dark:border-[#183025]">
-                <div className="text-[#5B6D62]">
-                  Ketik <span className="font-mono font-semibold text-red-700">RESET {tenant.tenantId}</span> untuk mengonfirmasi penghapusan seluruh data transaksi, produksi, penjualan, dan simulasi tenant ini.
-                </div>
-                <input
-                  value={resetPhrase}
-                  onChange={(e) => setResetPhrase(e.target.value)}
-                  placeholder={`RESET ${tenant.tenantId}`}
-                  className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
-                />
-                <input
-                  value={resetReason}
-                  onChange={(e) => setResetReason(e.target.value)}
-                  placeholder="Alasan reset data (wajib dicatat di audit log)..."
-                  className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
-                />
-                <button
-                  type="submit"
-                  disabled={!isSuperAdmin}
-                  className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg bg-red-700 text-white font-semibold disabled:opacity-50"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  2. Hapus Data Input Operasional
-                </button>
-              </form>
             </div>
           </PanelCard>
         </div>

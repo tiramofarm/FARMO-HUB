@@ -88,6 +88,10 @@ import { InvestorProfitSharingView } from './components/tenant/InvestorProfitSha
 import { BusinessIntelligenceView } from './components/tenant/BusinessIntelligenceView';
 import { FarmoAiView } from './components/tenant/FarmoAiView';
 import { TenantSettingsGovernanceView } from './components/tenant/TenantSettingsGovernanceView';
+import {
+  BackupRestoreView,
+  type DataManagementInitialSection,
+} from './components/tenant/BackupRestoreView';
 import { LoadingSkeleton } from './components/ui/Primitives';
 import { TenantLogo } from './components/branding/TenantLogo';
 import { SplashScreen } from './components/branding/SplashScreen';
@@ -751,22 +755,24 @@ function AppWorkspace({
             }
             setViewMode('founder_center');
           }}
-          onRegisterTenant={async (data) => {
-            if (!user) return;
+          onRegisterTenant={async (data, userOverride) => {
+            const activeUser = userOverride || auth.currentUser || user;
+            if (!activeUser) {
+              throw new Error('Silakan masuk dengan akun Google terlebih dahulu.');
+            }
             try {
               const res = await registerTenantApplication({
-                user,
+                user: activeUser,
                 ...data,
                 registrationMode: platformSettings?.registrationMode || 'approval_required',
               });
-              await loadBootstrapContext(user);
+              await loadBootstrapContext(activeUser);
               if (res.mode === 'automatic' && res.tenantId) {
                 notify(res.message || 'Perusahaan berhasil diaktifkan dengan masa uji coba (Trial).');
-                setActiveTenantId(res.tenantId);
-                setViewMode('tenant_workspace');
               } else {
                 notify(res.message || 'Permohonan pendaftaran perusahaan dikirim untuk persetujuan Founder.');
               }
+              return res;
             } catch (err) {
               const msg = err instanceof Error ? err.message : 'Pendaftaran perusahaan ditolak.';
               notify(msg, 'error');
@@ -1145,6 +1151,24 @@ function AppWorkspace({
                         setBackupHistory(history);
                       }}
                       onExportExcel={handleExportExcel}
+                      onNotify={notify}
+                    />
+                  )}
+                  {activeRoute.main === 'data_management' && (
+                    <BackupRestoreView
+                      tenant={activeTenant}
+                      uid={user.uid}
+                      userEmail={user.email ?? ''}
+                      role={activeMembership.role}
+                      initialSection={
+                        (activeRoute.sub as DataManagementInitialSection | undefined) || 'backup_restore'
+                      }
+                      onRefreshTenantData={refreshTenantData}
+                      onBackupStateUpdated={({ connection, schedule, history }) => {
+                        setBackupConnection(connection);
+                        setBackupSchedule(schedule);
+                        setBackupHistory(history);
+                      }}
                       onNotify={notify}
                     />
                   )}

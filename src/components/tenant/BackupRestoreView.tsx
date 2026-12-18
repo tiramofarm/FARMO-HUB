@@ -5,10 +5,14 @@ import {
   CheckCircle2,
   Cloud,
   CloudOff,
+  Database,
   Download,
   ExternalLink,
   Eye,
+  FileArchive,
+  FileJson,
   FolderOpen,
+  FolderPlus,
   HardDrive,
   History,
   Lock,
@@ -16,24 +20,34 @@ import {
   RotateCcw,
   ShieldCheck,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { getDriveTokenInfo, getFirebaseAuthErrorDetails } from '../../firebase';
 import {
   BACKUP_MODULES_CATALOG,
   type BackupInspectResult,
   connectTenantGoogleDrive,
+  createDriveBackupFolder,
   deleteDriveBackupSafely,
   disconnectTenantGoogleDrive,
   downloadDriveBackupZip,
+  downloadLocalTenantSnapshot,
   type DriveBackupFileItem,
+  type DriveFolderItem,
+  executeLocalTenantRestore,
   executeTenantRestore,
+  fetchResetPreview,
   formatBytes,
   getDefaultRetentionForPlan,
   inspectDriveBackupForRestore,
+  inspectLocalBackupFile,
+  listDriveBackupFolders,
   listDriveBackupsDirectly,
   loadTenantBackupState,
+  readBackupFileAsBase64,
   runTenantBackupToDrive,
   saveBackupSchedule,
+  selectTenantDriveBackupFolder,
   syncPlatformBackupTelemetry,
 } from '../../services/backupService';
 import type {
@@ -41,6 +55,7 @@ import type {
   BackupHistoryRecord,
   BackupModuleKey,
   BackupScheduleRecord,
+  ResetJobRecord,
   RestoreJobRecord,
   Tenant,
   TenantRole,
@@ -49,14 +64,30 @@ import { KpiMetric, ModalDialog, PanelCard } from '../ui/Primitives';
 import { MotionButton } from '../motion/MotionPrimitives';
 import { KpiDrilldownModal, type KpiDrilldownData } from '../dashboard/KpiDrilldownModal';
 import { SearchableDropdown } from '../shared/SearchableDropdown';
+import { ComprehensiveResetPanel } from './ComprehensiveResetPanel';
 
-type BackupSubTab = 'drive' | 'schedule' | 'restore' | 'history';
+type BackupSubTab =
+  | 'drive'
+  | 'schedule'
+  | 'restore'
+  | 'reset'
+  | 'history'
+  | 'restore_history'
+  | 'reset_history';
+
+export type DataManagementInitialSection =
+  | 'backup_restore'
+  | 'reset_data'
+  | 'backup_history'
+  | 'restore_history'
+  | 'reset_history';
 
 interface Props {
   tenant: Tenant;
   uid: string;
   userEmail: string;
   role: TenantRole;
+  initialSection?: DataManagementInitialSection;
   onRefreshTenantData: () => Promise<void>;
   onBackupStateUpdated?: (summary: {
     connection: BackupConnectionRecord | null;
@@ -78,29 +109,56 @@ function formatDateTimeId(iso?: string): string {
   });
 }
 
+function mapInitialSectionToTab(section?: DataManagementInitialSection): BackupSubTab {
+  if (section === 'reset_data') return 'reset';
+  if (section === 'backup_history') return 'history';
+  if (section === 'restore_history') return 'restore_history';
+  if (section === 'reset_history') return 'reset_history';
+  return 'drive';
+}
+
 export function BackupRestoreView({
   tenant,
   uid,
   userEmail,
   role,
+  initialSection,
   onRefreshTenantData,
   onBackupStateUpdated,
   onNotify,
 }: Props) {
   const isTenantAdmin = role === 'tenant_super_admin' || role === 'admin';
-  const [subTab, setSubTab] = useState<BackupSubTab>('drive');
+  const [subTab, setSubTab] = useState<BackupSubTab>(() => mapInitialSectionToTab(initialSection));
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (initialSection) {
+      setSubTab(mapInitialSectionToTab(initialSection));
+    }
+  }, [initialSection]);
 
   const [connection, setConnection] = useState<BackupConnectionRecord | null>(null);
   const [schedule, setSchedule] = useState<BackupScheduleRecord | null>(null);
   const [history, setHistory] = useState<BackupHistoryRecord[]>([]);
   const [restoreJobs, setRestoreJobs] = useState<RestoreJobRecord[]>([]);
+  const [resetJobs, setResetJobs] = useState<ResetJobRecord[]>([]);
+  const [dbStatus, setDbStatus] = useState<{
+    totalDocs: number;
+    operationalDocs: number;
+    collectionsCount: number;
+    scannedAt: string;
+  } | null>(null);
+  const [scanningDb, setScanningDb] = useState(false);
   const [tokenInfo, setTokenInfo] = useState(() => getDriveTokenInfo());
   const [drilldown, setDrilldown] = useState<KpiDrilldownData | null>(null);
 
-  // Connect & manual backup states
+  // Connect, Drive folder picker & manual backup states
   const [connectingDrive, setConnectingDrive] = useState(false);
   const [driveAuthError, setDriveAuthError] = useState<string | null>(null);
+  const [driveFolders, setDriveFolders] = useState<DriveFolderItem[]>([]);
+  const [loadingFolders, setLoadingFolders] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
   const [confirmBackupOpen, setConfirmBackupOpen] = useState(false);
   const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
@@ -122,30 +180,57 @@ export function BackupRestoreView({
   const [notifyFailure, setNotifyFailure] = useState(true);
   const [savingSchedule, setSavingSchedule] = useState(false);
 
+  // Local snapshot export state
+  const [exportingLocalFormat, setExportingLocalFormat] = useState<'zip' | 'json' | null>(null);
+
   // Restore states
+  const [restoreSource, setRestoreSource] = useState<'drive' | 'local'>('drive');
   const [driveFiles, setDriveFiles] = useState<DriveBackupFileItem[]>([]);
   const [loadingDriveList, setLoadingDriveList] = useState(false);
   const [selectedDriveFileId, setSelectedDriveFileId] = useState('');
   const [selectedBackupId, setSelectedBackupId] = useState('');
+  const [localFileName, setLocalFileName] = useState('');
+  const [localFileBase64, setLocalFileBase64] = useState('');
+  const [localFileSize, setLocalFileSize] = useState(0);
   const [inspecting, setInspecting] = useState(false);
   const [inspectResult, setInspectResult] = useState<BackupInspectResult | null>(null);
   const [restoreMode, setRestoreMode] = useState<'full' | 'selective'>('full');
+  const [restoreStrategy, setRestoreStrategy] = useState<'replace' | 'merge'>('replace');
+  const [restoreAutoBackup, setRestoreAutoBackup] = useState(true);
+  const [restoreConfirmPhrase, setRestoreConfirmPhrase] = useState('');
   const [selectedModules, setSelectedModules] = useState<BackupModuleKey[]>(
     BACKUP_MODULES_CATALOG.map((m) => m.key)
   );
-  const [restoreAutoBackup, setRestoreAutoBackup] = useState(true);
   const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false);
   const [restoring, setRestoring] = useState(false);
 
   // History filter & modal states
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'verified' | 'failed' | 'deleted'>('all');
-  const [typeFilter, setTypeFilter] = useState<'all' | 'manual' | 'scheduled' | 'pre_restore'>('all');
+  const [typeFilter, setTypeFilter] = useState<'all' | 'manual' | 'scheduled' | 'pre_restore' | 'pre_reset'>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'largest' | 'records'>('newest');
   const [detailBackup, setDetailBackup] = useState<BackupHistoryRecord | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<BackupHistoryRecord | null>(null);
   const [deletingBackup, setDeletingBackup] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
+  const scanDatabaseHealth = useCallback(async () => {
+    if (!isTenantAdmin) return;
+    setScanningDb(true);
+    try {
+      const prev = await fetchResetPreview(tenant.tenantId);
+      setDbStatus({
+        totalDocs: prev.totalAllRecords,
+        operationalDocs: prev.totalOperationalRecords,
+        collectionsCount: Object.keys(prev.collectionCounts || {}).length,
+        scannedAt: prev.scannedAt,
+      });
+    } catch {
+      // Non-blocking status probe
+    } finally {
+      setScanningDb(false);
+    }
+  }, [isTenantAdmin, tenant.tenantId]);
 
   const loadState = useCallback(async () => {
     setLoading(true);
@@ -155,6 +240,7 @@ export function BackupRestoreView({
       setSchedule(state.schedule);
       setHistory(state.history);
       setRestoreJobs(state.restoreJobs);
+      setResetJobs(state.resetJobs);
       setTokenInfo(getDriveTokenInfo());
 
       if (state.schedule) {
@@ -193,7 +279,68 @@ export function BackupRestoreView({
 
   useEffect(() => {
     void loadState();
-  }, [loadState]);
+    void scanDatabaseHealth();
+  }, [loadState, scanDatabaseHealth]);
+
+  const handleLoadDriveFolders = async () => {
+    if (!tokenInfo.connected) {
+      onNotify('Hubungkan Google Drive terlebih dahulu untuk memuat daftar folder.', 'error');
+      return;
+    }
+    setLoadingFolders(true);
+    try {
+      const folders = await listDriveBackupFolders(tenant.tenantId);
+      setDriveFolders(folders);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal memuat folder Google Drive.', 'error');
+    } finally {
+      setLoadingFolders(false);
+    }
+  };
+
+  const handleCreateCustomDriveFolder = async () => {
+    if (!newFolderName.trim()) return;
+    setCreatingFolder(true);
+    try {
+      const { created, folders } = await createDriveBackupFolder(
+        tenant.tenantId,
+        newFolderName.trim()
+      );
+      setDriveFolders(folders);
+      await selectTenantDriveBackupFolder({
+        tenant,
+        uid,
+        userEmail,
+        role,
+        folder: created,
+      });
+      setNewFolderName('');
+      onNotify(`Folder baru "${created.folderName}" dibuat & ditetapkan sebagai folder tujuan backup.`);
+      await loadState();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal membuat folder Google Drive.', 'error');
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
+  const handleSelectDriveFolder = async (folderId: string) => {
+    const found = driveFolders.find((f) => f.folderId === folderId);
+    if (!found) return;
+    try {
+      await selectTenantDriveBackupFolder({
+        tenant,
+        uid,
+        userEmail,
+        role,
+        folder: found,
+      });
+      onNotify(`Folder tujuan backup diubah ke "${found.folderName}".`);
+      await loadState();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal memilih folder tujuan.', 'error');
+    }
+  };
 
   const handleConnectDrive = async () => {
     if (!isTenantAdmin) return;
@@ -209,6 +356,8 @@ export function BackupRestoreView({
       setTokenInfo(getDriveTokenInfo());
       onNotify('Google Drive perusahaan berhasil terhubung & folder backup terverifikasi.');
       await loadState();
+      const folders = await listDriveBackupFolders(tenant.tenantId).catch(() => []);
+      setDriveFolders(folders);
     } catch (err) {
       const details = getFirebaseAuthErrorDetails(err);
       setDriveAuthError(details.userMessage);
@@ -223,6 +372,7 @@ export function BackupRestoreView({
     try {
       await disconnectTenantGoogleDrive({ tenant, uid, userEmail, role });
       setTokenInfo(getDriveTokenInfo());
+      setDriveFolders([]);
       setConfirmDisconnectOpen(false);
       onNotify('Koneksi Google Drive diputuskan. File backup di Drive tetap aman.');
       await loadState();
@@ -244,6 +394,7 @@ export function BackupRestoreView({
         triggerType: 'manual',
         schedule,
         currentHistory: history,
+        folderId: connection?.folderId,
         onStage: (label, pct) => setBackupProgress({ label, pct }),
       });
       onNotify(`Backup berhasil: ${rec.fileName} (${formatBytes(rec.fileSizeBytes)}).`);
@@ -306,15 +457,30 @@ export function BackupRestoreView({
     }
   };
 
+  const handleExportLocalSnapshot = async (format: 'zip' | 'json') => {
+    setExportingLocalFormat(format);
+    try {
+      const res = await downloadLocalTenantSnapshot(tenant.tenantId, format);
+      onNotify(`Snapshot lokal berhasil diunduh: ${res.fileName} (${formatBytes(res.sizeBytes)}).`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal membuat snapshot lokal.', 'error');
+    } finally {
+      setExportingLocalFormat(null);
+    }
+  };
+
   const handleInspectBackup = async (driveFileId: string, backupId: string) => {
     if (!driveFileId) return;
+    setRestoreSource('drive');
     setSelectedDriveFileId(driveFileId);
     setSelectedBackupId(backupId);
     setInspecting(true);
     setInspectResult(null);
+    setRestoreConfirmPhrase('');
     try {
       const result = await inspectDriveBackupForRestore(tenant.tenantId, driveFileId);
       setInspectResult(result);
+      setRestoreStrategy('replace');
       onNotify('Validasi integritas checksum SHA-256 & identitas tenant berhasil.');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Validasi backup gagal.', 'error');
@@ -323,43 +489,159 @@ export function BackupRestoreView({
     }
   };
 
+  const handleLocalFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setRestoreSource('local');
+    setInspecting(true);
+    setInspectResult(null);
+    setRestoreConfirmPhrase('');
+    try {
+      const b64 = await readBackupFileAsBase64(file);
+      const result = await inspectLocalBackupFile(tenant.tenantId, file.name, b64);
+      setLocalFileName(file.name);
+      setLocalFileBase64(b64);
+      setLocalFileSize(file.size);
+      setInspectResult(result);
+      if (result.sourceFormat === 'legacy_json') {
+        setRestoreStrategy('merge');
+      } else {
+        setRestoreStrategy('replace');
+      }
+      onNotify(`Validasi file lokal berhasil (${file.name}). Siap dipulihkan.`);
+    } catch (err) {
+      setLocalFileName('');
+      setLocalFileBase64('');
+      setLocalFileSize(0);
+      onNotify(err instanceof Error ? err.message : 'Validasi file lokal gagal.', 'error');
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const selectiveBlockingConflicts = useMemo(() => {
+    if (restoreMode !== 'selective') return [];
+    const rules = inspectResult?.hardDependencyRules || {
+      accounting_journals: {
+        finance_transactions:
+          'Jurnal Umum & Aset CAPEX memerlukan Transaksi Keuangan agar Buku Besar & Neraca tidak selisih.',
+      },
+      hr_payroll: {
+        finance_transactions:
+          'Slip Penggajian memerlukan Transaksi Keuangan agar arus kas & upah pekerja sinkron.',
+      },
+      sales_crm: {
+        inventory_procurement:
+          'Penjualan & Invoice memerlukan Gudang & Stok agar kartu stok tetap konsisten.',
+      },
+      investors_profit_sharing: {
+        finance_transactions: 'Profit Sharing memerlukan Transaksi Keuangan.',
+        accounting_journals: 'Profit Sharing memerlukan Jurnal Umum & Aset CAPEX.',
+      },
+    };
+    const conflicts: Array<{
+      moduleKey: BackupModuleKey;
+      moduleLabel: string;
+      missingDepKey: BackupModuleKey;
+      missingDepLabel: string;
+      reason: string;
+    }> = [];
+    for (const key of selectedModules) {
+      const modRules = rules[key];
+      if (!modRules) continue;
+      const modDef = BACKUP_MODULES_CATALOG.find((m) => m.key === key);
+      for (const [depKey, reason] of Object.entries(modRules)) {
+        if (!selectedModules.includes(depKey as BackupModuleKey)) {
+          const depDef = BACKUP_MODULES_CATALOG.find((m) => m.key === depKey);
+          conflicts.push({
+            moduleKey: key,
+            moduleLabel: modDef?.label || key,
+            missingDepKey: depKey as BackupModuleKey,
+            missingDepLabel: depDef?.label || depKey,
+            reason,
+          });
+        }
+      }
+    }
+    return conflicts;
+  }, [inspectResult, restoreMode, selectedModules]);
+
   const selectiveWarnings = useMemo(() => {
     if (restoreMode !== 'selective') return [];
+    const blockingPairs = new Set(
+      selectiveBlockingConflicts.map((c) => `${c.moduleKey}:${c.missingDepKey}`)
+    );
     const warns: string[] = [];
     for (const key of selectedModules) {
       const def = BACKUP_MODULES_CATALOG.find((m) => m.key === key);
       if (!def) continue;
       for (const dep of def.dependencies) {
-        if (!selectedModules.includes(dep)) {
+        if (!selectedModules.includes(dep) && !blockingPairs.has(`${key}:${dep}`)) {
           const depDef = BACKUP_MODULES_CATALOG.find((m) => m.key === dep);
           warns.push(
-            `Modul "${def.label}" berelasi dengan "${depDef?.label || dep}". Memulihkan terpisah dapat memerlukan penyesuaian rekonsiliasi.`
+            `Modul "${def.label}" berelasi dengan "${depDef?.label || dep}". Pastikan data modul terkait tetap sinkron.`
           );
         }
       }
     }
     return warns;
-  }, [restoreMode, selectedModules]);
+  }, [restoreMode, selectedModules, selectiveBlockingConflicts]);
+
+  const expectedRestorePhrase = `PULIHKAN ${tenant.tenantId}`;
+  const requiresRestorePhrase = restoreStrategy === 'replace';
 
   const handleExecuteRestore = async () => {
     if (!inspectResult) return;
+    if (requiresRestorePhrase && restoreConfirmPhrase.trim() !== expectedRestorePhrase) {
+      onNotify(`Ketik persis "${expectedRestorePhrase}" untuk konfirmasi Exact-State Replace.`, 'error');
+      return;
+    }
     setConfirmRestoreOpen(false);
     setRestoring(true);
     try {
-      const res = await executeTenantRestore({
-        tenant,
-        uid,
-        userEmail,
-        role,
-        driveFileId: inspectResult.driveFileId,
-        backupId: selectedBackupId || inspectResult.manifest.backupId,
-        fileName: inspectResult.fileName,
-        mode: restoreMode,
-        selectedModules: restoreMode === 'full' ? BACKUP_MODULES_CATALOG.map((m) => m.key) : selectedModules,
-        autoBackupBeforeRestore: restoreAutoBackup,
-      });
-      onNotify(`Restore selesai: ${res.restoredCount} dokumen dipulihkan ke database tenant.`);
+      const targetMods =
+        restoreMode === 'full' ? BACKUP_MODULES_CATALOG.map((m) => m.key) : selectedModules;
+
+      if (restoreSource === 'local') {
+        const res = await executeLocalTenantRestore({
+          tenantId: tenant.tenantId,
+          fileName: localFileName || inspectResult.fileName,
+          fileBase64: localFileBase64,
+          mode: restoreMode,
+          strategy: restoreStrategy,
+          selectedModules: targetMods,
+          confirmPhrase: restoreConfirmPhrase.trim(),
+        });
+        onNotify(
+          `Pemulihan lokal selesai: ${res.restoredCount} dokumen dipulihkan${
+            res.removedCount > 0 ? ` dan ${res.removedCount} dokumen ekstra dibersihkan` : ''
+          }.`
+        );
+      } else {
+        const res = await executeTenantRestore({
+          tenant,
+          uid,
+          userEmail,
+          role,
+          driveFileId: inspectResult.driveFileId,
+          backupId: selectedBackupId || inspectResult.manifest.backupId,
+          fileName: inspectResult.fileName,
+          mode: restoreMode,
+          strategy: restoreStrategy,
+          selectedModules: targetMods,
+          autoBackupBeforeRestore: restoreAutoBackup,
+        });
+        const removed = res.removedCount ?? 0;
+        onNotify(
+          `Restore Drive selesai: ${res.restoredCount} dokumen dipulihkan${
+            removed > 0 ? ` dan ${removed} dokumen ekstra dibersihkan` : ''
+          }.`
+        );
+      }
+
       setInspectResult(null);
+      setRestoreConfirmPhrase('');
       await loadState();
       await onRefreshTenantData();
     } catch (err) {
@@ -393,6 +675,7 @@ export function BackupRestoreView({
         userEmail,
         role,
         backup: deleteTarget,
+        verifiedBackupCount: healthMetrics.verifiedCount,
       });
       setDeleteTarget(null);
       onNotify('Backup dihapus dari Google Drive & dicatat pada Audit Log.');
@@ -630,22 +913,142 @@ export function BackupRestoreView({
 
   return (
     <div className="space-y-6">
+      {/* 5 Overview Status Cards — macOS-inspired Data Recovery & System Maintenance */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
+        <div className="p-4 rounded-2xl border border-[#DCE5DF] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17] shadow-sm flex flex-col justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[#5B6D62] dark:text-[#96AEA0]">
+              <span>Backup Data</span>
+              <Cloud className="w-4 h-4 text-[#0C3B2E] dark:text-[#86C390]" />
+            </div>
+            <div className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">
+              {effectiveConnectionStatus === 'connected' ? 'Drive Aktif' : 'Siap Lokal / Drive'}
+            </div>
+            <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0] truncate">
+              Terakhir:{' '}
+              {healthMetrics.latest
+                ? formatDateTimeId(healthMetrics.latest.completedAt || healthMetrics.latest.startedAt)
+                : 'Belum ada'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSubTab('drive')}
+            className="w-full py-1.5 rounded-xl bg-[#EFF5F1] dark:bg-[#142D22] text-[#0C3B2E] dark:text-[#86C390] text-xs font-semibold hover:bg-[#E2EDE5] transition-colors"
+          >
+            Kelola Backup
+          </button>
+        </div>
+
+        <div className="p-4 rounded-2xl border border-[#DCE5DF] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17] shadow-sm flex flex-col justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[#5B6D62] dark:text-[#96AEA0]">
+              <span>Restore Data</span>
+              <RotateCcw className="w-4 h-4 text-[#0C3B2E] dark:text-[#86C390]" />
+            </div>
+            <div className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED] tabular-nums">
+              {restoreJobs.length} Riwayat
+            </div>
+            <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0] truncate">
+              Terakhir: {restoreJobs[0] ? formatDateTimeId(restoreJobs[0].startedAt) : 'Belum pernah'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSubTab('restore')}
+            className="w-full py-1.5 rounded-xl bg-[#EFF5F1] dark:bg-[#142D22] text-[#0C3B2E] dark:text-[#86C390] text-xs font-semibold hover:bg-[#E2EDE5] transition-colors"
+          >
+            Pulihkan Data
+          </button>
+        </div>
+
+        <div className="p-4 rounded-2xl border border-[#DCE5DF] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17] shadow-sm flex flex-col justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[#5B6D62] dark:text-[#96AEA0]">
+              <span>Reset Data</span>
+              <Trash2 className="w-4 h-4 text-[#BB8A52]" />
+            </div>
+            <div className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED] tabular-nums">
+              {resetJobs.length} Eksekusi
+            </div>
+            <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0] truncate">
+              {resetJobs[0] ? `Terakhir: ${formatDateTimeId(resetJobs[0].startedAt)}` : 'Protokol Safety Aktif'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSubTab('reset')}
+            className="w-full py-1.5 rounded-xl bg-[#FDF6ED] dark:bg-[#2A2115] text-[#8E622A] dark:text-[#E5B880] text-xs font-semibold hover:bg-[#F7EAD8] transition-colors"
+          >
+            Panel Reset
+          </button>
+        </div>
+
+        <div className="p-4 rounded-2xl border border-[#DCE5DF] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17] shadow-sm flex flex-col justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[#5B6D62] dark:text-[#96AEA0]">
+              <span>Riwayat Backup</span>
+              <History className="w-4 h-4 text-[#0C3B2E] dark:text-[#86C390]" />
+            </div>
+            <div className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED] tabular-nums">
+              {healthMetrics.verifiedCount} Terverifikasi
+            </div>
+            <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0] truncate">
+              {formatBytes(healthMetrics.totalSize)} · {schedule?.enabled ? `Jadwal ${schedule.frequency}` : 'Manual'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSubTab('history')}
+            className="w-full py-1.5 rounded-xl bg-[#EFF5F1] dark:bg-[#142D22] text-[#0C3B2E] dark:text-[#86C390] text-xs font-semibold hover:bg-[#E2EDE5] transition-colors"
+          >
+            Lihat Arsip
+          </button>
+        </div>
+
+        <div className="p-4 rounded-2xl border border-[#DCE5DF] dark:border-[#1B3529] bg-white dark:bg-[#0D1E17] shadow-sm flex flex-col justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[#5B6D62] dark:text-[#96AEA0]">
+              <span>Status Database</span>
+              <Database className="w-4 h-4 text-[#16794B]" />
+            </div>
+            <div className="text-base font-bold text-[#0C3B2E] dark:text-[#EAF3ED] tabular-nums">
+              {scanningDb ? 'Memindai...' : `${(dbStatus?.totalDocs ?? 0).toLocaleString('id-ID')} Dokumen`}
+            </div>
+            <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0] truncate">
+              {dbStatus ? `${dbStatus.collectionsCount} koleksi · Schema v1.1.0` : 'Firestore Multi-Tenant'}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={scanningDb}
+            onClick={() => void scanDatabaseHealth()}
+            className="w-full py-1.5 rounded-xl border border-[#D4DFD7] dark:border-[#244435] text-[#0C3B2E] dark:text-[#C5E4CC] text-xs font-semibold hover:bg-[#EFF5F1] dark:hover:bg-[#152B21] disabled:opacity-50"
+          >
+            {scanningDb ? 'Memindai...' : 'Pindai Ulang'}
+          </button>
+        </div>
+      </div>
+
       {/* Sub-Navigation */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-[#E9EFEA] dark:bg-[#12261D] rounded-lg overflow-x-auto">
+        <div className="flex items-center gap-1 p-1 bg-[#E9EFEA] dark:bg-[#12261D] rounded-xl overflow-x-auto">
           {(
             [
-              ['drive', 'Google Drive & Backup Manual'],
-              ['schedule', 'Jadwal Otomatis & Retensi'],
-              ['restore', 'Restore Data'],
-              ['history', 'Riwayat & Backup Health'],
+              ['drive', 'Backup Cloud & Lokal'],
+              ['schedule', 'Jadwal Otomatis'],
+              ['restore', 'Pulihkan Data'],
+              ['reset', 'Reset Data'],
+              ['history', 'Riwayat Backup'],
+              ['restore_history', 'Riwayat Restore'],
+              ['reset_history', 'Riwayat Reset'],
             ] as Array<[BackupSubTab, string]>
           ).map(([id, label]) => (
             <button
               key={id}
               type="button"
               onClick={() => setSubTab(id)}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap transition-colors ${
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap transition-colors ${
                 subTab === id
                   ? 'bg-white dark:bg-[#0D1E17] text-[#0C3B2E] dark:text-[#EAF3ED] shadow-sm'
                   : 'text-[#5B6D62] dark:text-[#96AEA0] hover:text-[#0C3B2E]'
@@ -656,22 +1059,34 @@ export function BackupRestoreView({
           ))}
         </div>
 
-        <MotionButton
-          type="button"
-          onClick={() => {
-            if (!tokenInfo.connected) {
-              onNotify('Hubungkan atau Reconnect Google Drive terlebih dahulu sebelum menjalankan backup.', 'error');
-              setSubTab('drive');
-              return;
-            }
-            setConfirmBackupOpen(true);
-          }}
-          disabled={backingUp}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0C3B2E] text-white text-xs font-semibold hover:bg-[#145240] disabled:opacity-50"
-        >
-          <Cloud className="w-4 h-4" />
-          <span>{backingUp ? 'Mencadangkan...' : 'BACKUP SEKARANG'}</span>
-        </MotionButton>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={exportingLocalFormat !== null}
+            onClick={() => void handleExportLocalSnapshot('zip')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#0C3B2E] text-[#0C3B2E] dark:text-[#86C390] text-xs font-semibold hover:bg-[#EFF5F1] dark:hover:bg-[#152B21] disabled:opacity-50"
+          >
+            <FileArchive className="w-4 h-4" />
+            <span>{exportingLocalFormat === 'zip' ? 'Menyiapkan...' : 'Unduh Backup Lokal (.zip)'}</span>
+          </button>
+
+          <MotionButton
+            type="button"
+            onClick={() => {
+              if (!tokenInfo.connected) {
+                onNotify('Hubungkan atau Reconnect Google Drive terlebih dahulu sebelum menjalankan backup cloud.', 'error');
+                setSubTab('drive');
+                return;
+              }
+              setConfirmBackupOpen(true);
+            }}
+            disabled={backingUp}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#0C3B2E] text-white text-xs font-semibold hover:bg-[#145240] disabled:opacity-50"
+          >
+            <Cloud className="w-4 h-4" />
+            <span>{backingUp ? 'Mencadangkan...' : 'BACKUP DRIVE'}</span>
+          </MotionButton>
+        </div>
       </div>
 
       {backupProgress && (
@@ -728,24 +1143,76 @@ export function BackupRestoreView({
                   </div>
                 </div>
 
-                <div>
-                  <div className="text-[#5B6D62] dark:text-[#96AEA0]">Folder Backup Google Drive</div>
-                  <div className="mt-1 flex items-center gap-2">
-                    <span className="font-medium truncate text-[#111C17] dark:text-[#EDF3EF]">
-                      {connection?.folderName || `FARMO HUB Backups - ${tenant.name}`}
-                    </span>
-                    {connection?.folderUrl && (
-                      <a
-                        href={connection.folderUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-[#0C3B2E] dark:text-[#86C390] underline shrink-0"
+                <div className="sm:col-span-2 space-y-2.5 pt-2 border-t border-[#EBF0EC] dark:border-[#183025]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[#5B6D62] dark:text-[#96AEA0]">Folder Tujuan Backup Google Drive</div>
+                      <div className="mt-0.5 flex items-center gap-2">
+                        <span className="font-semibold text-[#111C17] dark:text-[#EDF3EF]">
+                          {connection?.folderName || `FARMO HUB Backups - ${tenant.name}`}
+                        </span>
+                        {connection?.folderUrl && (
+                          <a
+                            href={connection.folderUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[#0C3B2E] dark:text-[#86C390] underline shrink-0"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                            <span>Buka di Drive</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                    {tokenInfo.connected && (
+                      <button
+                        type="button"
+                        disabled={loadingFolders}
+                        onClick={() => void handleLoadDriveFolders()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] text-[11px] font-medium hover:bg-[#EFF5F1] dark:hover:bg-[#152B21] disabled:opacity-50"
                       >
-                        <FolderOpen className="w-3.5 h-3.5" />
-                        <span>Buka</span>
-                      </a>
+                        <RefreshCw className={`w-3 h-3 ${loadingFolders ? 'animate-spin' : ''}`} />
+                        <span>Muat Daftar Folder</span>
+                      </button>
                     )}
                   </div>
+
+                  {tokenInfo.connected && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                      {driveFolders.length > 0 && (
+                        <SearchableDropdown
+                          size="sm"
+                          value={connection?.folderId || ''}
+                          onChange={(val) => void handleSelectDriveFolder(val)}
+                          options={driveFolders.map((f) => ({
+                            value: f.folderId,
+                            label: f.folderName,
+                          }))}
+                          placeholder="Pilih folder tujuan backup..."
+                          searchPlaceholder="Cari folder..."
+                          ariaLabel="Folder tujuan backup Google Drive"
+                        />
+                      )}
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          value={newFolderName}
+                          onChange={(e) => setNewFolderName(e.target.value)}
+                          placeholder="Nama folder baru di Drive..."
+                          maxLength={80}
+                          className="flex-1 px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#0D1E17] text-xs"
+                        />
+                        <button
+                          type="button"
+                          disabled={creatingFolder || newFolderName.trim().length < 2}
+                          onClick={() => void handleCreateCustomDriveFolder()}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-40 shrink-0"
+                        >
+                          <FolderPlus className="w-3.5 h-3.5" />
+                          <span>{creatingFolder ? '...' : 'Buat'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -803,6 +1270,37 @@ export function BackupRestoreView({
                 )}
               </div>
 
+              <div className="pt-3 border-t border-[#EBF0EC] dark:border-[#183025] space-y-3">
+                <div>
+                  <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                    Backup Lokal Menyeluruh (Tanpa Perlu Google Drive)
+                  </div>
+                  <p className="text-[#5B6D62] dark:text-[#96AEA0] mt-0.5 leading-relaxed">
+                    Unduh arsip cadangan lengkap seluruh 20+ modul langsung ke perangkat Anda. File ini dapat diunggah kembali kapan saja di tab <strong>Pulihkan Data</strong>.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={exportingLocalFormat !== null}
+                    onClick={() => void handleExportLocalSnapshot('zip')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#EFF5F1] dark:bg-[#12261D] border border-[#6D9773]/50 text-[#0C3B2E] dark:text-[#86C390] font-semibold hover:bg-[#E2ECE5] dark:hover:bg-[#173226] disabled:opacity-50"
+                  >
+                    <FileArchive className="w-4 h-4" />
+                    <span>{exportingLocalFormat === 'zip' ? 'Menyiapkan .zip...' : 'Unduh Arsip .zip Terenkripsi (AES-256-GCM)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportingLocalFormat !== null}
+                    onClick={() => void handleExportLocalSnapshot('json')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] text-[#0C3B2E] dark:text-[#EAF3ED] font-medium hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] disabled:opacity-50"
+                  >
+                    <FileJson className="w-4 h-4" />
+                    <span>{exportingLocalFormat === 'json' ? 'Menyiapkan .json...' : 'Unduh Snapshot .json (SHA-256)'}</span>
+                  </button>
+                </div>
+              </div>
+
               <div className="pt-3 border-t border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62] dark:text-[#96AEA0] space-y-1.5 leading-relaxed">
                 <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
                   Keamanan &amp; Isolasi Multi-Tenant
@@ -811,7 +1309,7 @@ export function BackupRestoreView({
                   • Menggunakan izin akses minimum (<code className="font-mono text-[11px]">drive.file</code>) sehingga FARMO HUB hanya mengakses folder &amp; file backup miliknya sendiri.
                 </p>
                 <p>
-                  • Seluruh data dienkripsi menggunakan <strong>AES-256-GCM</strong> dengan kunci unik per tenant dan verifikasi checksum <strong>SHA-256</strong> sebelum diunggah sebagai arsip <code className="font-mono text-[11px]">.zip</code>.
+                  • Seluruh data dienkripsi menggunakan <strong>AES-256-GCM</strong> dengan kunci unik per tenant dan verifikasi checksum <strong>SHA-256</strong> sebelum diunggah atau diunduh sebagai arsip <code className="font-mono text-[11px]">.zip</code>.
                 </p>
                 <p>
                   • Token otorisasi Google Drive hanya disimpan sementara di memori sesi browser aktif (tidak pernah disimpan di <code className="font-mono text-[11px]">localStorage</code> maupun database publik).
@@ -1044,122 +1542,250 @@ export function BackupRestoreView({
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <PanelCard
               title="1. Pilih Sumber Backup untuk Dipulihkan"
-              subtitle="Baca dari riwayat terverifikasi atau sinkronisasi langsung dari folder Google Drive"
+              subtitle="Pulihkan dari Google Drive perusahaan atau unggah file snapshot lokal (.zip / .json)"
               action={
-                <button
-                  type="button"
-                  onClick={handleSyncDriveList}
-                  disabled={loadingDriveList || !tokenInfo.connected}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] text-xs font-medium hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loadingDriveList ? 'animate-spin' : ''}`} />
-                  <span>Sinkronkan Daftar Drive</span>
-                </button>
+                restoreSource === 'drive' ? (
+                  <button
+                    type="button"
+                    onClick={handleSyncDriveList}
+                    disabled={loadingDriveList || !tokenInfo.connected}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] text-xs font-medium hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingDriveList ? 'animate-spin' : ''}`} />
+                    <span>Sinkronkan Drive</span>
+                  </button>
+                ) : undefined
               }
             >
-              <div className="space-y-3 text-xs max-h-80 overflow-y-auto farmo-momentum-scroll">
-                {!tokenInfo.connected && (
-                  <div className="p-3 rounded-lg border border-[#BB8A52]/40 bg-[#BB8A52]/10 text-[#8D622E] dark:text-[#E5B880] flex items-center justify-between gap-3">
-                    <span>Hubungkan sesi Google Drive terlebih dahulu untuk membaca &amp; memvalidasi file backup.</span>
-                    <button
-                      type="button"
-                      onClick={handleConnectDrive}
-                      className="px-3 py-1.5 rounded-md bg-[#0C3B2E] text-white font-semibold shrink-0"
-                    >
-                      Reconnect
-                    </button>
-                  </div>
-                )}
+              <div className="space-y-4 text-xs">
+                {/* Source Switcher */}
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#E9EFEA] dark:bg-[#12261D]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRestoreSource('drive');
+                      setInspectResult(null);
+                      setRestoreConfirmPhrase('');
+                    }}
+                    className={`py-2 px-3 rounded-lg font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                      restoreSource === 'drive'
+                        ? 'bg-white dark:bg-[#0D1E17] text-[#0C3B2E] dark:text-[#EAF3ED] shadow-sm'
+                        : 'text-[#5B6D62] dark:text-[#96AEA0]'
+                    }`}
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    <span>Google Drive</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRestoreSource('local');
+                      setInspectResult(null);
+                      setRestoreConfirmPhrase('');
+                    }}
+                    className={`py-2 px-3 rounded-lg font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                      restoreSource === 'local'
+                        ? 'bg-white dark:bg-[#0D1E17] text-[#0C3B2E] dark:text-[#EAF3ED] shadow-sm'
+                        : 'text-[#5B6D62] dark:text-[#96AEA0]'
+                    }`}
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>File Lokal (.zip / .json)</span>
+                  </button>
+                </div>
 
-                {combinedRestoreSources.length === 0 ? (
-                  <p className="py-6 text-center text-[#5B6D62]">
-                    Belum ada versi backup yang tersedia. Jalankan Backup Sekarang terlebih dahulu.
-                  </p>
-                ) : (
-                  combinedRestoreSources.map((src) => {
-                    const selected = selectedDriveFileId === src.driveFileId;
-                    return (
-                      <div
-                        key={src.driveFileId}
-                        className={`p-3 rounded-xl border flex items-center justify-between gap-3 transition-colors ${
-                          selected
-                            ? 'border-[#0C3B2E] bg-[#EFF5F1] dark:border-[#6D9773] dark:bg-[#12261D]'
-                            : 'border-[#E2E8E3] dark:border-[#1B3529]'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED] truncate">
-                            {src.fileName}
-                          </div>
-                          <div className="text-[#5B6D62] dark:text-[#96AEA0] mt-0.5 tabular-nums">
-                            {formatDateTimeId(src.createdAt)} · {formatBytes(src.size)} · {src.source}
-                          </div>
-                        </div>
+                {restoreSource === 'drive' ? (
+                  <div className="space-y-3 max-h-80 overflow-y-auto farmo-momentum-scroll">
+                    {!tokenInfo.connected && (
+                      <div className="p-3 rounded-lg border border-[#BB8A52]/40 bg-[#BB8A52]/10 text-[#8D622E] dark:text-[#E5B880] flex items-center justify-between gap-3">
+                        <span>Hubungkan sesi Google Drive terlebih dahulu untuk membaca &amp; memvalidasi file backup cloud.</span>
                         <button
                           type="button"
-                          disabled={!tokenInfo.connected || inspecting}
-                          onClick={() => handleInspectBackup(src.driveFileId, src.backupId)}
-                          className="px-3 py-1.5 rounded-lg bg-[#0C3B2E] text-white font-semibold shrink-0 disabled:opacity-50"
+                          onClick={handleConnectDrive}
+                          className="px-3 py-1.5 rounded-md bg-[#0C3B2E] text-white font-semibold shrink-0"
                         >
-                          {inspecting && selected ? 'Memvalidasi...' : 'Validasi & Pratinjau'}
+                          Reconnect
                         </button>
                       </div>
-                    );
-                  })
+                    )}
+
+                    {combinedRestoreSources.length === 0 ? (
+                      <p className="py-6 text-center text-[#5B6D62]">
+                        Belum ada versi backup Google Drive. Jalankan Backup Drive atau beralih ke tab File Lokal (.zip / .json).
+                      </p>
+                    ) : (
+                      combinedRestoreSources.map((src) => {
+                        const selected = selectedDriveFileId === src.driveFileId && restoreSource === 'drive';
+                        return (
+                          <div
+                            key={src.driveFileId}
+                            className={`p-3 rounded-xl border flex items-center justify-between gap-3 transition-colors ${
+                              selected
+                                ? 'border-[#0C3B2E] bg-[#EFF5F1] dark:border-[#6D9773] dark:bg-[#12261D]'
+                                : 'border-[#E2E8E3] dark:border-[#1B3529]'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED] truncate">
+                                {src.fileName}
+                              </div>
+                              <div className="text-[#5B6D62] dark:text-[#96AEA0] mt-0.5 tabular-nums">
+                                {formatDateTimeId(src.createdAt)} · {formatBytes(src.size)} · {src.source}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!tokenInfo.connected || inspecting}
+                              onClick={() => handleInspectBackup(src.driveFileId, src.backupId)}
+                              className="px-3 py-1.5 rounded-lg bg-[#0C3B2E] text-white font-semibold shrink-0 disabled:opacity-50"
+                            >
+                              {inspecting && selected ? 'Memvalidasi...' : 'Validasi & Pratinjau'}
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <label
+                      className={`block p-6 rounded-2xl border-2 border-dashed text-center transition-colors ${
+                        inspecting
+                          ? 'border-[#6D9773] bg-[#EFF5F1] dark:bg-[#12261D] opacity-70 cursor-wait'
+                          : 'border-[#6D9773]/60 hover:border-[#0C3B2E] hover:bg-[#F8FAF8] dark:hover:bg-[#11241B] cursor-pointer'
+                      }`}
+                    >
+                      <Upload className="w-7 h-7 text-[#6D9773] mx-auto mb-2" />
+                      <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                        {inspecting
+                          ? 'Memverifikasi enkripsi, tenant & checksum SHA-256...'
+                          : 'Klik untuk Pilih File Backup Lokal (.zip atau .json)'}
+                      </div>
+                      <p className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0] mt-1">
+                        Mendukung arsip .zip terenkripsi AES-256-GCM, snapshot .json lengkap, maupun backup .json lama (maks. 3,5 MB).
+                      </p>
+                      <input
+                        type="file"
+                        accept=".zip,.json,application/zip,application/json"
+                        disabled={inspecting}
+                        onChange={handleLocalFilePicked}
+                        className="hidden"
+                      />
+                    </label>
+
+                    {localFileName && (
+                      <div className="p-3 rounded-xl border border-[#E2E8E3] dark:border-[#1B3529] bg-[#F8FAF8] dark:bg-[#0A1913] flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED] truncate">
+                            {localFileName}
+                          </div>
+                          <div className="text-[11px] text-[#5B6D62] tabular-nums">
+                            {formatBytes(localFileSize)} · Siap divalidasi untuk tenant {tenant.tenantId}
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-semibold text-[#16794B] shrink-0">
+                          {inspectResult?.sourceFormat === 'encrypted_zip'
+                            ? 'ZIP AES-256'
+                            : inspectResult?.sourceFormat === 'snapshot_json'
+                              ? 'JSON SHA-256'
+                              : inspectResult?.sourceFormat === 'legacy_json'
+                                ? 'JSON Legacy'
+                                : 'Terunggah'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             </PanelCard>
 
             <PanelCard
-              title="2. Pratinjau Integritas & Eksekusi Restore"
-              subtitle="Validasi tenant, SHA-256, mode Full/Selective, dan Safety Backup otomatis"
+              title="2. Pratinjau Integritas & Eksekusi Pemulihan"
+              subtitle="Validasi tenant, checksum SHA-256, mode Full/Selective, dan strategi Replace/Merge"
             >
               {!inspectResult ? (
                 <div className="py-10 text-center text-xs text-[#5B6D62] dark:text-[#96AEA0] space-y-2">
                   <ShieldCheck className="w-8 h-8 text-[#6D9773] mx-auto" />
-                  <p>Pilih salah satu arsip backup di sebelah kiri dan klik <strong>Validasi &amp; Pratinjau</strong> untuk memeriksa integritas sebelum pemulihan.</p>
+                  <p>
+                    Pilih arsip backup di sebelah kiri (Google Drive atau File Lokal) untuk memeriksa integritas &amp; rincian modul sebelum pemulihan.
+                  </p>
                 </div>
               ) : (
                 <div className="space-y-4 text-xs">
                   <div className="p-3.5 rounded-xl border border-[#16794B]/30 bg-[#16794B]/10 space-y-1">
                     <div className="font-semibold text-[#16794B] flex items-center gap-1.5">
                       <CheckCircle2 className="w-4 h-4" />
-                      <span>Integritas &amp; Enkripsi Terverifikasi (SHA-256 Cocok)</span>
+                      <span>Integritas &amp; Isolasi Tenant Terverifikasi (SHA-256 Cocok)</span>
                     </div>
                     <div className="text-[#111C17] dark:text-[#EDF3EF] tabular-nums">
                       Tenant: <strong>{inspectResult.manifest.tenantName}</strong> · Skema v{inspectResult.manifest.schemaVersion} · Total {inspectResult.manifest.recordCount} dokumen · {inspectResult.attachmentsCount} referensi lampiran
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setRestoreMode('full')}
-                      className={`p-3 rounded-lg border text-left ${
-                        restoreMode === 'full'
-                          ? 'border-[#0C3B2E] bg-[#EFF5F1] dark:border-[#6D9773] dark:bg-[#12261D]'
-                          : 'border-[#E2E8E3] dark:border-[#1B3529]'
-                      }`}
-                    >
-                      <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">Full Restore</div>
-                      <div className="text-[11px] text-[#5B6D62]">Pulihkan seluruh modul operasional &amp; konfigurasi</div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRestoreMode('selective')}
-                      className={`p-3 rounded-lg border text-left ${
-                        restoreMode === 'selective'
-                          ? 'border-[#0C3B2E] bg-[#EFF5F1] dark:border-[#6D9773] dark:bg-[#12261D]'
-                          : 'border-[#E2E8E3] dark:border-[#1B3529]'
-                      }`}
-                    >
-                      <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">Selective Restore</div>
-                      <div className="text-[11px] text-[#5B6D62]">Pilih modul tertentu dengan pemeriksaan dependensi</div>
-                    </button>
+                  {/* Mode Full vs Selective */}
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">Cakupan Modul</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setRestoreMode('full')}
+                        className={`p-3 rounded-xl border text-left ${
+                          restoreMode === 'full'
+                            ? 'border-[#0C3B2E] bg-[#EFF5F1] dark:border-[#6D9773] dark:bg-[#12261D]'
+                            : 'border-[#E2E8E3] dark:border-[#1B3529]'
+                        }`}
+                      >
+                        <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">Full Restore</div>
+                        <div className="text-[11px] text-[#5B6D62]">Pulihkan seluruh 10 kelompok modul sekaligus</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRestoreMode('selective')}
+                        className={`p-3 rounded-xl border text-left ${
+                          restoreMode === 'selective'
+                            ? 'border-[#0C3B2E] bg-[#EFF5F1] dark:border-[#6D9773] dark:bg-[#12261D]'
+                            : 'border-[#E2E8E3] dark:border-[#1B3529]'
+                        }`}
+                      >
+                        <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">Selective Restore</div>
+                        <div className="text-[11px] text-[#5B6D62]">Pilih modul tertentu dengan cek relasi</div>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Strategy Replace vs Merge */}
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">Strategi Pemulihan</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setRestoreStrategy('replace')}
+                        className={`p-3 rounded-xl border text-left ${
+                          restoreStrategy === 'replace'
+                            ? 'border-[#0C3B2E] bg-[#EFF5F1] dark:border-[#6D9773] dark:bg-[#12261D]'
+                            : 'border-[#E2E8E3] dark:border-[#1B3529]'
+                        }`}
+                      >
+                        <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">Exact-State (Timpa Total)</div>
+                        <div className="text-[11px] text-[#5B6D62]">Samakan persis dengan arsip; hapus data ekstra yang tidak ada di backup</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRestoreStrategy('merge')}
+                        className={`p-3 rounded-xl border text-left ${
+                          restoreStrategy === 'merge'
+                            ? 'border-[#0C3B2E] bg-[#EFF5F1] dark:border-[#6D9773] dark:bg-[#12261D]'
+                            : 'border-[#E2E8E3] dark:border-[#1B3529]'
+                        }`}
+                      >
+                        <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">Gabung (Merge)</div>
+                        <div className="text-[11px] text-[#5B6D62]">Pulihkan/perbarui dokumen arsip tanpa menghapus data baru</div>
+                      </button>
+                    </div>
                   </div>
 
                   {restoreMode === 'selective' && (
-                    <div className="max-h-48 overflow-y-auto border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-3 space-y-2">
+                    <div className="max-h-44 overflow-y-auto border border-[#E2E8E3] dark:border-[#1B3529] rounded-xl p-3 space-y-2">
                       {inspectResult.moduleBreakdown.map((mod) => {
                         const checked = selectedModules.includes(mod.key);
                         return (
@@ -1179,12 +1805,41 @@ export function BackupRestoreView({
                               />
                               <span className="truncate font-medium">{mod.label}</span>
                             </div>
-                            <span className="tabular-nums text-[#5B6D62] shrink-0">
-                              {mod.recordCount} data
+                            <span className="tabular-nums text-[#5B6D62] shrink-0 text-[11px]">
+                              {mod.recordCount} backup
+                              {typeof mod.liveRecordCount === 'number' ? ` / ${mod.liveRecordCount} live` : ''}
                             </span>
                           </label>
                         );
                       })}
+                    </div>
+                  )}
+
+                  {selectiveBlockingConflicts.length > 0 && (
+                    <div className="p-3.5 rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 space-y-2 text-[11px] text-red-800 dark:text-red-200">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-semibold flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4 shrink-0" />
+                          <span>Selective Restore Diblokir — Dependensi Relasi Wajib Belum Dipilih</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const depsToAdd = selectiveBlockingConflicts.map((c) => c.missingDepKey);
+                            setSelectedModules((prev) => Array.from(new Set([...prev, ...depsToAdd])));
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-red-700 text-white font-semibold hover:bg-red-800 shrink-0"
+                        >
+                          Sertakan Modul Wajib
+                        </button>
+                      </div>
+                      <ul className="space-y-1">
+                        {selectiveBlockingConflicts.map((c, idx) => (
+                          <li key={idx}>
+                            • <strong>{c.moduleLabel}</strong> memerlukan <strong>{c.missingDepLabel}</strong>: {c.reason}
+                          </li>
+                        ))}
+                      </ul>
                     </div>
                   )}
 
@@ -1196,67 +1851,238 @@ export function BackupRestoreView({
                     </div>
                   )}
 
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={restoreAutoBackup}
-                      onChange={(e) => setRestoreAutoBackup(e.target.checked)}
-                      className="w-4 h-4 accent-[#0C3B2E]"
-                    />
-                    <span>Buat Safety Backup kondisi saat ini ke Google Drive sebelum menimpa database</span>
-                  </label>
+                  {restoreSource === 'drive' && (
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={restoreAutoBackup}
+                        onChange={(e) => setRestoreAutoBackup(e.target.checked)}
+                        className="w-4 h-4 accent-[#0C3B2E]"
+                      />
+                      <span>Buat Safety Backup kondisi saat ini ke Google Drive sebelum menimpa database</span>
+                    </label>
+                  )}
 
                   <MotionButton
                     type="button"
-                    disabled={restoring || (restoreMode === 'selective' && selectedModules.length === 0)}
-                    onClick={() => setConfirmRestoreOpen(true)}
-                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-lg bg-[#0C3B2E] text-white font-semibold hover:bg-[#145240] disabled:opacity-50"
+                    disabled={
+                      restoring ||
+                      (restoreMode === 'selective' &&
+                        (selectedModules.length === 0 || selectiveBlockingConflicts.length > 0))
+                    }
+                    onClick={() => {
+                      setRestoreConfirmPhrase('');
+                      setConfirmRestoreOpen(true);
+                    }}
+                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[#0C3B2E] text-white font-semibold hover:bg-[#145240] disabled:opacity-50"
                   >
                     <RotateCcw className="w-4 h-4" />
-                    <span>{restoring ? 'Sedang Memulihkan Data...' : 'Jalankan Restore Data'}</span>
+                    <span>
+                      {restoring
+                        ? 'Sedang Memulihkan Data...'
+                        : selectiveBlockingConflicts.length > 0
+                          ? 'Sertakan Modul Dependensi Wajib Terlebih Dahulu'
+                          : 'Tinjau & Jalankan Restore Data'}
+                    </span>
                   </MotionButton>
                 </div>
               )}
             </PanelCard>
           </div>
-
-          {/* Restore Activity Log */}
-          <PanelCard title="Log Aktivitas Restore Data" subtitle="Catatan riwayat pemulihan, safety backup & status rollback">
-            {restoreJobs.length === 0 ? (
-              <p className="text-xs text-[#5B6D62] py-4">Belum ada riwayat pemulihan data pada tenant ini.</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left">
-                  <thead>
-                    <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
-                      <th className="py-2 pr-4">Waktu</th>
-                      <th className="py-2 pr-4">File Sumber</th>
-                      <th className="py-2 pr-4">Mode</th>
-                      <th className="py-2 pr-4 text-right">Dokumen</th>
-                      <th className="py-2 pr-4">Eksekutor</th>
-                      <th className="py-2">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
-                    {restoreJobs.map((job) => (
-                      <tr key={job.id}>
-                        <td className="py-2.5 pr-4 tabular-nums">{formatDateTimeId(job.startedAt)}</td>
-                        <td className="py-2.5 pr-4 font-medium">{job.fileName}</td>
-                        <td className="py-2.5 pr-4 uppercase">{job.mode}</td>
-                        <td className="py-2.5 pr-4 text-right tabular-nums">{job.restoredCount}</td>
-                        <td className="py-2.5 pr-4">{job.actorEmail}</td>
-                        <td className="py-2.5 font-semibold uppercase text-[#0C3B2E] dark:text-[#86C390]">
-                          {job.status}
-                          {job.errorMessage ? ` — ${job.errorMessage}` : ''}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </PanelCard>
         </div>
+      )}
+
+      {/* TAB 4: COMPREHENSIVE DATA RESET */}
+      {subTab === 'reset' && (
+        <ComprehensiveResetPanel
+          tenant={tenant}
+          role={role}
+          activeFolderId={connection?.folderId}
+          onRefreshTenantData={onRefreshTenantData}
+          onResetCompleted={async () => {
+            await loadState();
+            await scanDatabaseHealth();
+          }}
+          onOpenRestoreTab={() => setSubTab('restore')}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* TAB: RIWAYAT RESTORE */}
+      {subTab === 'restore_history' && (
+        <PanelCard
+          title="Riwayat Restore Data (Restore History)"
+          subtitle="Catatan permanen seluruh pemulihan Full Restore & Selective Restore, Safety Backup pra-restore, dan status rollback"
+        >
+          {loading ? (
+            <div className="space-y-2 py-4">
+              {[1, 2, 3].map((i) => (
+                <div key={i} className="h-10 rounded-lg bg-[#EFF3F0] dark:bg-[#13261E] animate-pulse" />
+              ))}
+            </div>
+          ) : restoreJobs.length === 0 ? (
+            <div className="py-10 text-center text-xs text-[#5B6D62] space-y-2">
+              <RotateCcw className="w-7 h-7 mx-auto text-[#6D9773]" />
+              <p>Belum ada riwayat pemulihan data pada tenant ini.</p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead>
+                  <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
+                    <th className="py-2.5 pr-4">Waktu Mulai / Selesai</th>
+                    <th className="py-2.5 pr-4">File Sumber &amp; Backup ID</th>
+                    <th className="py-2.5 pr-4">Mode</th>
+                    <th className="py-2.5 pr-4">Pre-Restore Backup</th>
+                    <th className="py-2.5 pr-4 text-right">Dokumen</th>
+                    <th className="py-2.5 pr-4">Eksekutor</th>
+                    <th className="py-2.5">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
+                  {restoreJobs.map((job) => (
+                    <tr key={job.id}>
+                      <td className="py-3 pr-4 tabular-nums">
+                        <div>{formatDateTimeId(job.startedAt)}</div>
+                        {job.completedAt && (
+                          <div className="text-[11px] text-[#5B6D62]">
+                            Selesai: {formatDateTimeId(job.completedAt)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 pr-4">
+                        <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                          {job.fileName}
+                        </div>
+                        <div className="font-mono text-[11px] text-[#5B6D62]">{job.backupId}</div>
+                      </td>
+                      <td className="py-3 pr-4 uppercase font-medium">{job.mode}</td>
+                      <td className="py-3 pr-4 font-mono text-[11px] text-[#5B6D62]">
+                        {job.preRestoreBackupId || '—'}
+                      </td>
+                      <td className="py-3 pr-4 text-right font-mono tabular-nums font-semibold">
+                        {job.restoredCount.toLocaleString('id-ID')}
+                      </td>
+                      <td className="py-3 pr-4">{job.actorEmail}</td>
+                      <td className="py-3">
+                        <span
+                          className={`font-semibold uppercase ${
+                            job.status === 'completed'
+                              ? 'text-[#16794B]'
+                              : job.status === 'failed' || job.status === 'rolled_back'
+                                ? 'text-red-600'
+                                : 'text-[#BB8A52]'
+                          }`}
+                        >
+                          {job.status}
+                        </span>
+                        {job.errorMessage && (
+                          <div className="text-[11px] text-red-600 mt-0.5 max-w-xs truncate" title={job.errorMessage}>
+                            {job.errorMessage}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </PanelCard>
+      )}
+
+      {/* TAB: RIWAYAT RESET */}
+      {subTab === 'reset_history' && (
+        <PanelCard
+          title="Riwayat Reset Data (Immutable Reset History)"
+          subtitle="Catatan permanen seluruh operasi Reset Modul & Reset Tenant lengkap dengan Safety Backup ID, verifikasi pasca-hapus, dan alasan audit"
+        >
+          {loading ? (
+            <div className="space-y-2 py-4">
+              {[1, 2, 3].map((i) => (
+                <div key={i} className="h-10 rounded-lg bg-[#EFF3F0] dark:bg-[#13261E] animate-pulse" />
+              ))}
+            </div>
+          ) : resetJobs.length === 0 ? (
+            <div className="py-10 text-center text-xs text-[#5B6D62] space-y-2">
+              <Trash2 className="w-7 h-7 mx-auto text-[#BB8A52]" />
+              <p>Belum ada riwayat eksekusi reset data pada tenant ini.</p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead>
+                  <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
+                    <th className="py-2.5 pr-4">Waktu &amp; Operation ID</th>
+                    <th className="py-2.5 pr-4">Jenis / Cakupan</th>
+                    <th className="py-2.5 pr-4">Safety Backup ID</th>
+                    <th className="py-2.5 pr-4 text-right">Dihapus / Sisa / Seed</th>
+                    <th className="py-2.5 pr-4">Eksekutor &amp; Alasan</th>
+                    <th className="py-2.5">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
+                  {resetJobs.map((job) => (
+                    <tr key={job.id}>
+                      <td className="py-3 pr-4">
+                        <div className="tabular-nums">{formatDateTimeId(job.startedAt)}</div>
+                        <div className="font-mono text-[11px] text-[#5B6D62]">{job.operationId}</div>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED] uppercase">
+                          {job.resetType === 'module' ? 'Reset Modul' : 'Reset Tenant'}
+                        </div>
+                        <div className="text-[11px] text-[#5B6D62]">{job.preset}</div>
+                      </td>
+                      <td className="py-3 pr-4 font-mono text-[11px]">
+                        <div className="text-[#0C3B2E] dark:text-[#86C390]">{job.safetyBackupId}</div>
+                        {job.safetyBackupChecksum && (
+                          <div className="text-[#5B6D62]">
+                            SHA-256: {job.safetyBackupChecksum.slice(0, 12)}…
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 pr-4 text-right font-mono tabular-nums">
+                        <span className="text-red-700 dark:text-red-300 font-semibold">
+                          -{job.deletedTotal.toLocaleString('id-ID')}
+                        </span>
+                        {' / '}
+                        <span>{job.verifiedRemainingCount}</span>
+                        {job.reseededCount > 0 && (
+                          <span className="text-[#16794B]"> +{job.reseededCount}</span>
+                        )}
+                      </td>
+                      <td className="py-3 pr-4 max-w-xs">
+                        <div className="font-medium">{job.actorEmail}</div>
+                        <div className="text-[11px] text-[#5B6D62] truncate" title={job.reason}>
+                          {job.reason}
+                        </div>
+                      </td>
+                      <td className="py-3">
+                        <span
+                          className={`font-semibold uppercase ${
+                            job.status === 'completed'
+                              ? 'text-[#16794B]'
+                              : job.status === 'failed'
+                                ? 'text-red-600'
+                                : 'text-[#BB8A52]'
+                          }`}
+                        >
+                          {job.status}
+                        </span>
+                        {job.errorMessage && (
+                          <div className="text-[11px] text-red-600 mt-0.5 max-w-xs truncate" title={job.errorMessage}>
+                            {job.errorMessage}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </PanelCard>
       )}
 
       {/* TAB 4: BACKUP HISTORY & HEALTH DASHBOARD */}
@@ -1334,12 +2160,13 @@ export function BackupRestoreView({
                   <SearchableDropdown
                     size="sm"
                     value={typeFilter}
-                    onChange={(val) => setTypeFilter(val as 'all' | 'manual' | 'scheduled' | 'pre_restore')}
+                    onChange={(val) => setTypeFilter(val as 'all' | 'manual' | 'scheduled' | 'pre_restore' | 'pre_reset')}
                     options={[
                       { value: 'all', label: 'Semua Tipe' },
                       { value: 'manual', label: 'Manual' },
                       { value: 'scheduled', label: 'Otomatis' },
                       { value: 'pre_restore', label: 'Pre-Restore' },
+                      { value: 'pre_reset', label: 'Pre-Reset' },
                     ]}
                     searchPlaceholder="Cari tipe..."
                     ariaLabel="Filter tipe backup"
@@ -1365,7 +2192,11 @@ export function BackupRestoreView({
             }
           >
             {loading ? (
-              <p className="py-6 text-xs text-[#5B6D62]">Memuat riwayat backup...</p>
+              <div className="space-y-2 py-4">
+                {[1, 2, 3].map((i) => (
+                  <div key={i} className="h-10 rounded-lg bg-[#EFF3F0] dark:bg-[#13261E] animate-pulse" />
+                ))}
+              </div>
             ) : filteredHistory.length === 0 ? (
               <div className="py-8 text-center text-xs text-[#5B6D62] space-y-2">
                 <History className="w-7 h-7 mx-auto text-[#6D9773]" />
@@ -1386,78 +2217,93 @@ export function BackupRestoreView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
-                    {filteredHistory.map((item) => (
-                      <tr key={item.id}>
-                        <td className="py-3 pr-4">
-                          <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
-                            {item.fileName}
-                          </div>
-                          <div className="font-mono text-[11px] text-[#5B6D62]">
-                            {item.backupId} · SHA-256: {item.checksumSha256 ? `${item.checksumSha256.slice(0, 12)}…` : '—'}
-                          </div>
-                        </td>
-                        <td className="py-3 pr-4 tabular-nums">{formatDateTimeId(item.completedAt || item.startedAt)}</td>
-                        <td className="py-3 pr-4 uppercase">{item.triggerType}</td>
-                        <td className="py-3 pr-4 text-right tabular-nums">{formatBytes(item.fileSizeBytes)}</td>
-                        <td className="py-3 pr-4 text-right tabular-nums">{item.recordCount}</td>
-                        <td className="py-3 pr-4">
-                          <span
-                            className={`font-semibold uppercase ${
-                              item.status === 'verified'
-                                ? 'text-[#16794B]'
-                                : item.status === 'failed'
-                                  ? 'text-red-600'
-                                  : 'text-[#5B6D62]'
-                            }`}
-                          >
-                            {item.status}
-                          </span>
-                        </td>
-                        <td className="py-3 text-right">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setDetailBackup(item)}
-                              title="Detail Backup"
-                              className="p-1.5 rounded border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+                    {filteredHistory.map((item) => {
+                      const isLastVerifiedBackup =
+                        item.status === 'verified' && healthMetrics.verifiedCount <= 1;
+                      return (
+                        <tr key={item.id}>
+                          <td className="py-3 pr-4">
+                            <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                              {item.fileName}
+                            </div>
+                            <div className="font-mono text-[11px] text-[#5B6D62]">
+                              {item.backupId} · SHA-256:{' '}
+                              {item.checksumSha256 ? `${item.checksumSha256.slice(0, 12)}…` : '—'}
+                            </div>
+                          </td>
+                          <td className="py-3 pr-4 tabular-nums">
+                            {formatDateTimeId(item.completedAt || item.startedAt)}
+                          </td>
+                          <td className="py-3 pr-4 uppercase">{item.triggerType}</td>
+                          <td className="py-3 pr-4 text-right tabular-nums">
+                            {formatBytes(item.fileSizeBytes)}
+                          </td>
+                          <td className="py-3 pr-4 text-right tabular-nums">{item.recordCount}</td>
+                          <td className="py-3 pr-4">
+                            <span
+                              className={`font-semibold uppercase ${
+                                item.status === 'verified'
+                                  ? 'text-[#16794B]'
+                                  : item.status === 'failed'
+                                    ? 'text-red-600'
+                                    : 'text-[#5B6D62]'
+                              }`}
                             >
-                              <Eye className="w-3.5 h-3.5" />
-                            </button>
-                            {item.driveFileId && item.status === 'verified' && (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={!tokenInfo.connected || downloadingId === item.id}
-                                  onClick={() => handleDownloadBackup(item)}
-                                  title="Unduh Arsip .zip"
-                                  className="p-1.5 rounded border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] disabled:opacity-40"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                </button>
-                                <a
-                                  href={item.driveWebViewLink}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  title="Buka di Google Drive"
-                                  className="p-1.5 rounded border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
-                                >
-                                  <ExternalLink className="w-3.5 h-3.5" />
-                                </a>
-                              </>
-                            )}
-                            <button
-                              type="button"
-                              disabled={item.lockedByRestore}
-                              onClick={() => setDeleteTarget(item)}
-                              title={item.lockedByRestore ? 'Terkunci selama proses restore' : 'Hapus Backup'}
-                              className="p-1.5 rounded border border-red-200 dark:border-red-900/50 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                              {item.status}
+                            </span>
+                          </td>
+                          <td className="py-3 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setDetailBackup(item)}
+                                title="Detail Backup"
+                                className="p-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </button>
+                              {item.driveFileId && item.status === 'verified' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={!tokenInfo.connected || downloadingId === item.id}
+                                    onClick={() => handleDownloadBackup(item)}
+                                    title="Unduh Arsip .zip"
+                                    className="p-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21] disabled:opacity-40"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                  </button>
+                                  <a
+                                    href={item.driveWebViewLink}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    title="Buka di Google Drive"
+                                    className="p-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF3F0] dark:hover:bg-[#152B21]"
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  </a>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                disabled={item.lockedByRestore || isLastVerifiedBackup}
+                                onClick={() => setDeleteTarget(item)}
+                                title={
+                                  item.lockedByRestore
+                                    ? 'Terkunci selama proses restore'
+                                    : isLastVerifiedBackup
+                                      ? 'Backup terakhir yang terverifikasi dilindungi dari penghapusan'
+                                      : 'Hapus Backup'
+                                }
+                                className="p-1.5 rounded-lg border border-red-200 dark:border-red-900/50 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1530,14 +2376,39 @@ export function BackupRestoreView({
       <ModalDialog
         open={confirmRestoreOpen}
         title="Konfirmasi Pemulihan Data (Restore)"
-        subtitle={inspectResult?.fileName}
+        subtitle={`${restoreSource === 'local' ? 'File Lokal' : 'Google Drive'} · ${inspectResult?.fileName || ''}`}
         onClose={() => setConfirmRestoreOpen(false)}
       >
         <div className="space-y-4 text-xs">
-          <div className="p-3 rounded-lg bg-[#BB8A52]/10 border border-[#BB8A52]/40 text-[#7D5726] dark:text-[#E5B880]">
-            Pemulihan akan memperbarui/memulihkan dokumen untuk mode <strong>{restoreMode === 'full' ? 'FULL RESTORE' : 'SELECTIVE RESTORE'}</strong> ke tenant <strong>{tenant.name}</strong>.
-            {restoreAutoBackup && ' Safety backup kondisi saat ini akan dibuat otomatis terlebih dahulu.'}
+          <div className="p-3 rounded-lg bg-[#BB8A52]/10 border border-[#BB8A52]/40 text-[#7D5726] dark:text-[#E5B880] space-y-1.5 leading-relaxed">
+            <div>
+              Mode: <strong>{restoreMode === 'full' ? 'FULL RESTORE' : `SELECTIVE RESTORE (${selectedModules.length} modul)`}</strong> · Strategi:{' '}
+              <strong>{restoreStrategy === 'replace' ? 'EXACT-STATE (TIMPA TOTAL)' : 'GABUNG (MERGE)'}</strong> untuk tenant <strong>{tenant.name}</strong>.
+            </div>
+            {restoreStrategy === 'replace' && (
+              <div>
+                Dokumen tambahan di database aktif yang tidak ada di arsip akan dihapus agar database kembali persis sesuai kondisi backup.
+              </div>
+            )}
+            {restoreSource === 'drive' && restoreAutoBackup && (
+              <div>Safety backup kondisi saat ini akan dibuat otomatis ke Google Drive terlebih dahulu.</div>
+            )}
           </div>
+
+          {requiresRestorePhrase && (
+            <div className="space-y-1.5">
+              <label className="block text-[#5B6D62] dark:text-[#96AEA0]">
+                Ketik persis <code className="font-mono font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">{expectedRestorePhrase}</code> untuk mengonfirmasi penimpaan data:
+              </label>
+              <input
+                value={restoreConfirmPhrase}
+                onChange={(e) => setRestoreConfirmPhrase(e.target.value)}
+                placeholder={expectedRestorePhrase}
+                className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+              />
+            </div>
+          )}
+
           <div className="flex justify-end gap-2">
             <button
               type="button"
@@ -1548,8 +2419,12 @@ export function BackupRestoreView({
             </button>
             <MotionButton
               type="button"
+              disabled={
+                restoring ||
+                (requiresRestorePhrase && restoreConfirmPhrase.trim() !== expectedRestorePhrase)
+              }
               onClick={handleExecuteRestore}
-              className="px-4 py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold"
+              className="px-4 py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold disabled:opacity-40"
             >
               Konfirmasi &amp; Pulihkan Data
             </MotionButton>

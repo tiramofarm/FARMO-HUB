@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { createRequire } from 'module';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -20,6 +21,16 @@ interface RawFirebaseConfigFile {
 let cachedConfig: ServerFirebaseConfig | null = null;
 
 function readFirebaseConfigFile(): RawFirebaseConfigFile {
+  try {
+    const req = createRequire(import.meta.url);
+    const loaded = req('./firebase-applet-config.json') as RawFirebaseConfigFile;
+    if (loaded && typeof loaded === 'object' && loaded.projectId) {
+      return loaded;
+    }
+  } catch {
+    // Fall back to explicit filesystem lookup below
+  }
+
   const candidatePaths: string[] = [];
 
   try {

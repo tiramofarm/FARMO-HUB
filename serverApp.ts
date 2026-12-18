@@ -42,6 +42,7 @@ export interface ApiAppOverrides {
   projectId?: string;
   firestoreDatabaseId?: string;
   firestoreBase?: string;
+  serverlessOnly?: boolean;
 }
 
 function getDefaultTokenVerifier(projectId: string): (token: string) => Promise<DecodedIdToken> {
@@ -119,7 +120,10 @@ export function createApiApp(overrides: ApiAppOverrides = {}): Express {
         'Access-Control-Allow-Headers',
         'Authorization, Content-Type, X-Request-Id, X-Idempotency-Key, X-Google-Drive-Token, X-Iot-Secret, X-Webhook-Signature',
       );
-      res.setHeader('Access-Control-Expose-Headers', 'X-Request-Id');
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-Request-Id, X-Farmo-Backup-Id, X-Farmo-Checksum, X-Farmo-Record-Count, X-Farmo-Tenant-Count'
+      );
     }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -129,7 +133,7 @@ export function createApiApp(overrides: ApiAppOverrides = {}): Express {
   });
 
   // Serverless-safe JSON body parser (handles both raw Node streams and pre-parsed serverless bodies)
-  const jsonParser = express.json({ limit: '2mb' });
+  const jsonParser = express.json({ limit: '5mb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body) && req.readableEnded) {
       next();
@@ -259,6 +263,18 @@ export function createApiApp(overrides: ApiAppOverrides = {}): Express {
       });
     }
   }
+
+  // Root /api probe endpoint (confirms serverless entry point is live)
+  app.get('/api', (req: AuthenticatedRequest, res: Response) => {
+    res.json({
+      status: 'ok',
+      service: 'farmo-hub-api',
+      runtime: getRuntimeEnvironmentName(),
+      healthEndpoint: '/api/health',
+      requestId: getRequestId(req),
+      timestamp: new Date().toISOString(),
+    });
+  });
 
   // Health endpoint (non-sensitive operational diagnostics for AI Studio, Vercel Preview, and Vercel Production)
   app.get('/api/health', (req: AuthenticatedRequest, res: Response) => {
@@ -658,6 +674,19 @@ ${prompt.trim()}`;
     });
   });
 
+  // In Vercel serverless mode, never fall through to Express's default HTML 404 page
+  if (overrides.serverlessOnly) {
+    app.use((req: AuthenticatedRequest, res: Response) => {
+      const requestId = getRequestId(req);
+      res.status(404).json({
+        code: 'NOT_FOUND',
+        httpStatus: 404,
+        requestId,
+        error: `Endpoint API tidak ditemukan: ${req.method} ${req.originalUrl}`,
+      });
+    });
+  }
+
   // Global Express JSON error handler (catches malformed JSON, payload-too-large, unexpected throws)
   app.use((err: unknown, req: AuthenticatedRequest, res: Response, _next: NextFunction) => {
     const requestId = getRequestId(req);
@@ -676,7 +705,7 @@ ${prompt.trim()}`;
         code: 'VALIDATION_ERROR',
         httpStatus: 413,
         requestId,
-        error: 'Ukuran data permintaan melebihi batas maksimal 2 MB.',
+        error: 'Ukuran data permintaan melebihi batas maksimal 5 MB.',
       });
       return;
     }

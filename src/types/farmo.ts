@@ -1052,7 +1052,7 @@ export interface BackupHistoryRecord {
   tenantId: string;
   createdBy: string;
   backupId: string;
-  triggerType: 'manual' | 'scheduled' | 'pre_restore';
+  triggerType: 'manual' | 'scheduled' | 'pre_restore' | 'pre_reset';
   status: 'in_progress' | 'verified' | 'failed' | 'deleted';
   fileName: string;
   driveFileId: string;
@@ -1091,6 +1091,77 @@ export interface RestoreJobRecord {
   actorEmail: string;
   startedAt: string;
   completedAt: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ResetJobRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  operationId: string;
+  resetType: 'module' | 'tenant';
+  preset: 'operational' | 'factory_with_defaults' | 'custom';
+  safetyBackupId: string;
+  safetyBackupChecksum: string;
+  status: 'running' | 'completed' | 'failed' | 'rolled_back';
+  deletedTotal: number;
+  reseededCount: number;
+  verifiedRemainingCount: number;
+  selectedModulesJson: string;
+  deletedPerCollectionJson: string;
+  actorEmail: string;
+  reason: string;
+  startedAt: string;
+  completedAt: string;
+  errorMessage: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PlatformBackupRecord {
+  id: string;
+  backupId: string;
+  createdBy: string;
+  actorEmail: string;
+  backupType: 'full_platform' | 'pre_platform_reset';
+  status: 'in_progress' | 'verified' | 'failed';
+  fileName: string;
+  format: 'zip' | 'json';
+  appVersion: string;
+  schemaVersion: string;
+  totalTenants: number;
+  totalCollections: number;
+  totalDocuments: number;
+  fileSizeBytes: number;
+  checksumSha256: string;
+  encrypted: boolean;
+  lockedByRestore: boolean;
+  summaryJson: string;
+  errorMessage: string;
+  startedAt: string;
+  completedAt: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PlatformResetJobRecord {
+  id: string;
+  operationId: string;
+  createdBy: string;
+  actorEmail: string;
+  scope: 'all_tenants_operational' | 'selected_tenants_operational' | 'selected_tenants_factory';
+  safetyBackupId: string;
+  safetyBackupChecksum: string;
+  targetTenantIdsJson: string;
+  status: 'running' | 'completed' | 'failed';
+  deletedTenantsCount: number;
+  deletedDocumentsTotal: number;
+  protectedItemsJson: string;
+  reason: string;
+  startedAt: string;
+  completedAt: string;
+  errorMessage: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

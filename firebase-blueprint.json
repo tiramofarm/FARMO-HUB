@@ -342,9 +342,21 @@
       "schema": { "$ref": "#/entities/TenantBusinessRecord" },
       "description": "Tenant data restore execution logs and rollback references"
     },
+    "/tenants/{tenantId}/reset_jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Immutable tenant data reset execution logs, safety backup references, and post-delete verification"
+    },
     "/platform_backup_telemetry/{tenantId}": {
       "schema": { "$ref": "#/entities/TenantBusinessRecord" },
       "description": "Non-sensitive platform-level backup health telemetry for Founder monitoring"
+    },
+    "/platform_backup_history/{backupId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Full platform backup metadata, SHA-256 checksums, and summary counts (Founder & Platform Admin)"
+    },
+    "/platform_reset_jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/TenantBusinessRecord" },
+      "description": "Immutable Founder-only platform reset execution logs and safety protocol records"
     }
   }
 }

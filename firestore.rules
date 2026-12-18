@@ -386,6 +386,81 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidTenantResetJob(data, tenantId) {
+      return data.keys().hasAll(['tenantId', 'createdBy', 'operationId', 'resetType', 'preset', 'safetyBackupId', 'safetyBackupChecksum', 'status', 'deletedTotal', 'reseededCount', 'verifiedRemainingCount', 'selectedModulesJson', 'deletedPerCollectionJson', 'actorEmail', 'reason', 'startedAt', 'completedAt', 'errorMessage', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'createdBy', 'operationId', 'resetType', 'preset', 'safetyBackupId', 'safetyBackupChecksum', 'status', 'deletedTotal', 'reseededCount', 'verifiedRemainingCount', 'selectedModulesJson', 'deletedPerCollectionJson', 'actorEmail', 'reason', 'startedAt', 'completedAt', 'errorMessage', 'createdAt', 'updatedAt']) &&
+        data.tenantId == tenantId &&
+        isValidId(data.tenantId) &&
+        isValidId(data.createdBy) &&
+        data.operationId is string && data.operationId.size() >= 3 && data.operationId.size() <= 128 &&
+        data.resetType in ['module', 'tenant'] &&
+        data.preset in ['operational', 'factory_with_defaults', 'custom'] &&
+        data.safetyBackupId is string && data.safetyBackupId.size() >= 3 && data.safetyBackupId.size() <= 128 &&
+        data.safetyBackupChecksum is string && data.safetyBackupChecksum.size() <= 128 &&
+        data.status in ['running', 'completed', 'failed', 'rolled_back'] &&
+        data.deletedTotal is number && data.deletedTotal >= 0 &&
+        data.reseededCount is number && data.reseededCount >= 0 &&
+        data.verifiedRemainingCount is number && data.verifiedRemainingCount >= 0 &&
+        data.selectedModulesJson is string && data.selectedModulesJson.size() <= 2000 &&
+        data.deletedPerCollectionJson is string && data.deletedPerCollectionJson.size() <= 8000 &&
+        data.actorEmail is string && data.actorEmail.size() <= 200 &&
+        data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 300 &&
+        data.startedAt is string && data.startedAt.size() <= 60 &&
+        data.completedAt is string && data.completedAt.size() <= 60 &&
+        data.errorMessage is string && data.errorMessage.size() <= 600 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformBackupRecord(data) {
+      return data.keys().hasAll(['backupId', 'createdBy', 'actorEmail', 'backupType', 'status', 'fileName', 'format', 'appVersion', 'schemaVersion', 'totalTenants', 'totalCollections', 'totalDocuments', 'fileSizeBytes', 'checksumSha256', 'encrypted', 'lockedByRestore', 'summaryJson', 'errorMessage', 'startedAt', 'completedAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['backupId', 'createdBy', 'actorEmail', 'backupType', 'status', 'fileName', 'format', 'appVersion', 'schemaVersion', 'totalTenants', 'totalCollections', 'totalDocuments', 'fileSizeBytes', 'checksumSha256', 'encrypted', 'lockedByRestore', 'summaryJson', 'errorMessage', 'startedAt', 'completedAt', 'createdAt', 'updatedAt']) &&
+        isValidId(data.backupId) &&
+        isValidId(data.createdBy) &&
+        data.actorEmail is string && data.actorEmail.size() <= 200 &&
+        data.backupType in ['full_platform', 'pre_platform_reset'] &&
+        data.status in ['in_progress', 'verified', 'failed'] &&
+        data.fileName is string && data.fileName.size() >= 3 && data.fileName.size() <= 200 &&
+        data.format in ['zip', 'json'] &&
+        data.appVersion is string && data.appVersion.size() <= 40 &&
+        data.schemaVersion is string && data.schemaVersion.size() <= 40 &&
+        data.totalTenants is number && data.totalTenants >= 0 &&
+        data.totalCollections is number && data.totalCollections >= 0 &&
+        data.totalDocuments is number && data.totalDocuments >= 0 &&
+        data.fileSizeBytes is number && data.fileSizeBytes >= 0 &&
+        data.checksumSha256 is string && data.checksumSha256.size() <= 128 &&
+        data.encrypted is bool &&
+        data.lockedByRestore is bool &&
+        data.summaryJson is string && data.summaryJson.size() <= 16000 &&
+        data.errorMessage is string && data.errorMessage.size() <= 600 &&
+        data.startedAt is string && data.startedAt.size() <= 60 &&
+        data.completedAt is string && data.completedAt.size() <= 60 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformResetJob(data) {
+      return data.keys().hasAll(['operationId', 'createdBy', 'actorEmail', 'scope', 'safetyBackupId', 'safetyBackupChecksum', 'targetTenantIdsJson', 'status', 'deletedTenantsCount', 'deletedDocumentsTotal', 'protectedItemsJson', 'reason', 'startedAt', 'completedAt', 'errorMessage', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['operationId', 'createdBy', 'actorEmail', 'scope', 'safetyBackupId', 'safetyBackupChecksum', 'targetTenantIdsJson', 'status', 'deletedTenantsCount', 'deletedDocumentsTotal', 'protectedItemsJson', 'reason', 'startedAt', 'completedAt', 'errorMessage', 'createdAt', 'updatedAt']) &&
+        data.operationId is string && data.operationId.size() >= 3 && data.operationId.size() <= 128 &&
+        isValidId(data.createdBy) &&
+        data.actorEmail is string && data.actorEmail.size() <= 200 &&
+        data.scope in ['all_tenants_operational', 'selected_tenants_operational', 'selected_tenants_factory'] &&
+        data.safetyBackupId is string && data.safetyBackupId.size() >= 3 && data.safetyBackupId.size() <= 128 &&
+        data.safetyBackupChecksum is string && data.safetyBackupChecksum.size() <= 128 &&
+        data.targetTenantIdsJson is string && data.targetTenantIdsJson.size() <= 8000 &&
+        data.status in ['running', 'completed', 'failed'] &&
+        data.deletedTenantsCount is number && data.deletedTenantsCount >= 0 &&
+        data.deletedDocumentsTotal is number && data.deletedDocumentsTotal >= 0 &&
+        data.protectedItemsJson is string && data.protectedItemsJson.size() <= 4000 &&
+        data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 300 &&
+        data.startedAt is string && data.startedAt.size() <= 60 &&
+        data.completedAt is string && data.completedAt.size() <= 60 &&
+        data.errorMessage is string && data.errorMessage.size() <= 600 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Connection Probe
     // -------------------------------------------------------------------------
@@ -552,9 +627,9 @@ service cloud.firestore {
       // -----------------------------------------------------------------------
       match /invitations/{invitationId} {
         allow get: if isVerifiedUser() && isValidId(tenantId) && isValidId(invitationId) &&
-          (isTenantAdmin(tenantId) || existing().email == request.auth.token.email);
+          (isTenantAdmin(tenantId) || isFounder() || existing().email == request.auth.token.email);
         allow list: if isVerifiedUser() && isValidId(tenantId) &&
-          (isTenantAdmin(tenantId) || resource.data.email == request.auth.token.email);
+          (isTenantAdmin(tenantId) || isFounder() || resource.data.email == request.auth.token.email);
         allow create: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(invitationId) &&
           isValidTenantRecordBase(incoming(), tenantId) &&
           incoming().createdBy == request.auth.uid &&
@@ -567,18 +642,20 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           (isTenantAdmin(tenantId) || (existing().email == request.auth.token.email && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])));
-        allow delete: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(invitationId);
+        allow delete: if (isTenantAdmin(tenantId) || isFounder()) && isValidId(tenantId) && isValidId(invitationId);
       }
 
       match /investors/{investorId} {
         allow get: if isValidId(tenantId) && isValidId(investorId) && (
           hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) ||
           hasActiveSupportGrant(tenantId) ||
+          isFounder() ||
           (hasTenantRole(tenantId, ['investor']) && get(membershipPath(tenantId, request.auth.uid)).data.investorId == investorId)
         );
         allow list: if isValidId(tenantId) && (
           hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) ||
-          hasActiveSupportGrant(tenantId)
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
         );
         allow create: if hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance']) &&
           isValidId(tenantId) && isValidId(investorId) &&
@@ -593,18 +670,20 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time;
-        allow delete: if hasTenantRole(tenantId, ['tenant_super_admin']) && isValidId(tenantId) && isValidId(investorId);
+        allow delete: if (hasTenantRole(tenantId, ['tenant_super_admin']) || isFounder()) && isValidId(tenantId) && isValidId(investorId);
       }
 
       match /profit_sharing/{cycleId} {
         allow get: if isValidId(tenantId) && isValidId(cycleId) && (
           hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) ||
           hasActiveSupportGrant(tenantId) ||
+          isFounder() ||
           (hasTenantRole(tenantId, ['investor']) && existing().status in ['approved', 'distributed'])
         );
         allow list: if isValidId(tenantId) && (
           hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) ||
           hasActiveSupportGrant(tenantId) ||
+          isFounder() ||
           (hasTenantRole(tenantId, ['investor']) && resource.data.status in ['approved', 'distributed'])
         );
         allow create: if hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance']) &&
@@ -620,13 +699,13 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time;
-        allow delete: if hasTenantRole(tenantId, ['tenant_super_admin']) && isValidId(tenantId) && isValidId(cycleId);
+        allow delete: if (hasTenantRole(tenantId, ['tenant_super_admin']) || isFounder()) && isValidId(tenantId) && isValidId(cycleId);
       }
 
       match /audit_logs/{logId} {
-        allow get: if isValidId(tenantId) && isValidId(logId) && (isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId));
-        allow list: if isValidId(tenantId) && (isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId));
-        allow create: if hasActiveMembership(tenantId) && isValidId(tenantId) && isValidId(logId) &&
+        allow get: if isValidId(tenantId) && isValidId(logId) && (isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId) || isFounder());
+        allow list: if isValidId(tenantId) && (isTenantAdmin(tenantId) || hasActiveSupportGrant(tenantId) || isFounder());
+        allow create: if (hasActiveMembership(tenantId) || isFounder()) && isValidId(tenantId) && isValidId(logId) &&
           isValidTenantAuditLog(incoming(), tenantId) &&
           incoming().actorUid == request.auth.uid &&
           incoming().createdAt == request.time;
@@ -636,11 +715,13 @@ service cloud.firestore {
       match /backup_connections/{connectionId} {
         allow get: if isValidId(tenantId) && isValidId(connectionId) && (
           hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance']) ||
-          hasActiveSupportGrant(tenantId)
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
         );
         allow list: if isValidId(tenantId) && (
           hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance']) ||
-          hasActiveSupportGrant(tenantId)
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
         );
         allow create: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(connectionId) &&
           isValidTenantRecordBase(incoming(), tenantId) &&
@@ -659,11 +740,13 @@ service cloud.firestore {
       match /backup_schedules/{scheduleId} {
         allow get: if isValidId(tenantId) && isValidId(scheduleId) && (
           hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance']) ||
-          hasActiveSupportGrant(tenantId)
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
         );
         allow list: if isValidId(tenantId) && (
           hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance']) ||
-          hasActiveSupportGrant(tenantId)
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
         );
         allow create: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(scheduleId) &&
           isValidTenantRecordBase(incoming(), tenantId) &&
@@ -682,11 +765,13 @@ service cloud.firestore {
       match /backup_history/{backupId} {
         allow get: if isValidId(tenantId) && isValidId(backupId) && (
           hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) ||
-          hasActiveSupportGrant(tenantId)
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
         );
         allow list: if isValidId(tenantId) && (
           hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) ||
-          hasActiveSupportGrant(tenantId)
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
         );
         allow create: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(backupId) &&
           isValidTenantRecordBase(incoming(), tenantId) &&
@@ -706,11 +791,13 @@ service cloud.firestore {
       match /restore_jobs/{jobId} {
         allow get: if isValidId(tenantId) && isValidId(jobId) && (
           isTenantAdmin(tenantId) ||
-          hasActiveSupportGrant(tenantId)
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
         );
         allow list: if isValidId(tenantId) && (
           isTenantAdmin(tenantId) ||
-          hasActiveSupportGrant(tenantId)
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
         );
         allow create: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(jobId) &&
           isValidTenantRecordBase(incoming(), tenantId) &&
@@ -726,29 +813,60 @@ service cloud.firestore {
         allow delete: if false;
       }
 
+      match /reset_jobs/{jobId} {
+        allow get: if isValidId(tenantId) && isValidId(jobId) && (
+          isTenantAdmin(tenantId) ||
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
+        );
+        allow list: if isValidId(tenantId) && (
+          isTenantAdmin(tenantId) ||
+          hasActiveSupportGrant(tenantId) ||
+          isFounder()
+        );
+        allow create: if (hasTenantRole(tenantId, ['tenant_super_admin']) || isFounder()) &&
+          isValidId(tenantId) && isValidId(jobId) &&
+          isValidTenantResetJob(incoming(), tenantId) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if (hasTenantRole(tenantId, ['tenant_super_admin']) || isFounder()) &&
+          isValidId(tenantId) && isValidId(jobId) &&
+          isValidTenantResetJob(incoming(), tenantId) &&
+          incoming().tenantId == existing().tenantId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().operationId == existing().operationId &&
+          incoming().safetyBackupId == existing().safetyBackupId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+
       match /{subCol}/{docId} {
         allow get: if isValidId(tenantId) && isValidId(docId) &&
           subCol in ['master_items', 'transactions', 'journal_entries', 'opex_budgets', 'assets', 'baglog_batches', 'production_records', 'climate_records', 'employees', 'attendance_payroll', 'customers', 'sales', 'suppliers', 'inventory_items', 'inventory_movements', 'purchase_orders', 'simulations', 'tasks', 'approvals', 'notifications', 'documents', 'financial_periods'] &&
           (
             hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'anggota']) ||
-            hasActiveSupportGrant(tenantId)
+            hasActiveSupportGrant(tenantId) ||
+            isFounder()
           );
         allow list: if isValidId(tenantId) &&
           subCol in ['master_items', 'transactions', 'journal_entries', 'opex_budgets', 'assets', 'baglog_batches', 'production_records', 'climate_records', 'employees', 'attendance_payroll', 'customers', 'sales', 'suppliers', 'inventory_items', 'inventory_movements', 'purchase_orders', 'simulations', 'tasks', 'approvals', 'notifications', 'documents', 'financial_periods'] &&
           (
             hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'anggota']) ||
-            hasActiveSupportGrant(tenantId)
+            hasActiveSupportGrant(tenantId) ||
+            isFounder()
           );
         allow create: if isValidId(tenantId) && isValidId(docId) &&
           subCol in ['master_items', 'transactions', 'journal_entries', 'opex_budgets', 'assets', 'baglog_batches', 'production_records', 'climate_records', 'employees', 'attendance_payroll', 'customers', 'sales', 'suppliers', 'inventory_items', 'inventory_movements', 'purchase_orders', 'simulations', 'tasks', 'approvals', 'notifications', 'documents', 'financial_periods'] &&
-          hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'anggota']) &&
+          (hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'anggota']) || (isFounder() && subCol == 'master_items')) &&
           isValidTenantRecordBase(incoming(), tenantId) &&
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
         allow update: if isValidId(tenantId) && isValidId(docId) &&
           subCol in ['master_items', 'transactions', 'journal_entries', 'opex_budgets', 'assets', 'baglog_batches', 'production_records', 'climate_records', 'employees', 'attendance_payroll', 'customers', 'sales', 'suppliers', 'inventory_items', 'inventory_movements', 'purchase_orders', 'simulations', 'tasks', 'approvals', 'notifications', 'documents', 'financial_periods'] &&
-          hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) &&
+          (hasTenantRole(tenantId, ['tenant_super_admin', 'admin', 'finance', 'pengelola']) || (isFounder() && subCol == 'master_items')) &&
           isValidTenantRecordBase(incoming(), tenantId) &&
           incoming().tenantId == existing().tenantId &&
           incoming().createdBy == existing().createdBy &&
@@ -756,7 +874,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time;
         allow delete: if isValidId(tenantId) && isValidId(docId) &&
           subCol in ['master_items', 'transactions', 'journal_entries', 'opex_budgets', 'assets', 'baglog_batches', 'production_records', 'climate_records', 'employees', 'attendance_payroll', 'customers', 'sales', 'suppliers', 'inventory_items', 'inventory_movements', 'purchase_orders', 'simulations', 'tasks', 'approvals', 'notifications', 'documents', 'financial_periods'] &&
-          hasTenantRole(tenantId, ['tenant_super_admin', 'admin']);
+          (hasTenantRole(tenantId, ['tenant_super_admin', 'admin']) || isFounder());
       }
     }
 
@@ -896,6 +1014,43 @@ service cloud.firestore {
       allow create, update: if isVerifiedUser() && isValidId(tenantId) &&
         (isTenantAdmin(tenantId) || isPlatformAdmin()) &&
         isValidPlatformBackupTelemetry(incoming(), tenantId) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /platform_backup_history/{backupId} {
+      allow get: if isPlatformAdmin() && isValidId(backupId);
+      allow list: if isPlatformAdmin();
+      allow create: if isFounder() && isValidId(backupId) &&
+        isValidPlatformBackupRecord(incoming()) &&
+        incoming().backupId == backupId &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isFounder() && isValidId(backupId) &&
+        isValidPlatformBackupRecord(incoming()) &&
+        incoming().backupId == existing().backupId &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isFounder() && isValidId(backupId) &&
+        existing().lockedByRestore != true;
+    }
+
+    match /platform_reset_jobs/{jobId} {
+      allow get: if isPlatformAdmin() && isValidId(jobId);
+      allow list: if isPlatformAdmin();
+      allow create: if isFounder() && isValidId(jobId) &&
+        isValidPlatformResetJob(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isFounder() && isValidId(jobId) &&
+        isValidPlatformResetJob(incoming()) &&
+        incoming().operationId == existing().operationId &&
+        incoming().safetyBackupId == existing().safetyBackupId &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
       allow delete: if false;
     }

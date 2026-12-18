@@ -18,6 +18,8 @@ import {
   FilePlus2,
   FileSpreadsheet,
   GitCompare,
+  HardDrive,
+  History,
   Landmark,
   Layers,
   LayoutDashboard,
@@ -25,13 +27,16 @@ import {
   PieChart,
   Receipt,
   Repeat,
+  RotateCcw,
   Scale,
   Settings,
+  ShieldAlert,
   Sliders,
   Sprout,
   Tag,
   Tags,
   Thermometer,
+  Trash2,
   TrendingUp,
   Truck,
   UserCheck,
@@ -50,7 +55,15 @@ export type MainNavId =
   | 'investors'
   | 'bi'
   | 'ai'
+  | 'data_management'
   | 'settings';
+
+export type DataManagementSubId =
+  | 'backup_restore'
+  | 'reset_data'
+  | 'backup_history'
+  | 'restore_history'
+  | 'reset_history';
 
 export type StatistikSubId =
   | 'ringkasan'
@@ -285,6 +298,20 @@ export const TENANT_NAVIGATION_TREE: MainNavItem[] = [
     label: 'FARMO AI',
     icon: Bot,
     roles: ['tenant_super_admin', 'admin', 'finance', 'pengelola', 'investor', 'anggota'],
+  },
+  {
+    id: 'data_management',
+    label: 'DATA MANAGEMENT',
+    icon: HardDrive,
+    roles: ADMIN_ROLES,
+    defaultSub: 'backup_restore',
+    children: [
+      { id: 'backup_restore', label: 'Backup & Restore', roles: ADMIN_ROLES, icon: FileCheck2 },
+      { id: 'reset_data', label: 'Reset Data', roles: ADMIN_ROLES, icon: ShieldAlert },
+      { id: 'backup_history', label: 'Riwayat Backup', roles: ADMIN_ROLES, icon: History },
+      { id: 'restore_history', label: 'Riwayat Restore', roles: ADMIN_ROLES, icon: RotateCcw },
+      { id: 'reset_history', label: 'Riwayat Reset', roles: ADMIN_ROLES, icon: Trash2 },
+    ],
   },
   {
     id: 'settings',

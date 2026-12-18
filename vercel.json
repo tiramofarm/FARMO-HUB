@@ -13,11 +13,17 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "/api/index"
+      "destination": "/api?__farmo_path=$1"
     },
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api(?:/|$)).*)",
       "destination": "/index.html"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/backup/cron/scheduled",
+      "schedule": "0 * * * *"
     }
   ]
 }

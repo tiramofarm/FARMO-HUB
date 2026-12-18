@@ -65,7 +65,7 @@ const LEGACY_SUPERSEDED_TXTYPE_IDS = new Set([
   'txtype_adjustment',
 ]);
 
-const DEFAULT_TX_TYPES_META: Record<
+export const DEFAULT_TX_TYPES_META: Record<
   string,
   {
     id: string;

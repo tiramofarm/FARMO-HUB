@@ -27,6 +27,9 @@ import type {
   BackupHistoryRecord,
   BackupModuleKey,
   BackupScheduleRecord,
+  PlatformBackupRecord,
+  PlatformResetJobRecord,
+  ResetJobRecord,
   RestoreJobRecord,
   Tenant,
   TenantRole,
@@ -112,33 +115,170 @@ export interface DriveBackupFileItem {
   checksumSha256: string;
 }
 
+export interface DriveFolderItem {
+  folderId: string;
+  folderName: string;
+  folderUrl: string;
+  createdAt: string;
+}
+
 export interface BackupInspectResult {
   valid: boolean;
+  sourceFormat?: 'encrypted_zip' | 'snapshot_json' | 'legacy_json';
   driveFileId: string;
   fileName: string;
   fileSizeBytes: number;
+  totalCollections?: number;
+  totalDocuments?: number;
+  liveTotalDocuments?: number;
   manifest: {
     backupId: string;
     tenantId: string;
     tenantName: string;
+    backupType?: string;
     createdAt: string;
+    createdBy?: string;
     appVersion: string;
     schemaVersion: string;
     triggerType: string;
+    totalCollections?: number;
+    totalDocuments?: number;
     recordCount: number;
     checksumSha256: string;
     encrypted: boolean;
     algorithm: string;
+    status?: string;
   };
   moduleBreakdown: Array<{
     key: BackupModuleKey;
     label: string;
     description: string;
     recordCount: number;
+    liveRecordCount?: number;
     dependencies: BackupModuleKey[];
+    hardDependencies?: BackupModuleKey[];
   }>;
+  hardDependencyRules?: Record<string, Record<string, string>>;
   attachmentsCount: number;
   warnings: string[];
+}
+
+export interface LocalRestoreResult {
+  success: boolean;
+  tenantId: string;
+  sourceFormat: 'encrypted_zip' | 'snapshot_json' | 'legacy_json';
+  backupId: string;
+  fileName: string;
+  mode: 'full' | 'selective';
+  strategy: 'replace' | 'merge';
+  selectedModules: BackupModuleKey[];
+  restoredCount: number;
+  removedCount: number;
+  restoredPerModule: Record<string, number>;
+  removedPerModule: Record<string, number>;
+  warnings: string[];
+  completedAt: string;
+}
+
+export interface ResetPreviewModule {
+  key: BackupModuleKey;
+  label: string;
+  description: string;
+  collections: string[];
+  perCollection: Record<string, number>;
+  recordCount: number;
+  dependencies: BackupModuleKey[];
+  impactWarning?: string;
+}
+
+export interface ResetPreviewResult {
+  tenantId: string;
+  canExecuteReset: boolean;
+  callerRole: string;
+  totalAllRecords: number;
+  totalOperationalRecords: number;
+  collectionCounts: Record<string, number>;
+  modules: ResetPreviewModule[];
+  moduleImpactWarnings?: Record<string, string>;
+  recentSafetyBackups?: Array<{
+    backupId: string;
+    fileName: string;
+    triggerType: string;
+    completedAt: string;
+    recordCount: number;
+    checksumSha256: string;
+    driveWebViewLink: string;
+  }>;
+  operationalCollections: string[];
+  protectedItems: string[];
+  scannedAt: string;
+}
+
+export interface PreResetSafetyBackupResult {
+  verified: boolean;
+  safetyBackupId: string;
+  fileName: string;
+  checksumSha256: string;
+  totalCollections: number;
+  totalDocuments: number;
+  fileSizeBytes: number;
+  driveUploaded: boolean;
+  driveFileId: string;
+  driveWebViewLink: string;
+  downloadBase64: string;
+  completedAt: string;
+}
+
+export interface ResetExecuteResult {
+  success: boolean;
+  operationId: string;
+  tenantId: string;
+  resetType: 'module' | 'tenant';
+  preset: 'operational' | 'factory_with_defaults' | 'custom';
+  safetyBackupId: string;
+  safetyBackupChecksum: string;
+  deletedTotal: number;
+  deletedPerCollection: Record<string, number>;
+  reseededCount: number;
+  verifiedRemainingCount: number;
+  protectedItems: string[];
+  completedAt: string;
+}
+
+export interface PlatformResetPreviewResult {
+  confirmPhraseRequired: string;
+  totalTenants: number;
+  totalOperationalDocuments: number;
+  totalResettableDocuments: number;
+  tenants: Array<{
+    tenantId: string;
+    name: string;
+    status: string;
+    ownerEmail: string;
+    operationalDocuments: number;
+    totalResettableDocuments: number;
+  }>;
+  verifiedPlatformBackups: Array<{
+    backupId: string;
+    fileName: string;
+    completedAt: string;
+    totalDocuments: number;
+    checksumSha256: string;
+  }>;
+  protectedItems: string[];
+  scannedAt: string;
+}
+
+export interface PlatformResetExecuteResult {
+  success: boolean;
+  operationId: string;
+  scope: 'all_tenants_operational' | 'selected_tenants_operational' | 'selected_tenants_factory';
+  safetyBackupId: string;
+  deletedTenantsCount: number;
+  deletedDocumentsTotal: number;
+  perTenantDeleted: Record<string, number>;
+  protectedItems: string[];
+  completedAt: string;
 }
 
 export function formatBytes(bytes: number): string {
@@ -216,13 +356,15 @@ export async function loadTenantBackupState(tenantId: string): Promise<{
   schedule: BackupScheduleRecord | null;
   history: BackupHistoryRecord[];
   restoreJobs: RestoreJobRecord[];
+  resetJobs: ResetJobRecord[];
 }> {
   try {
-    const [connSnap, schedSnap, histSnap, restSnap] = await Promise.all([
+    const [connSnap, schedSnap, histSnap, restSnap, resetSnap] = await Promise.all([
       getDoc(doc(db, 'tenants', tenantId, 'backup_connections', 'google_drive')),
       getDoc(doc(db, 'tenants', tenantId, 'backup_schedules', 'default')),
       getDocs(query(collection(db, 'tenants', tenantId, 'backup_history'), limit(100))),
       getDocs(query(collection(db, 'tenants', tenantId, 'restore_jobs'), limit(50))),
+      getDocs(query(collection(db, 'tenants', tenantId, 'reset_jobs'), limit(50))).catch(() => null),
     ]);
 
     const history = histSnap.docs
@@ -233,6 +375,12 @@ export async function loadTenantBackupState(tenantId: string): Promise<{
       .map((d) => ({ id: d.id, ...(d.data() as Omit<RestoreJobRecord, 'id'>) }))
       .sort((a, b) => (b.startedAt || '').localeCompare(a.startedAt || ''));
 
+    const resetJobs = resetSnap
+      ? resetSnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<ResetJobRecord, 'id'>) }))
+          .sort((a, b) => (b.startedAt || '').localeCompare(a.startedAt || ''))
+      : [];
+
     return {
       connection: connSnap.exists()
         ? ({ id: connSnap.id, ...(connSnap.data() as Omit<BackupConnectionRecord, 'id'>) })
@@ -242,6 +390,7 @@ export async function loadTenantBackupState(tenantId: string): Promise<{
         : null,
       history,
       restoreJobs,
+      resetJobs,
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, `tenants/${tenantId}/backup_state`);
@@ -429,6 +578,7 @@ export async function runTenantBackupToDrive(params: {
   triggerType: 'manual' | 'scheduled';
   schedule: BackupScheduleRecord | null;
   currentHistory: BackupHistoryRecord[];
+  folderId?: string;
   onStage?: (stageLabel: string, pct: number) => void;
 }): Promise<BackupHistoryRecord> {
   const tokenInfo = getDriveTokenInfo();
@@ -471,6 +621,7 @@ export async function runTenantBackupToDrive(params: {
     }>('/run', 'POST', {
       tenantId: params.tenant.tenantId,
       triggerType: params.triggerType,
+      folderId: params.folderId,
       retention,
       lockedDriveFileIds,
     });
@@ -630,9 +781,11 @@ export async function executeTenantRestore(params: {
   backupId: string;
   fileName: string;
   mode: 'full' | 'selective';
+  strategy?: 'replace' | 'merge';
   selectedModules: BackupModuleKey[];
   autoBackupBeforeRestore: boolean;
 }) {
+  const effectiveStrategy = params.strategy || 'replace';
   const jobId = `rst_${Date.now().toString(36)}`;
   const startedAt = new Date().toISOString();
 
@@ -666,7 +819,10 @@ export async function executeTenantRestore(params: {
     const res = await callBackupApi<{
       success: boolean;
       restoredCount: number;
+      removedCount?: number;
       restoredPerModule: Record<string, number>;
+      removedPerModule?: Record<string, number>;
+      strategy?: 'replace' | 'merge';
       preRestoreBackup?: {
         backupId: string;
         fileName: string;
@@ -687,6 +843,7 @@ export async function executeTenantRestore(params: {
       tenantId: params.tenant.tenantId,
       driveFileId: params.driveFileId,
       mode: params.mode,
+      strategy: effectiveStrategy,
       selectedModules: params.selectedModules,
       autoBackupBeforeRestore: params.autoBackupBeforeRestore,
     });
@@ -778,20 +935,78 @@ export async function downloadDriveBackupZip(
   URL.revokeObjectURL(url);
 }
 
+export async function listDriveBackupFolders(tenantId: string): Promise<DriveFolderItem[]> {
+  const res = await callBackupApi<{ folders: DriveFolderItem[] }>('/drive/folders', 'POST', {
+    tenantId,
+    action: 'list',
+  });
+  return res.folders;
+}
+
+export async function createDriveBackupFolder(
+  tenantId: string,
+  folderName: string
+): Promise<{ created: DriveFolderItem; folders: DriveFolderItem[] }> {
+  return callBackupApi<{ created: DriveFolderItem; folders: DriveFolderItem[] }>('/drive/folders', 'POST', {
+    tenantId,
+    action: 'create',
+    folderName,
+  });
+}
+
+export async function selectTenantDriveBackupFolder(params: {
+  tenant: Tenant;
+  uid: string;
+  userEmail: string;
+  role: TenantRole;
+  folder: DriveFolderItem;
+}) {
+  const docRef = doc(db, 'tenants', params.tenant.tenantId, 'backup_connections', 'google_drive');
+  await updateDoc(docRef, {
+    folderId: params.folder.folderId,
+    folderName: params.folder.folderName,
+    folderUrl: params.folder.folderUrl,
+    lastSyncedAt: new Date().toISOString(),
+    updatedAt: serverTimestamp(),
+  });
+  await logTenantAudit({
+    tenantId: params.tenant.tenantId,
+    actorUid: params.uid,
+    actorEmail: params.userEmail,
+    role: params.role,
+    module: 'Google Drive Backup',
+    action: 'SELECT_DRIVE_FOLDER',
+    beforeValue: '-',
+    afterValue: `${params.folder.folderName} (${params.folder.folderId})`,
+    reason: 'Pemilihan folder tujuan backup Google Drive perusahaan',
+  });
+}
+
 export async function deleteDriveBackupSafely(params: {
   tenant: Tenant;
   uid: string;
   userEmail: string;
   role: TenantRole;
   backup: BackupHistoryRecord;
+  verifiedBackupCount?: number;
 }) {
   if (params.backup.lockedByRestore) {
     throw new Error('Backup sedang terkunci oleh proses restore aktif.');
+  }
+  if (
+    params.backup.status === 'verified' &&
+    typeof params.verifiedBackupCount === 'number' &&
+    params.verifiedBackupCount <= 1
+  ) {
+    throw new Error(
+      'Backup terakhir yang terverifikasi tidak dapat dihapus demi keamanan pemulihan data. Buat backup baru terlebih dahulu.'
+    );
   }
   if (params.backup.driveFileId) {
     await callBackupApi('/drive/file', 'DELETE', {
       tenantId: params.tenant.tenantId,
       driveFileId: params.backup.driveFileId,
+      backupId: params.backup.id,
       lockedByRestore: params.backup.lockedByRestore,
     });
   }
@@ -808,3 +1023,211 @@ export async function deleteDriveBackupSafely(params: {
     reason: 'Penghapusan file backup secara manual oleh admin tenant',
   });
 }
+
+// -----------------------------------------------------------------------------
+// Local Snapshot Export, Local File Restore & Comprehensive Reset (No Drive OAuth required)
+// -----------------------------------------------------------------------------
+
+const MAX_LOCAL_UPLOAD_BYTES = Math.floor(3.5 * 1024 * 1024);
+
+export async function downloadLocalTenantSnapshot(
+  tenantId: string,
+  format: 'zip' | 'json' = 'zip'
+): Promise<{ fileName: string; sizeBytes: number }> {
+  const blob = await apiRequest<Blob>('/api/backup/snapshot-export', {
+    method: 'POST',
+    body: { tenantId, format },
+    expectBlob: true,
+    fallbackErrorMessage: 'Gagal membuat arsip cadangan lokal menyeluruh.',
+  });
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '').replace('T', '_');
+  const ext = format === 'json' ? 'json' : 'zip';
+  const fileName = `FARMOHUB_SNAPSHOT_${tenantId.toUpperCase()}_${stamp}.${ext}`;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  URL.revokeObjectURL(url);
+  return { fileName, sizeBytes: blob.size };
+}
+
+export function readBackupFileAsBase64(file: File): Promise<string> {
+  if (!file || file.size <= 0) {
+    return Promise.reject(new Error('File backup kosong atau tidak valid.'));
+  }
+  if (file.size > MAX_LOCAL_UPLOAD_BYTES) {
+    return Promise.reject(
+      new Error('Ukuran file backup melebihi batas unggah langsung 3,5 MB. Gunakan Google Drive Restore untuk arsip berukuran besar.')
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx === -1) {
+        reject(new Error('Gagal membaca isi file backup.'));
+        return;
+      }
+      resolve(dataUrl.slice(commaIdx + 1));
+    };
+    reader.onerror = () => reject(new Error('Gagal membaca file dari perangkat Anda.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function inspectLocalBackupFile(
+  tenantId: string,
+  fileName: string,
+  fileBase64: string
+): Promise<BackupInspectResult> {
+  return apiRequest<BackupInspectResult>('/api/backup/local/inspect', {
+    method: 'POST',
+    body: { tenantId, fileName, fileBase64 },
+    fallbackErrorMessage: 'Validasi file backup lokal gagal.',
+  });
+}
+
+export async function executeLocalTenantRestore(params: {
+  tenantId: string;
+  fileName: string;
+  fileBase64: string;
+  mode: 'full' | 'selective';
+  strategy: 'replace' | 'merge';
+  selectedModules: BackupModuleKey[];
+  confirmPhrase: string;
+}): Promise<LocalRestoreResult> {
+  return apiRequest<LocalRestoreResult>('/api/backup/local/restore', {
+    method: 'POST',
+    body: params,
+    fallbackErrorMessage: 'Pemulihan data dari file lokal gagal.',
+  });
+}
+
+export async function fetchResetPreview(tenantId: string): Promise<ResetPreviewResult> {
+  return apiRequest<ResetPreviewResult>('/api/backup/reset/preview', {
+    method: 'POST',
+    body: { tenantId },
+    fallbackErrorMessage: 'Gagal memindai inventaris data tenant untuk pratinjau reset.',
+  });
+}
+
+export async function createPreResetSafetyBackup(
+  tenantId: string,
+  folderId?: string
+): Promise<PreResetSafetyBackupResult> {
+  const driveToken = getDriveAccessToken();
+  const headers: Record<string, string> = {};
+  if (driveToken) {
+    headers['X-Google-Drive-Token'] = driveToken;
+  }
+  return apiRequest<PreResetSafetyBackupResult>('/api/backup/reset/safety-backup', {
+    method: 'POST',
+    headers,
+    body: { tenantId, folderId },
+    fallbackErrorMessage: 'Backup pengaman pra-reset gagal dibuat. Proses reset dibatalkan.',
+  });
+}
+
+export function triggerDownloadFromBase64(base64: string, fileName: string, mimeType = 'application/zip') {
+  if (!base64) return;
+  const binStr = atob(base64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i += 1) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export async function executeComprehensiveTenantReset(params: {
+  tenantId: string;
+  preset: 'operational' | 'factory_with_defaults' | 'custom';
+  selectedModules: BackupModuleKey[];
+  restoreDefaultMasterData: boolean;
+  safetyBackupId: string;
+  confirmPhrase: string;
+  reason: string;
+}): Promise<ResetExecuteResult> {
+  return apiRequest<ResetExecuteResult>('/api/backup/reset/execute', {
+    method: 'POST',
+    body: params,
+    fallbackErrorMessage: 'Reset data menyeluruh gagal dijalankan.',
+  });
+}
+
+// -----------------------------------------------------------------------------
+// Founder-Only Full Platform Backup & Platform Reset
+// -----------------------------------------------------------------------------
+
+export async function exportFullPlatformBackup(
+  format: 'zip' | 'json' = 'zip',
+  backupType: 'full_platform' | 'pre_platform_reset' = 'full_platform'
+): Promise<{ fileName: string; sizeBytes: number }> {
+  const blob = await apiRequest<Blob>('/api/backup/platform/export', {
+    method: 'POST',
+    body: { format, backupType },
+    expectBlob: true,
+    fallbackErrorMessage: 'Gagal membuat Full Platform Backup.',
+  });
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '').replace('T', '_');
+  const fileName = `FARMOHUB_FULL_PLATFORM_${stamp}.${format}`;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  URL.revokeObjectURL(url);
+  return { fileName, sizeBytes: blob.size };
+}
+
+export async function fetchPlatformResetPreview(): Promise<PlatformResetPreviewResult> {
+  return apiRequest<PlatformResetPreviewResult>('/api/backup/platform/reset/preview', {
+    method: 'POST',
+    body: {},
+    fallbackErrorMessage: 'Gagal memuat pratinjau Reset Platform.',
+  });
+}
+
+export async function executePlatformReset(params: {
+  scope: 'all_tenants_operational' | 'selected_tenants_operational' | 'selected_tenants_factory';
+  targetTenantIds: string[];
+  safetyBackupId: string;
+  confirmPhrase: string;
+  reason: string;
+  restoreDefaultMasterData: boolean;
+}): Promise<PlatformResetExecuteResult> {
+  return apiRequest<PlatformResetExecuteResult>('/api/backup/platform/reset/execute', {
+    method: 'POST',
+    body: params,
+    fallbackErrorMessage: 'Eksekusi Reset Platform gagal.',
+  });
+}
+
+export async function loadPlatformRecoveryHistory(): Promise<{
+  platformBackups: PlatformBackupRecord[];
+  platformResetJobs: PlatformResetJobRecord[];
+}> {
+  const [bkpSnap, rstSnap] = await Promise.all([
+    getDocs(query(collection(db, 'platform_backup_history'), limit(50))).catch(() => null),
+    getDocs(query(collection(db, 'platform_reset_jobs'), limit(50))).catch(() => null),
+  ]);
+  const platformBackups = bkpSnap
+    ? bkpSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformBackupRecord, 'id'>) }))
+        .sort((a, b) => (b.startedAt || '').localeCompare(a.startedAt || ''))
+    : [];
+  const platformResetJobs = rstSnap
+    ? rstSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformResetJobRecord, 'id'>) }))
+        .sort((a, b) => (b.startedAt || '').localeCompare(a.startedAt || ''))
+    : [];
+  return { platformBackups, platformResetJobs };
+}
+

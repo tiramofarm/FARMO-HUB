@@ -65,6 +65,7 @@ import {
   TenantStatusConfirmModal,
   type RowActionItem,
 } from './governance/GovernanceModals';
+import { PlatformDataRecoveryPanel } from './founder/PlatformDataRecoveryPanel';
 
 interface FounderControlCenterProps {
   user: User;
@@ -1065,6 +1066,12 @@ export function FounderControlCenter({
                     </div>
                   )}
                 </PanelCard>
+
+                <PlatformDataRecoveryPanel
+                  isFounder={isFounder}
+                  onNotify={onNotify}
+                  onRefreshPlatform={loadAllPlatformData}
+                />
               </div>
             )}
 

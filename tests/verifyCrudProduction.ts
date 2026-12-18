@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { createApiApp } from '../serverApp.js';
+import { normalizeVercelApiUrl } from '../api/index.js';
 import { getServerFirebaseConfig } from '../serverConfig.js';
 import {
   assertValidWriteOperation,
@@ -202,6 +203,20 @@ async function main() {
     role: 'tenant_super_admin',
     status: 'active',
   });
+  mockFs.seed('tenant_memberships/tenant_alpha_uid_subadmin_a', {
+    tenantId: 'tenant_alpha',
+    uid: 'uid_subadmin_a',
+    email: 'subadmin@alpha.test',
+    role: 'admin',
+    status: 'active',
+  });
+  mockFs.seed('tenant_memberships/tenant_beta_uid_admin_b', {
+    tenantId: 'tenant_beta',
+    uid: 'uid_admin_b',
+    email: 'admin@beta.test',
+    role: 'tenant_super_admin',
+    status: 'active',
+  });
   mockFs.seed('tenant_memberships/tenant_alpha_uid_anggota_a', {
     tenantId: 'tenant_alpha',
     uid: 'uid_anggota_a',
@@ -230,6 +245,14 @@ async function main() {
     active: false,
     deleted: false,
   });
+  mockFs.seed('platform_users/uid_founder', {
+    uid: 'uid_founder',
+    email: 'tiramofarm@gmail.com',
+    displayName: 'Primary Founder',
+    platformRole: 'founder',
+    active: true,
+    deleted: false,
+  });
 
   // Intercept ONLY Firestore REST API calls; allow local HTTP test server calls
   const realFetch = globalThis.fetch.bind(globalThis);
@@ -242,7 +265,10 @@ async function main() {
   }) as typeof fetch;
 
   const tokenDirectory: Record<string, DecodedIdToken> = {
+    tok_founder: { uid: 'uid_founder', email: 'tiramofarm@gmail.com', email_verified: true } as DecodedIdToken,
     tok_admin_a: { uid: 'uid_admin_a', email: 'admin@alpha.test', email_verified: true } as DecodedIdToken,
+    tok_subadmin_a: { uid: 'uid_subadmin_a', email: 'subadmin@alpha.test', email_verified: true } as DecodedIdToken,
+    tok_admin_b: { uid: 'uid_admin_b', email: 'admin@beta.test', email_verified: true } as DecodedIdToken,
     tok_anggota_a: { uid: 'uid_anggota_a', email: 'anggota@alpha.test', email_verified: true } as DecodedIdToken,
     tok_investor_a: { uid: 'uid_investor_a', email: 'investor@alpha.test', email_verified: true } as DecodedIdToken,
     tok_deactivated: { uid: 'uid_deactivated', email: 'revoked@alpha.test', email_verified: true } as DecodedIdToken,
@@ -290,16 +316,20 @@ async function main() {
   };
 
   try {
-    // 1. Vercel configuration & Firebase config checks
-    await runTest('1. Vercel deployment configuration & Firebase config resolution', () => {
+    // 1. Vercel configuration, URL normalization & Firebase config checks
+    await runTest('1. Vercel deployment configuration, URL rewrite normalization & Firebase config', async () => {
       const vercelRaw = fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf-8');
       const vercelCfg = JSON.parse(vercelRaw) as {
         rewrites?: Array<{ source: string; destination: string }>;
         functions?: Record<string, { includeFiles?: string }>;
       };
       assert.ok(
-        vercelCfg.rewrites?.some((r) => r.source === '/api/(.*)' && r.destination === '/api/index'),
-        'vercel.json must rewrite /api/(.*) to /api/index',
+        vercelCfg.rewrites?.some((r) => r.source === '/api/(.*)' && r.destination === '/api?__farmo_path=$1'),
+        'vercel.json must rewrite /api/(.*) to /api?__farmo_path=$1',
+      );
+      assert.ok(
+        vercelCfg.rewrites?.some((r) => r.source.includes('(?!api') && r.destination === '/index.html'),
+        'vercel.json must exclude /api from SPA fallback',
       );
       assert.equal(
         vercelCfg.functions?.['api/index.ts']?.includeFiles,
@@ -308,6 +338,79 @@ async function main() {
       );
       assert.ok(fbCfg.projectId.length > 0, 'projectId must be resolved');
       assert.ok(fbCfg.firestoreDatabaseId.length > 0, 'firestoreDatabaseId must be resolved');
+
+      // Unit-test Vercel serverless URL normalization across all rewrite variants
+      assert.equal(
+        normalizeVercelApiUrl('/api?__farmo_path=accounting/transactions/commit'),
+        '/api/accounting/transactions/commit',
+      );
+      assert.equal(
+        normalizeVercelApiUrl('/api?__farmo_path=accounting%2Ftransactions%2Fcommit&dryRun=1'),
+        '/api/accounting/transactions/commit?dryRun=1',
+      );
+      assert.equal(
+        normalizeVercelApiUrl('/api/accounting/transactions/commit?__farmo_path=accounting/transactions/commit&x=2'),
+        '/api/accounting/transactions/commit?x=2',
+      );
+      assert.equal(
+        normalizeVercelApiUrl('/accounting/transactions/commit'),
+        '/api/accounting/transactions/commit',
+      );
+      assert.equal(
+        normalizeVercelApiUrl('/api/index/crud/delete'),
+        '/api/crud/delete',
+      );
+      assert.equal(
+        normalizeVercelApiUrl('/api/index', { 'x-vercel-original-url': '/api/accounting/transactions/commit' }),
+        '/api/accounting/transactions/commit',
+      );
+
+      // End-to-end HTTP test simulating Vercel's rewritten request into api/index.ts handler
+      const serverlessApp = createApiApp({
+        serverlessOnly: true,
+        verifyIdToken: async (token: string) => {
+          const user = tokenDirectory[token];
+          if (!user) throw new Error('Invalid token');
+          return user;
+        },
+      });
+      const serverlessHttp = http.createServer((req, res) => {
+        req.url = normalizeVercelApiUrl(req.url, req.headers);
+        serverlessApp(req as Parameters<typeof serverlessApp>[0], res as Parameters<typeof serverlessApp>[1]);
+      });
+      await new Promise<void>((resolve) => serverlessHttp.listen(0, '127.0.0.1', resolve));
+      const svPort = (serverlessHttp.address() as AddressInfo).port;
+      try {
+        const svHealth = await realFetch(`http://127.0.0.1:${svPort}/api?__farmo_path=health`);
+        assert.equal(svHealth.status, 200);
+        const svHealthJson = (await svHealth.json()) as { status?: string };
+        assert.equal(svHealthJson.status, 'ok');
+
+        // Rewritten POST /api/accounting/transactions/commit must reach accounting router (401 without token, NEVER 404)
+        const svCommitNoAuth = await realFetch(
+          `http://127.0.0.1:${svPort}/api?__farmo_path=accounting/transactions/commit`,
+          { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+        );
+        assert.equal(svCommitNoAuth.status, 401);
+        const svCommitNoAuthJson = (await svCommitNoAuth.json()) as { code?: string };
+        assert.equal(svCommitNoAuthJson.code, 'AUTH_MISSING');
+
+        // Stripped-prefix POST /accounting/transactions/commit must also reach accounting router
+        const svCommitStripped = await realFetch(
+          `http://127.0.0.1:${svPort}/accounting/transactions/commit`,
+          { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+        );
+        assert.equal(svCommitStripped.status, 401);
+
+        // Unknown route in serverless mode must return JSON 404, never HTML
+        const svUnknown = await realFetch(`http://127.0.0.1:${svPort}/api?__farmo_path=nonexistent/route`);
+        assert.equal(svUnknown.status, 404);
+        assert.ok((svUnknown.headers.get('content-type') || '').includes('application/json'));
+        const svUnknownJson = (await svUnknown.json()) as { code?: string };
+        assert.equal(svUnknownJson.code, 'NOT_FOUND');
+      } finally {
+        await new Promise<void>((resolve) => serverlessHttp.close(() => resolve()));
+      }
     });
 
     // 2. Health, JSON 404, CORS
@@ -648,6 +751,511 @@ async function main() {
       );
       assert.equal(dbDownErr.httpStatus, 503);
       assert.equal(dbDownErr.errorCode, 'DATABASE_UNAVAILABLE');
+    });
+
+    // 11. Local Snapshot Export (.zip & .json), Inspect Validation & Local Restore (Merge + Exact-State Replace)
+    let savedAlphaZipBase64 = '';
+    await runTest('11. Local snapshot export (.zip & .json), cross-tenant rejection, and local restore (merge & exact-state replace)', async () => {
+      // Seed realistic records across tenant_alpha and an isolated record in tenant_beta
+      mockFs.seed('tenants/tenant_alpha/master_items/seed_sentinel', {
+        tenantId: 'tenant_alpha',
+        type: 'system',
+        name: 'System Seed Sentinel',
+        active: true,
+      });
+      mockFs.seed('tenants/tenant_alpha/master_items/tenant_branding', {
+        tenantId: 'tenant_alpha',
+        type: 'branding',
+        name: 'Alpha Branding',
+        active: true,
+      });
+      mockFs.seed('tenants/tenant_alpha/customers/cust_orig_1', {
+        tenantId: 'tenant_alpha',
+        name: 'Toko Jamur Asli',
+        active: true,
+      });
+      mockFs.seed('tenants/tenant_alpha/transactions/tx_orig_1', {
+        tenantId: 'tenant_alpha',
+        description: 'Penjualan Panen Pagi',
+        amount: 250000,
+      });
+      mockFs.seed('tenants/tenant_beta/transactions/tx_beta_safe', {
+        tenantId: 'tenant_beta',
+        description: 'Data Tenant Beta Harus Aman',
+        amount: 999000,
+      });
+
+      // Export encrypted .zip snapshot
+      const zipResp = await realFetch(`${baseUrl}/api/backup/snapshot-export`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer tok_admin_a',
+        },
+        body: JSON.stringify({ tenantId: 'tenant_alpha', format: 'zip' }),
+      });
+      assert.equal(zipResp.status, 200);
+      assert.ok((zipResp.headers.get('content-type') || '').includes('application/zip'));
+      const zipBuf = Buffer.from(await zipResp.arrayBuffer());
+      assert.ok(zipBuf.length > 100);
+      assert.equal(zipBuf[0], 0x50);
+      assert.equal(zipBuf[1], 0x4b);
+      savedAlphaZipBase64 = zipBuf.toString('base64');
+
+      // Export .json snapshot and verify checksum tamper detection
+      const jsonResp = await apiCall('/api/backup/snapshot-export', {
+        token: 'tok_admin_a',
+        body: { tenantId: 'tenant_alpha', format: 'json' },
+      });
+      assert.equal(jsonResp.status, 200);
+      assert.ok(jsonResp.json.manifest);
+      assert.ok(jsonResp.json.snapshot);
+
+      // Tamper JSON snapshot and verify /local/inspect rejects checksum mismatch
+      const tamperedObj = JSON.parse(jsonResp.text) as { manifest: Record<string, unknown>; snapshot: Record<string, unknown> };
+      (tamperedObj.snapshot.tenantProfile as Record<string, unknown>).name = 'HACKED';
+      const tamperedInspect = await apiCall('/api/backup/local/inspect', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          fileName: 'tampered.json',
+          fileBase64: Buffer.from(JSON.stringify(tamperedObj), 'utf8').toString('base64'),
+        },
+      });
+      assert.equal(tamperedInspect.status, 400);
+
+      // Cross-tenant isolation: tenant_beta admin CANNOT inspect tenant_alpha's zip backup
+      const crossInspect = await apiCall('/api/backup/local/inspect', {
+        token: 'tok_admin_b',
+        body: {
+          tenantId: 'tenant_beta',
+          fileName: 'alpha.zip',
+          fileBase64: savedAlphaZipBase64,
+        },
+      });
+      assert.equal(crossInspect.status, 400);
+
+      // Valid inspect on tenant_alpha succeeds
+      const okInspect = await apiCall('/api/backup/local/inspect', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          fileName: 'alpha.zip',
+          fileBase64: savedAlphaZipBase64,
+        },
+      });
+      assert.equal(okInspect.status, 200);
+      assert.equal(okInspect.json.valid, true);
+      assert.equal(okInspect.json.sourceFormat, 'encrypted_zip');
+
+      // Mutate live DB after snapshot: delete tx_orig_1 & add tx_extra_after_backup
+      mockFs.docs.delete('tenants/tenant_alpha/transactions/tx_orig_1');
+      mockFs.seed('tenants/tenant_alpha/transactions/tx_extra_after_backup', {
+        tenantId: 'tenant_alpha',
+        description: 'Transaksi Ekstra Setelah Backup',
+        amount: 10000,
+      });
+
+      // Local restore with MERGE restores tx_orig_1 AND keeps tx_extra_after_backup
+      const mergeRestore = await apiCall('/api/backup/local/restore', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          fileName: 'alpha.zip',
+          fileBase64: savedAlphaZipBase64,
+          mode: 'full',
+          strategy: 'merge',
+          selectedModules: [],
+          confirmPhrase: '',
+        },
+      });
+      assert.equal(mergeRestore.status, 200);
+      assert.equal(mergeRestore.json.success, true);
+      assert.equal(mergeRestore.json.removedCount, 0);
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/transactions/tx_orig_1'));
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/transactions/tx_extra_after_backup'));
+
+      // Exact-state REPLACE requires confirmPhrase === 'PULIHKAN tenant_alpha'
+      const missingPhrase = await apiCall('/api/backup/local/restore', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          fileName: 'alpha.zip',
+          fileBase64: savedAlphaZipBase64,
+          mode: 'full',
+          strategy: 'replace',
+          selectedModules: [],
+          confirmPhrase: 'SALAH',
+        },
+      });
+      assert.equal(missingPhrase.status, 400);
+
+      // Exact-state REPLACE with valid phrase removes tx_extra_after_backup and preserves protected docs
+      const replaceRestore = await apiCall('/api/backup/local/restore', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          fileName: 'alpha.zip',
+          fileBase64: savedAlphaZipBase64,
+          mode: 'full',
+          strategy: 'replace',
+          selectedModules: [],
+          confirmPhrase: 'PULIHKAN tenant_alpha',
+        },
+      });
+      assert.equal(replaceRestore.status, 200);
+      assert.equal(replaceRestore.json.success, true);
+      assert.ok(Number(replaceRestore.json.removedCount) >= 1);
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/transactions/tx_orig_1'));
+      assert.equal(mockFs.getDecoded('tenants/tenant_alpha/transactions/tx_extra_after_backup'), null);
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/master_items/seed_sentinel'));
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/master_items/tenant_branding'));
+    });
+
+    // 12. Comprehensive Reset Preview, RBAC Guards, Operational Reset & Factory Reset with 9 Standard Jenis Transaksi
+    await runTest('12. Comprehensive reset preview, RBAC guards, operational reset & factory reset with default master re-seed', async () => {
+      // Preview works for both admin & super admin, accurately setting canExecuteReset
+      const adminPreview = await apiCall('/api/backup/reset/preview', {
+        token: 'tok_subadmin_a',
+        body: { tenantId: 'tenant_alpha' },
+      });
+      assert.equal(adminPreview.status, 200);
+      assert.equal(adminPreview.json.canExecuteReset, false);
+      assert.ok(Number(adminPreview.json.totalAllRecords) >= 2);
+
+      // Regular admin CANNOT execute reset (strictly tenant_super_admin)
+      const adminBlocked = await apiCall('/api/backup/reset/execute', {
+        token: 'tok_subadmin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          preset: 'operational',
+          confirmPhrase: 'RESET tenant_alpha',
+          reason: 'Admin biasa mencoba reset',
+        },
+      });
+      assert.equal(adminBlocked.status, 403);
+      assert.equal(adminBlocked.json.code, 'PERMISSION_DENIED');
+
+      // Wrong confirmation phrase & short reason rejected
+      const badPhrase = await apiCall('/api/backup/reset/execute', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          preset: 'operational',
+          confirmPhrase: 'WRONG',
+          reason: 'Alasan valid panjang',
+        },
+      });
+      assert.equal(badPhrase.status, 400);
+
+      const shortReason = await apiCall('/api/backup/reset/execute', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          preset: 'operational',
+          confirmPhrase: 'RESET tenant_alpha',
+          reason: 'abc',
+        },
+      });
+      assert.equal(shortReason.status, 400);
+
+      // Mandatory server-verified pre-reset safety backup guard: missing safetyBackupId MUST abort reset
+      const missingSafety = await apiCall('/api/backup/reset/execute', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          preset: 'operational',
+          confirmPhrase: 'RESET tenant_alpha',
+          reason: 'Mencoba reset tanpa safety backup',
+        },
+      });
+      assert.equal(missingSafety.status, 400);
+      assert.equal(missingSafety.json.code, 'SAFETY_BACKUP_REQUIRED');
+
+      // Step 1: Create server-verified Pre-Reset Safety Backup
+      const safetyRes = await apiCall('/api/backup/reset/safety-backup', {
+        token: 'tok_admin_a',
+        body: { tenantId: 'tenant_alpha' },
+      });
+      assert.equal(safetyRes.status, 200);
+      assert.equal(safetyRes.json.verified, true);
+      const safetyBackupId = String(safetyRes.json.safetyBackupId);
+      assert.ok(safetyBackupId.length > 5);
+      assert.ok(String(safetyRes.json.checksumSha256 || '').length === 64);
+      const safetyDoc = mockFs.getDecoded(`tenants/tenant_alpha/backup_history/${safetyBackupId}`);
+      assert.ok(safetyDoc, 'Pre-reset safety backup must be recorded in backup_history');
+      assert.equal(safetyDoc?.triggerType, 'pre_reset');
+      assert.equal(safetyDoc?.status, 'verified');
+
+      // Operational reset clears transactions/tasks, records immutable reset_jobs, keeps customers & protected docs
+      const opReset = await apiCall('/api/backup/reset/execute', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          preset: 'operational',
+          safetyBackupId,
+          confirmPhrase: 'RESET tenant_alpha',
+          reason: 'Bersihkan transaksi uji coba sebelum operasional penuh',
+        },
+      });
+      assert.equal(opReset.status, 200);
+      assert.equal(opReset.json.success, true);
+      assert.equal(opReset.json.safetyBackupId, safetyBackupId);
+      assert.equal(opReset.json.verifiedRemainingCount, 0);
+      const opJobId = String(opReset.json.operationId);
+      assert.ok(opJobId);
+      const opJobDoc = mockFs.getDecoded(`tenants/tenant_alpha/reset_jobs/${opJobId}`);
+      assert.ok(opJobDoc, 'reset_jobs record must be written');
+      assert.equal(opJobDoc?.status, 'completed');
+      assert.equal(opJobDoc?.safetyBackupId, safetyBackupId);
+      assert.equal(mockFs.listDecoded('tenants/tenant_alpha/transactions').length, 0);
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/customers/cust_orig_1'), 'Customers must remain intact after operational reset');
+
+      // Factory reset with defaults clears customers & all 23 collections, re-seeds 9 standardized Jenis Transaksi + core Master Data,
+      // and NEVER deletes audit_logs, reset_jobs, backup_history, seed_sentinel, tenant_branding, or tenant_beta data.
+      const auditCountBefore = mockFs.listDecoded('tenants/tenant_alpha/audit_logs').length;
+      const factoryReset = await apiCall('/api/backup/reset/execute', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          preset: 'factory_with_defaults',
+          restoreDefaultMasterData: true,
+          safetyBackupId,
+          confirmPhrase: 'RESET tenant_alpha',
+          reason: 'Factory reset menyeluruh untuk mulai pembukuan tahun baru',
+        },
+      });
+      assert.equal(factoryReset.status, 200);
+      assert.equal(factoryReset.json.success, true);
+      assert.equal(factoryReset.json.verifiedRemainingCount, 0);
+      assert.equal(mockFs.listDecoded('tenants/tenant_alpha/customers').length, 0);
+      assert.ok(Number(factoryReset.json.reseededCount) >= 20);
+
+      // Verify all 9 standardized Jenis Transaksi were re-seeded
+      const masterAfter = mockFs.listDecoded('tenants/tenant_alpha/master_items');
+      const txTypeCodes = masterAfter
+        .filter((m) => m.itemType === 'tx_type')
+        .map((m) => String(m.code))
+        .sort();
+      assert.deepEqual(txTypeCodes, ['CPX', 'KSB', 'MDL', 'OPX', 'PJL', 'PMD', 'PTG', 'REK', 'UTG']);
+
+      // Verify protected records & cross-tenant isolation
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/master_items/seed_sentinel'));
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/master_items/tenant_branding'));
+      assert.ok(mockFs.getDecoded(`tenants/tenant_alpha/backup_history/${safetyBackupId}`), 'backup_history must survive factory reset');
+      assert.ok(mockFs.getDecoded(`tenants/tenant_alpha/reset_jobs/${opJobId}`), 'reset_jobs must survive factory reset');
+      assert.ok(
+        mockFs.listDecoded('tenants/tenant_alpha/audit_logs').length > auditCountBefore,
+        'Audit logs must be immutable and append a new factory reset record'
+      );
+      assert.ok(
+        mockFs.getDecoded('tenants/tenant_beta/transactions/tx_beta_safe'),
+        'Tenant Beta data must never be touched by Tenant Alpha reset'
+      );
+
+      // Confirm our previously exported encrypted .zip can STILL fully restore tenant_alpha after a factory reset!
+      const postResetRestore = await apiCall('/api/backup/local/restore', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          fileName: 'alpha.zip',
+          fileBase64: savedAlphaZipBase64,
+          mode: 'full',
+          strategy: 'replace',
+          selectedModules: [],
+          confirmPhrase: 'PULIHKAN tenant_alpha',
+        },
+      });
+      assert.equal(postResetRestore.status, 200);
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/customers/cust_orig_1'));
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/transactions/tx_orig_1'));
+    });
+
+    // 13. Selective Restore Hard Dependency Blocking (409 DEPENDENCY_CONFLICT)
+    await runTest('13. Selective restore hard dependency blocking (409 DEPENDENCY_CONFLICT) & resolution', async () => {
+      // Restoring accounting_journals WITHOUT finance_transactions must be hard-blocked with 409
+      const blockedSelective = await apiCall('/api/backup/local/restore', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          fileName: 'alpha.zip',
+          fileBase64: savedAlphaZipBase64,
+          mode: 'selective',
+          strategy: 'merge',
+          selectedModules: ['accounting_journals'],
+          confirmPhrase: '',
+        },
+      });
+      assert.equal(blockedSelective.status, 409);
+      assert.equal(blockedSelective.json.code, 'DEPENDENCY_CONFLICT');
+
+      // Including required upstream module finance_transactions succeeds
+      const okSelective = await apiCall('/api/backup/local/restore', {
+        token: 'tok_admin_a',
+        body: {
+          tenantId: 'tenant_alpha',
+          fileName: 'alpha.zip',
+          fileBase64: savedAlphaZipBase64,
+          mode: 'selective',
+          strategy: 'merge',
+          selectedModules: ['finance_transactions', 'accounting_journals'],
+          confirmPhrase: '',
+        },
+      });
+      assert.equal(okSelective.status, 200);
+      assert.equal(okSelective.json.success, true);
+    });
+
+    // 14. Last-Backup Delete Protection (409 LAST_BACKUP_PROTECTED)
+    await runTest('14. Last verified backup delete protection (409 LAST_BACKUP_PROTECTED)', async () => {
+      // Seed tenant_beta with exactly ONE verified backup having a driveFileId
+      mockFs.seed('tenants/tenant_beta/backup_history/bkp_sole_beta', {
+        tenantId: 'tenant_beta',
+        backupId: 'bkp_sole_beta',
+        driveFileId: 'drive_file_sole_1',
+        status: 'verified',
+        lockedByRestore: false,
+      });
+
+      const delResp = await realFetch(`${baseUrl}/api/backup/drive/file`, {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer tok_admin_b',
+          'X-Google-Drive-Token': 'fake_drive_token',
+        },
+        body: JSON.stringify({
+          tenantId: 'tenant_beta',
+          driveFileId: 'drive_file_sole_1',
+        }),
+      });
+      const delJson = (await delResp.json()) as Record<string, unknown>;
+      assert.equal(delResp.status, 409);
+      assert.equal(delJson.code, 'LAST_BACKUP_PROTECTED');
+    });
+
+    // 15. Founder-Only Full Platform Backup & Platform Reset Protocol
+    await runTest('15. Founder-only Full Platform Backup & Platform Reset (RBAC, safety backup & protected collections)', async () => {
+      // Non-founder tenant admin MUST be denied 403
+      const nonFounderExport = await apiCall('/api/backup/platform/export', {
+        token: 'tok_admin_a',
+        body: { format: 'json', backupType: 'full_platform' },
+      });
+      assert.equal(nonFounderExport.status, 403);
+
+      const nonFounderReset = await apiCall('/api/backup/platform/reset/execute', {
+        token: 'tok_admin_a',
+        body: {
+          scope: 'selected_tenants_operational',
+          targetTenantIds: ['tenant_alpha'],
+          safetyBackupId: 'any',
+          confirmPhrase: 'RESET PLATFORM FARMO HUB',
+          reason: 'Unauthorized reset attempt',
+        },
+      });
+      assert.equal(nonFounderReset.status, 403);
+
+      // Founder preview works
+      const previewRes = await apiCall('/api/backup/platform/reset/preview', {
+        token: 'tok_founder',
+        body: {},
+      });
+      assert.equal(previewRes.status, 200);
+      assert.equal(previewRes.json.confirmPhraseRequired, 'RESET PLATFORM FARMO HUB');
+      assert.ok(Number(previewRes.json.totalTenants) >= 2);
+
+      // Founder Platform Reset without verified safetyBackupId MUST fail 400 SAFETY_BACKUP_REQUIRED
+      const missingPlatformSafety = await apiCall('/api/backup/platform/reset/execute', {
+        token: 'tok_founder',
+        body: {
+          scope: 'selected_tenants_operational',
+          targetTenantIds: ['tenant_beta'],
+          safetyBackupId: 'nonexistent_backup',
+          confirmPhrase: 'RESET PLATFORM FARMO HUB',
+          reason: 'Mencoba reset platform tanpa safety backup',
+        },
+      });
+      assert.equal(missingPlatformSafety.status, 400);
+      assert.equal(missingPlatformSafety.json.code, 'SAFETY_BACKUP_REQUIRED');
+
+      // Founder creates Full Platform Backup (pre_platform_reset) -> 200 & writes platform_backup_history
+      const exportRes = await apiCall('/api/backup/platform/export', {
+        token: 'tok_founder',
+        body: { format: 'json', backupType: 'pre_platform_reset' },
+      });
+      assert.equal(exportRes.status, 200);
+      const platformBackupId = String(exportRes.headers.get('x-farmo-backup-id') || '');
+      assert.ok(platformBackupId.startsWith('plbkp_'));
+      const pltBkpDoc = mockFs.getDecoded(`platform_backup_history/${platformBackupId}`);
+      assert.ok(pltBkpDoc, 'platform_backup_history record must be created');
+      assert.equal(pltBkpDoc?.status, 'verified');
+
+      // Founder executes Platform Reset on tenant_beta (operational) with verified safetyBackupId
+      const pltResetRes = await apiCall('/api/backup/platform/reset/execute', {
+        token: 'tok_founder',
+        body: {
+          scope: 'selected_tenants_operational',
+          targetTenantIds: ['tenant_beta'],
+          safetyBackupId: platformBackupId,
+          confirmPhrase: 'RESET PLATFORM FARMO HUB',
+          reason: 'Pembersihan data uji coba tenant beta via platform console',
+          restoreDefaultMasterData: false,
+        },
+      });
+      assert.equal(pltResetRes.status, 200);
+      assert.equal(pltResetRes.json.success, true);
+      assert.equal(pltResetRes.json.deletedTenantsCount, 1);
+      assert.equal(mockFs.listDecoded('tenants/tenant_beta/transactions').length, 0);
+
+      // Protected platform collections & tenant_alpha remain intact
+      assert.ok(mockFs.getDecoded('platform_users/uid_founder'));
+      assert.ok(mockFs.getDecoded('tenants/tenant_beta'));
+      assert.ok(mockFs.getDecoded('tenant_memberships/tenant_beta_uid_admin_b'));
+      assert.ok(mockFs.getDecoded(`platform_backup_history/${platformBackupId}`));
+      const pltOpId = String(pltResetRes.json.operationId);
+      assert.ok(mockFs.getDecoded(`platform_reset_jobs/${pltOpId}`));
+      assert.ok(mockFs.getDecoded('tenants/tenant_alpha/transactions/tx_orig_1'), 'Untargeted tenant_alpha must remain untouched');
+    });
+
+    // 16. Vercel Cron Scheduled Backup Endpoint Security & Asia/Jakarta Evaluation
+    await runTest('16. Vercel Cron scheduled backup endpoint auth & vercel.json crons config', async () => {
+      const prevSecret = process.env.CRON_SECRET;
+      process.env.CRON_SECRET = 'test_farmo_cron_secret_12345';
+      try {
+        // Missing secret -> 401
+        const unauth = await apiCall('/api/backup/cron/scheduled', { method: 'GET' });
+        assert.equal(unauth.status, 401);
+        assert.equal(unauth.json.code, 'CRON_UNAUTHORIZED');
+
+        // Wrong secret -> 401
+        const wrong = await apiCall('/api/backup/cron/scheduled', {
+          method: 'GET',
+          token: 'wrong_secret',
+        });
+        assert.equal(wrong.status, 401);
+
+        // Correct secret -> 200 & reports Asia/Jakarta timezone
+        const okCron = await apiCall('/api/backup/cron/scheduled', {
+          method: 'GET',
+          token: 'test_farmo_cron_secret_12345',
+        });
+        assert.equal(okCron.status, 200);
+        assert.equal(okCron.json.ok, true);
+        assert.equal(okCron.json.timezone, 'Asia/Jakarta');
+
+        // Verify vercel.json defines the cron entry
+        const vercelCfg = JSON.parse(
+          fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf-8')
+        ) as { crons?: Array<{ path: string; schedule: string }> };
+        assert.ok(
+          Array.isArray(vercelCfg.crons) &&
+            vercelCfg.crons.some((c) => c.path === '/api/backup/cron/scheduled'),
+          'vercel.json must configure /api/backup/cron/scheduled cron'
+        );
+      } finally {
+        if (prevSecret === undefined) delete process.env.CRON_SECRET;
+        else process.env.CRON_SECRET = prevSecret;
+      }
     });
   } finally {
     globalThis.fetch = realFetch;
