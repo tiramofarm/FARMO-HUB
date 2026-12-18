@@ -6,7 +6,7 @@ import {
   fetchFirestoreCollection,
   fetchFirestoreDoc,
   FirestoreWrite,
-  isTenantOperationalDoc,
+  getTenantAccessBlockReason,
   toFields,
 } from './serverFirestoreRest.js';
 import { sendErrorResponse } from './serverErrorHandler.js';
@@ -250,10 +250,11 @@ export function createAccountingRouter(deps: AccountingRouterDeps) {
       return null;
     }
     const tenant = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${tenantId}`, idToken);
-    if (!isTenantOperationalDoc(tenant)) {
+    const block = getTenantAccessBlockReason(tenant);
+    if (block.blocked) {
       res.status(403).json({
-        code: 'TENANT_INACTIVE',
-        error: 'Akses ditolak: Tenant sedang nonaktif, ditangguhkan, atau telah dihapus.',
+        code: block.code || 'TENANT_INACTIVE',
+        error: block.message,
       });
       return null;
     }

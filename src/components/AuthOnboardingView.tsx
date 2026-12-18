@@ -10,9 +10,12 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
+  ExternalLink,
   Info,
   Lock,
+  MessageCircle,
   Plus,
   ShieldCheck,
   SlidersHorizontal,
@@ -27,8 +30,16 @@ import type {
   TenantMembership,
   TenantRequest,
 } from '../types/farmo';
-import type { RegistrationEligibilityResult } from '../services/governanceService';
+import {
+  confirmManualPaymentViaApi,
+  type RegisterTenantResult,
+  type RegistrationEligibilityResult,
+} from '../services/governanceService';
 import { formatIdr } from '../lib/formatters';
+import {
+  buildFounderWhatsAppUrl,
+  evaluateTenantSubscription,
+} from '../lib/subscriptionUtils';
 import { MotionButton, MotionCard, MotionModal } from './motion/MotionPrimitives';
 import { AppIcon } from './branding/AppIcon';
 import { TenantLogo } from './branding/TenantLogo';
@@ -39,20 +50,22 @@ type OnboardingStep = 'landing' | 'profile' | 'plans' | 'success';
 type BillingCycle = 'monthly' | 'annual';
 type FooterInfoTopic = 'ekosistem' | 'operasional' | 'akuntansi';
 
-interface RegistrationResult {
-  mode: 'automatic' | 'approval_required';
-  tenantId?: string;
-  message?: string;
-}
+type RegistrationResult = RegisterTenantResult;
 
 interface CompletedRegistrationSummary {
   companyName: string;
   businessType: string;
+  email: string;
   planId: string;
   planName: string;
   billingCycle: BillingCycle;
+  amount: number;
   mode: 'automatic' | 'approval_required';
   tenantId?: string;
+  requestId?: string;
+  referenceCode?: string;
+  status?: string;
+  paymentConfirmed?: boolean;
 }
 
 interface PlanCardMeta {
@@ -324,6 +337,8 @@ interface AuthOnboardingViewProps {
       address: string;
       businessType: string;
       planId: string;
+      billingCycle?: BillingCycle;
+      amount?: number;
     },
     userOverride?: User,
   ) => Promise<RegistrationResult | void>;
@@ -361,6 +376,8 @@ export function AuthOnboardingView({
   const [selectedPlanId, setSelectedPlanId] = useState('plan_starter');
   const [submitting, setSubmitting] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+  const [confirmingRequestId, setConfirmingRequestId] = useState<string | null>(null);
+  const [confirmedRequestIds, setConfirmedRequestIds] = useState<Record<string, boolean>>({});
   const [completedRegistration, setCompletedRegistration] = useState<CompletedRegistrationSummary | null>(null);
   const [registrationInlineError, setRegistrationInlineError] = useState<string | null>(null);
   const [footerInfoTopic, setFooterInfoTopic] = useState<FooterInfoTopic | null>(null);
@@ -404,8 +421,10 @@ export function AuthOnboardingView({
     ['founder', 'platform_admin', 'support_admin'].includes(platformUser.platformRole);
 
   // Determine Single Tenant Registration Policy eligibility (server-verified + client fallback)
-  const localOwnedTenant = Object.values(tenantsMap).find((t) => userUid && t.ownerUid === userUid);
-  const localPendingReq = pendingRequests.find((r) => r.status === 'pending');
+  const localOwnedTenant = Object.values(tenantsMap).find((t) => userUid && t.ownerUid === userUid && !t.deleted);
+  const localPendingReq = pendingRequests.find((r) =>
+    ['pending', 'pending_payment', 'pending_verification'].includes(r.status),
+  );
 
   const canRegisterTenant = registrationEligibility
     ? registrationEligibility.eligible
@@ -418,6 +437,30 @@ export function AuthOnboardingView({
       : localPendingReq
         ? `Akun Google ini sudah memiliki permohonan pendaftaran tenant "${localPendingReq.companyName}" yang sedang diproses.`
         : null);
+
+  const handleMarkPaymentConfirmed = async (requestId?: string) => {
+    if (!requestId) return;
+    setConfirmingRequestId(requestId);
+    try {
+      await confirmManualPaymentViaApi(requestId);
+      setConfirmedRequestIds((prev) => ({ ...prev, [requestId]: true }));
+      setCompletedRegistration((prev) =>
+        prev && prev.requestId === requestId
+          ? { ...prev, status: 'pending_verification', paymentConfirmed: true }
+          : prev,
+      );
+      onNotify(
+        'Konfirmasi pembayaran dicatat (Menunggu Verifikasi Founder). Lampirkan bukti transfer langsung pada chat WhatsApp Founder.',
+      );
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Gagal memperbarui status konfirmasi pembayaran.',
+        'error',
+      );
+    } finally {
+      setConfirmingRequestId(null);
+    }
+  };
 
   const handleGoogleLogin = async () => {
     setAuthError(null);
@@ -473,6 +516,10 @@ export function AuthOnboardingView({
         throw new Error('Alamat email akun Google tidak ditemukan.');
       }
 
+      const chosenMeta = displayPlans.find((p) => p.planId === chosenPlanId) || activePlanMeta;
+      const computedAmount =
+        billingCycle === 'annual' ? chosenMeta.annualPrice : chosenMeta.monthlyPrice;
+
       const result = await onRegisterTenant(
         {
           companyName: trimmedName,
@@ -481,20 +528,27 @@ export function AuthOnboardingView({
           address: address.trim(),
           businessType: businessType.trim() || 'Budidaya Jamur Tiram',
           planId: chosenPlanId,
+          billingCycle,
+          amount: computedAmount,
         },
         authedUser,
       );
 
-      const chosenMeta = displayPlans.find((p) => p.planId === chosenPlanId) || activePlanMeta;
       setSelectedPlanId(chosenPlanId);
       setCompletedRegistration({
         companyName: trimmedName,
         businessType: businessType.trim() || 'Budidaya Jamur Tiram',
+        email: resolvedEmail,
         planId: chosenPlanId,
         planName: chosenMeta?.name || 'FARMO PROFESSIONAL',
-        billingCycle,
+        billingCycle: result?.billingCycle || billingCycle,
+        amount: typeof result?.amount === 'number' && result.amount > 0 ? result.amount : computedAmount,
         mode: result?.mode || (platformSettings?.registrationMode === 'automatic' ? 'automatic' : 'approval_required'),
         tenantId: result?.tenantId,
+        requestId: result?.requestId,
+        referenceCode: result?.referenceCode,
+        status: result?.status,
+        paymentConfirmed: result?.status === 'pending_verification',
       });
       setOnboardingStep('success');
       setCompanyName('');
@@ -703,43 +757,209 @@ export function AuthOnboardingView({
               <span className="shrink-0">{formatPlatformRoleSubtitle(platformUser?.platformRole)}</span>
             </div>
 
+            {/* Pending / Rejected Registration Request Status Banners */}
+            {pendingRequests.length > 0 && (
+              <div className="mt-6 space-y-3">
+                {pendingRequests.map((req) => {
+                  const isConfirmedLocal = confirmedRequestIds[req.id] === true;
+                  const effectiveReqStatus = isConfirmedLocal ? 'pending_verification' : req.status;
+                  if (effectiveReqStatus === 'approved') return null;
+
+                  const matchedPlan = displayPlans.find((p) => p.planId === req.planId);
+                  const reqCycle: BillingCycle = req.billingCycle === 'annual' ? 'annual' : 'monthly';
+                  const reqAmount =
+                    Number(req.amount) > 0
+                      ? Number(req.amount)
+                      : matchedPlan
+                        ? reqCycle === 'annual'
+                          ? matchedPlan.annualPrice
+                          : matchedPlan.monthlyPrice
+                        : 0;
+                  const reqRefCode = req.referenceCode || req.id.slice(0, 12).toUpperCase();
+                  const waUrl = buildFounderWhatsAppUrl({
+                    platformSettings,
+                    userName: req.fullName || platformUser?.displayName || userEmail || undefined,
+                    userEmail: req.email || userEmail || undefined,
+                    companyName: req.companyName,
+                    planName: matchedPlan?.name || req.planId,
+                    billingCycle: reqCycle,
+                    amount: reqAmount,
+                    referenceCode: reqRefCode,
+                    purpose: 'registration',
+                  });
+
+                  if (effectiveReqStatus === 'rejected') {
+                    return (
+                      <div
+                        key={req.id}
+                        className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50/85 dark:bg-red-950/35 p-4 text-xs space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-bold text-red-900 dark:text-red-200 flex items-center gap-1.5">
+                            <Ban className="w-4 h-4 shrink-0" />
+                            <span>Permohonan "{req.companyName}" Ditolak</span>
+                          </div>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-red-100 dark:bg-red-900/60 text-red-700 dark:text-red-300">
+                            DITOLAK
+                          </span>
+                        </div>
+                        {req.rejectionReason && (
+                          <p className="text-red-800 dark:text-red-300 leading-relaxed">
+                            Alasan Founder: <strong>{req.rejectionReason}</strong>
+                          </p>
+                        )}
+                        {canRegisterTenant && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCompanyName(req.companyName);
+                              setContactEmail(req.email || userEmail || '');
+                              setSelectedPlanId(req.planId || 'plan_starter');
+                              setOnboardingStep('profile');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0A3126] text-white font-semibold hover:bg-[#134A3B]"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Ajukan Pendaftaran Baru
+                          </button>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  const isWaitingVerification = effectiveReqStatus === 'pending_verification';
+
+                  return (
+                    <div
+                      key={req.id}
+                      className="rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/85 dark:bg-amber-950/30 p-4 text-xs space-y-3"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="font-bold text-[#0A3126] dark:text-[#EAF3ED] flex items-center gap-1.5">
+                            <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                            <span>Permohonan Tenant: {req.companyName}</span>
+                          </div>
+                          <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0] mt-0.5">
+                            Paket {matchedPlan?.name || req.planId} ({reqCycle === 'annual' ? 'Tahunan' : 'Bulanan'}) ·{' '}
+                            <strong className="text-[#0A3126] dark:text-[#EAF3ED]">{formatIdr(reqAmount)}</strong> · Ref:{' '}
+                            <code className="font-mono font-semibold">{reqRefCode}</code>
+                          </div>
+                        </div>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap ${
+                            isWaitingVerification
+                              ? 'bg-sky-100 dark:bg-sky-900/50 text-sky-800 dark:text-sky-200'
+                              : 'bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200'
+                          }`}
+                        >
+                          {isWaitingVerification ? 'MENUNGGU VERIFIKASI FOUNDER' : 'MENUNGGU PEMBAYARAN MANUAL'}
+                        </span>
+                      </div>
+
+                      {platformSettings?.bankAccountNumber && (
+                        <div className="rounded-xl bg-white/85 dark:bg-[#0D1E17]/85 border border-amber-200/70 dark:border-amber-900/40 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div>
+                            <span className="text-[#5B6D62] dark:text-[#96AEA0]">Transfer ke: </span>
+                            <strong className="text-[#0A3126] dark:text-[#EAF3ED]">
+                              {platformSettings.bankName || 'Bank'} · {platformSettings.bankAccountNumber}
+                            </strong>{' '}
+                            {platformSettings.bankAccountHolder && (
+                              <span>a.n. {platformSettings.bankAccountHolder}</span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(platformSettings.bankAccountNumber || '');
+                              onNotify('Nomor rekening disalin.');
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#F2F6F3] dark:hover:bg-[#173227]"
+                          >
+                            <Copy className="w-3 h-3" />
+                            Salin No. Rek
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">
+                          Lampirkan bukti transfer langsung di chat WhatsApp Founder agar workspace segera diaktifkan.
+                        </span>
+                        <a
+                          href={waUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            if (!isWaitingVerification) {
+                              void handleMarkPaymentConfirmed(req.id);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#16794B] hover:bg-[#12623D] text-white font-semibold transition-colors whitespace-nowrap"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>
+                            {confirmingRequestId === req.id
+                              ? 'Mencatat...'
+                              : isWaitingVerification
+                                ? 'Hubungi Founder via WhatsApp'
+                                : 'Konfirmasi Bayar via WhatsApp'}
+                          </span>
+                          <ExternalLink className="w-3 h-3 opacity-80" />
+                        </a>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             {/* Workspace Cards Stack */}
             <div className="mt-7 space-y-4">
               {memberships.map((m) => {
                 const t = tenantsMap[m.tenantId];
-                const tenantStatus = t?.status || 'active';
-                const isOperational = (tenantStatus === 'active' || tenantStatus === 'trial') && !t?.deleted;
+                const sub = evaluateTenantSubscription(t);
+                const isOperational = sub.isOperational;
+                const isDeleted = sub.effectiveStatus === 'deleted';
 
                 const statusLabel =
-                  tenantStatus === 'active'
+                  sub.effectiveStatus === 'active'
                     ? 'AKTIF'
-                    : tenantStatus === 'trial'
+                    : sub.effectiveStatus === 'trial'
                       ? 'TRIAL'
-                      : tenantStatus === 'inactive'
-                        ? 'NONAKTIF'
-                        : tenantStatus === 'deleted'
-                          ? 'DIHAPUS'
-                          : tenantStatus === 'suspended'
-                            ? 'DITANGGUHKAN'
-                            : tenantStatus.toUpperCase();
+                      : sub.effectiveStatus === 'expiring_soon'
+                        ? `BERAKHIR ${sub.daysRemaining ?? 0}H LAGI`
+                        : sub.effectiveStatus === 'expired'
+                          ? 'KEDALUWARSA'
+                          : sub.effectiveStatus === 'inactive'
+                            ? 'NONAKTIF'
+                            : sub.effectiveStatus === 'deleted'
+                              ? 'DIHAPUS'
+                              : sub.effectiveStatus === 'suspended'
+                                ? 'DITANGGUHKAN'
+                                : sub.effectiveStatus.toUpperCase();
 
                 const statusBadgeStyle =
-                  tenantStatus === 'active'
+                  sub.effectiveStatus === 'active'
                     ? 'bg-[#E7F6EE] dark:bg-[#123626] text-[#157A4C] dark:text-[#6EE7B7]'
-                    : tenantStatus === 'trial'
+                    : sub.effectiveStatus === 'trial'
                       ? 'bg-[#EAF3FF] dark:bg-[#132B45] text-[#1D5FA7] dark:text-[#7CC4FA]'
-                      : tenantStatus === 'deleted'
-                        ? 'bg-[#FDECEC] dark:bg-[#3A1717] text-[#B91C1C] dark:text-[#FCA5A5]'
-                        : 'bg-[#FDF3E7] dark:bg-[#3A2812] text-[#A96820] dark:text-[#F5B971]';
+                      : sub.effectiveStatus === 'expiring_soon'
+                        ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                        : sub.effectiveStatus === 'expired' || sub.effectiveStatus === 'deleted'
+                          ? 'bg-[#FDECEC] dark:bg-[#3A1717] text-[#B91C1C] dark:text-[#FCA5A5]'
+                          : 'bg-[#FDF3E7] dark:bg-[#3A2812] text-[#A96820] dark:text-[#F5B971]';
 
                 const statusDotStyle =
-                  tenantStatus === 'active'
+                  sub.effectiveStatus === 'active'
                     ? 'bg-[#16A34A]'
-                    : tenantStatus === 'trial'
+                    : sub.effectiveStatus === 'trial'
                       ? 'bg-[#2563EB]'
-                      : tenantStatus === 'deleted'
-                        ? 'bg-[#DC2626]'
-                        : 'bg-[#D97706]';
+                      : sub.effectiveStatus === 'expiring_soon'
+                        ? 'bg-[#D97706]'
+                        : sub.effectiveStatus === 'expired' || sub.effectiveStatus === 'deleted'
+                          ? 'bg-[#DC2626]'
+                          : 'bg-[#D97706]';
 
                 const planLabel = formatPlanLabel(t?.planId, plans);
                 const roleLabel = formatTenantRoleLabel(m.role);
@@ -747,11 +967,11 @@ export function AuthOnboardingView({
                 return (
                   <MotionCard
                     key={m.id}
-                    interactive={isOperational}
+                    interactive={!isDeleted}
                     className={`rounded-2xl bg-white dark:bg-[#10241C] border p-4 sm:p-5 transition-all ${
                       isOperational
                         ? 'border-[#E6EEE9] dark:border-[#1E3B2E] shadow-[0_8px_28px_-12px_rgba(10,49,38,0.11),0_2px_6px_-2px_rgba(10,49,38,0.04)] hover:shadow-[0_14px_34px_-12px_rgba(10,49,38,0.16)]'
-                        : 'border-amber-200/80 dark:border-amber-900/50 opacity-85 shadow-sm'
+                        : 'border-amber-200/80 dark:border-amber-900/50 shadow-sm'
                     }`}
                   >
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -782,8 +1002,14 @@ export function AuthOnboardingView({
                               </>
                             )}
                             <span>{roleLabel}</span>
-                            <span aria-hidden="true" className="text-[#B4C3BA] dark:text-[#3A5A4B]">•</span>
-                            <span className="font-mono text-[11.5px]">{m.tenantId}</span>
+                            {!sub.isProtected && sub.endDateMs && (
+                              <>
+                                <span aria-hidden="true" className="text-[#B4C3BA] dark:text-[#3A5A4B]">•</span>
+                                <span className={sub.isExpired ? 'text-red-600 dark:text-red-400 font-medium' : ''}>
+                                  {sub.isExpired ? `Berakhir ${sub.endDateLabel}` : `Aktif s/d ${sub.endDateLabel}`}
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -797,6 +1023,15 @@ export function AuthOnboardingView({
                           >
                             Masuk ke Dashboard
                             <ArrowRight className="w-3.5 h-3.5" />
+                          </MotionButton>
+                        ) : !isDeleted ? (
+                          <MotionButton
+                            type="button"
+                            onClick={() => onSelectTenant(m.tenantId)}
+                            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors whitespace-nowrap"
+                          >
+                            <Lock className="w-3.5 h-3.5" />
+                            {sub.isExpired ? 'Terkunci · Perpanjang' : 'Lihat Status Akses'}
                           </MotionButton>
                         ) : (
                           <div className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium rounded-xl bg-[#F3F6F4] dark:bg-[#142920] text-[#6B7E72] dark:text-[#8EA698] border border-[#DCE5DF] dark:border-[#234133] whitespace-nowrap">
@@ -1511,100 +1746,216 @@ export function AuthOnboardingView({
             </motion.section>
           )}
 
-          {/* SCREEN 4: WORKSPACE ANDA SIAP! (Confirmation Screen) */}
-          {onboardingStep === 'success' && completedRegistration && (
-            <motion.section
-              key="step-success"
-              initial={{ opacity: 0, y: 12, scale: 0.985 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -8, scale: 0.985 }}
-              transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-              aria-label="Workspace Anda Siap"
-              className="w-full max-w-[468px] rounded-[28px] bg-white/96 dark:bg-[#0D1F18]/96 backdrop-blur-xl border border-[#E5ECE7] dark:border-[#1B3529] shadow-[0_28px_72px_-20px_rgba(10,49,38,0.15),0_4px_16px_-4px_rgba(10,49,38,0.04)] dark:shadow-[0_28px_72px_-20px_rgba(0,0,0,0.65)] px-7 sm:px-9 py-9 sm:py-10 text-center"
-            >
-              {/* Luminous Layered Emerald Checkmark Badge */}
-              <div className="flex justify-center mb-5">
-                <div className="relative w-24 h-24 rounded-full bg-gradient-to-br from-[#D6F3E4] to-[#EBF9F2] dark:from-[#123D2B] dark:to-[#0C291D] flex items-center justify-center shadow-[0_14px_34px_-10px_rgba(22,155,98,0.4)]">
-                  <div className="w-[74px] h-[74px] rounded-full bg-gradient-to-br from-[#34B67A] to-[#1D8C59] flex items-center justify-center ring-4 ring-white/70 dark:ring-[#0D1F18]/70 shadow-inner">
-                    <div className="w-11 h-11 rounded-full border-2 border-white/85 flex items-center justify-center">
-                      <Check className="w-6 h-6 text-white stroke-[2.8]" />
+          {/* SCREEN 4: REGISTRATION CONFIRMATION & MANUAL PAYMENT INSTRUCTIONS */}
+          {onboardingStep === 'success' && completedRegistration && (() => {
+            const isManualApproval = completedRegistration.mode === 'approval_required';
+            const refCode =
+              completedRegistration.referenceCode ||
+              completedRegistration.requestId?.slice(0, 12).toUpperCase() ||
+              'REG-PENDING';
+            const waUrl = buildFounderWhatsAppUrl({
+              platformSettings,
+              userName: platformUser?.displayName || completedRegistration.email,
+              userEmail: completedRegistration.email,
+              companyName: completedRegistration.companyName,
+              planName: completedRegistration.planName,
+              billingCycle: completedRegistration.billingCycle,
+              amount: completedRegistration.amount,
+              referenceCode: refCode,
+              purpose: 'registration',
+            });
+
+            return (
+              <motion.section
+                key="step-success"
+                initial={{ opacity: 0, y: 12, scale: 0.985 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -8, scale: 0.985 }}
+                transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+                aria-label="Konfirmasi Pendaftaran Workspace"
+                className="w-full max-w-[520px] rounded-[28px] bg-white/96 dark:bg-[#0D1F18]/96 backdrop-blur-xl border border-[#E5ECE7] dark:border-[#1B3529] shadow-[0_28px_72px_-20px_rgba(10,49,38,0.15),0_4px_16px_-4px_rgba(10,49,38,0.04)] dark:shadow-[0_28px_72px_-20px_rgba(0,0,0,0.65)] px-6 sm:px-9 py-8 sm:py-9 text-center"
+              >
+                {/* Badge */}
+                <div className="flex justify-center mb-4">
+                  <div className="relative w-20 h-20 rounded-full bg-gradient-to-br from-[#D6F3E4] to-[#EBF9F2] dark:from-[#123D2B] dark:to-[#0C291D] flex items-center justify-center shadow-[0_14px_34px_-10px_rgba(22,155,98,0.35)]">
+                    <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#34B67A] to-[#1D8C59] flex items-center justify-center ring-4 ring-white/70 dark:ring-[#0D1F18]/70 shadow-inner">
+                      <Check className="w-7 h-7 text-white stroke-[2.8]" />
                     </div>
                   </div>
                 </div>
-              </div>
 
-              <h1 className="text-2xl sm:text-[26px] font-extrabold tracking-tight text-[#0A3126] dark:text-[#EAF3ED]">
-                Workspace Anda Siap!
-              </h1>
-              <p className="mt-2 text-[13.5px] sm:text-sm text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed max-w-[340px] mx-auto">
-                Perusahaan <strong className="text-[#0A3126] dark:text-[#EAF3ED]">{completedRegistration.companyName}</strong> berhasil didaftarkan dengan paket{' '}
-                <strong className="text-[#0A3126] dark:text-[#EAF3ED]">{completedRegistration.planName}</strong>.
-              </p>
+                <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#0A3126] dark:text-[#EAF3ED]">
+                  {isManualApproval ? 'Pendaftaran Diterima — Lanjutkan Pembayaran' : 'Workspace Anda Siap!'}
+                </h1>
+                <p className="mt-2 text-[13px] sm:text-sm text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed max-w-[390px] mx-auto">
+                  Perusahaan <strong className="text-[#0A3126] dark:text-[#EAF3ED]">{completedRegistration.companyName}</strong> berhasil didaftarkan untuk paket{' '}
+                  <strong className="text-[#0A3126] dark:text-[#EAF3ED]">{completedRegistration.planName}</strong>.
+                </p>
 
-              {/* Structured Summary Box */}
-              <div className="mt-6 rounded-2xl bg-[#F4F7F5] dark:bg-[#10241C] border border-[#E2EAE4] dark:border-[#1E3B2E] divide-y divide-[#E4ECE7] dark:divide-[#1B3529] text-xs">
-                <div className="px-4 py-3.5 flex items-center justify-between gap-4">
-                  <span className="text-[#617569] dark:text-[#8FA89A]">Nama Perusahaan</span>
-                  <span className="font-bold text-[#0A3126] dark:text-[#EAF3ED] text-right truncate">
-                    {completedRegistration.companyName}
-                  </span>
+                {/* Structured Summary Box */}
+                <div className="mt-5 rounded-2xl bg-[#F4F7F5] dark:bg-[#10241C] border border-[#E2EAE4] dark:border-[#1E3B2E] divide-y divide-[#E4ECE7] dark:divide-[#1B3529] text-xs text-left">
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <span className="text-[#617569] dark:text-[#8FA89A]">Nama Perusahaan</span>
+                    <span className="font-bold text-[#0A3126] dark:text-[#EAF3ED] text-right truncate">
+                      {completedRegistration.companyName}
+                    </span>
+                  </div>
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <span className="text-[#617569] dark:text-[#8FA89A]">Paket &amp; Siklus</span>
+                    <span className="font-semibold text-[#0A3126] dark:text-[#EAF3ED]">
+                      {completedRegistration.planName} ({completedRegistration.billingCycle === 'annual' ? 'Tahunan' : 'Bulanan'})
+                    </span>
+                  </div>
+                  {isManualApproval && (
+                    <>
+                      <div className="px-4 py-3 flex items-center justify-between gap-4">
+                        <span className="text-[#617569] dark:text-[#8FA89A]">Nominal Pembayaran</span>
+                        <span className="font-bold text-sm text-[#0A3126] dark:text-[#86E0B3] tabular-nums">
+                          {formatIdr(completedRegistration.amount)}
+                        </span>
+                      </div>
+                      <div className="px-4 py-3 flex items-center justify-between gap-4">
+                        <span className="text-[#617569] dark:text-[#8FA89A]">Kode Referensi</span>
+                        <div className="flex items-center gap-1.5">
+                          <code className="font-mono font-bold text-[#0A3126] dark:text-[#EAF3ED]">{refCode}</code>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(refCode);
+                              onNotify('Kode referensi disalin.');
+                            }}
+                            className="p-1 rounded hover:bg-[#E2EAE4] dark:hover:bg-[#1B3529]"
+                            title="Salin kode referensi"
+                          >
+                            <Copy className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <span className="text-[#617569] dark:text-[#8FA89A]">Status</span>
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#0A3126] dark:text-[#EAF3ED]">
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          !isManualApproval
+                            ? 'bg-[#1D9A64]'
+                            : completedRegistration.paymentConfirmed
+                              ? 'bg-[#0284C7]'
+                              : 'bg-[#D97706]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      {!isManualApproval
+                        ? 'Trial Aktif'
+                        : completedRegistration.paymentConfirmed
+                          ? 'Menunggu Verifikasi Founder'
+                          : 'Menunggu Pembayaran Manual'}
+                    </span>
+                  </div>
                 </div>
-                <div className="px-4 py-3.5 flex items-center justify-between gap-4">
-                  <span className="text-[#617569] dark:text-[#8FA89A]">Paket Aktif</span>
-                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#DCEFE4] dark:bg-[#163D2C] text-[#0A3126] dark:text-[#86E0B3] border border-[#C3E2D0] dark:border-[#245941] whitespace-nowrap">
-                    {completedRegistration.planName}
-                  </span>
-                </div>
-                <div className="px-4 py-3.5 flex items-center justify-between gap-4">
-                  <span className="text-[#617569] dark:text-[#8FA89A]">Status</span>
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#0A3126] dark:text-[#EAF3ED]">
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        completedRegistration.mode === 'automatic' ? 'bg-[#1D9A64]' : 'bg-[#D97706]'
-                      }`}
-                      aria-hidden="true"
-                    />
-                    {completedRegistration.mode === 'automatic'
-                      ? 'Trial Aktif'
-                      : 'Menunggu Persetujuan Founder'}
-                  </span>
-                </div>
-              </div>
 
-              {/* Action Buttons */}
-              <div className="mt-7 space-y-3">
-                <MotionButton
-                  type="button"
-                  onClick={() => {
-                    if (completedRegistration.mode === 'automatic' && completedRegistration.tenantId) {
-                      onSelectTenant(completedRegistration.tenantId);
-                    } else {
+                {/* Manual Bank Transfer Details & Honest WhatsApp Instruction */}
+                {isManualApproval && (
+                  <div className="mt-4 rounded-2xl border border-[#DCE8E0] dark:border-[#1E3B2E] bg-[#F7FBF8] dark:bg-[#0B1C15] p-4 text-left text-xs space-y-2.5">
+                    <div className="font-bold text-[#0A3126] dark:text-[#EAF3ED]">
+                      Instruksi Pembayaran Manual (Transfer Bank)
+                    </div>
+                    {platformSettings?.bankAccountNumber ? (
+                      <div className="space-y-1 text-[#30453A] dark:text-[#C5DACD]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span>Bank:</span>
+                          <strong>{platformSettings.bankName || '-'}</strong>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span>No. Rekening:</span>
+                          <div className="flex items-center gap-1.5">
+                            <code className="font-mono font-bold text-[#0A3126] dark:text-[#EAF3ED]">
+                              {platformSettings.bankAccountNumber}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(platformSettings.bankAccountNumber || '');
+                                onNotify('Nomor rekening disalin.');
+                              }}
+                              className="p-1 rounded hover:bg-[#E2EAE4] dark:hover:bg-[#1B3529]"
+                              title="Salin nomor rekening"
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span>Atas Nama:</span>
+                          <strong>{platformSettings.bankAccountHolder || '-'}</strong>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-[#5B6D62] dark:text-[#96AEA0] leading-relaxed">
+                        Hubungi Founder melalui tombol WhatsApp di bawah untuk menerima rincian rekening transfer resmi FARMO HUB.
+                      </p>
+                    )}
+                    {platformSettings?.manualPaymentInstructions && (
+                      <p className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0] pt-1 border-t border-[#E4ECE7] dark:border-[#1B3529]">
+                        {platformSettings.manualPaymentInstructions}
+                      </p>
+                    )}
+                    <p className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50/90 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-900/50 rounded-xl p-2.5 leading-relaxed">
+                      Bukti transfer tidak diunggah di dalam aplikasi. Setelah transfer, klik tombol WhatsApp di bawah lalu <strong>lampirkan bukti transfer langsung pada chat WhatsApp Founder</strong> agar akses workspace segera diverifikasi dan diaktifkan.
+                    </p>
+                  </div>
+                )}
+
+                {/* Action Buttons */}
+                <div className="mt-6 space-y-2.5">
+                  {isManualApproval ? (
+                    <a
+                      href={waUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => {
+                        if (completedRegistration.requestId && !completedRegistration.paymentConfirmed) {
+                          void handleMarkPaymentConfirmed(completedRegistration.requestId);
+                        }
+                      }}
+                      className="w-full inline-flex items-center justify-center gap-2 py-3.5 px-6 rounded-full bg-[#16794B] hover:bg-[#12623D] text-white text-sm font-semibold shadow-[0_12px_26px_-10px_rgba(22,121,75,0.55)] transition-colors whitespace-nowrap"
+                    >
+                      <MessageCircle className="w-4 h-4 shrink-0" />
+                      <span>Konfirmasi Pembayaran via WhatsApp Founder</span>
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-85" />
+                    </a>
+                  ) : (
+                    <MotionButton
+                      type="button"
+                      onClick={() => {
+                        if (completedRegistration.tenantId) {
+                          onSelectTenant(completedRegistration.tenantId);
+                        } else {
+                          setOnboardingStep('landing');
+                        }
+                      }}
+                      className="w-full inline-flex items-center justify-center gap-2 py-3.5 px-6 rounded-full bg-[#0A3126] hover:bg-[#124737] text-white text-sm font-semibold shadow-[0_12px_26px_-10px_rgba(10,49,38,0.65)] transition-colors whitespace-nowrap"
+                    >
+                      <span>Masuk ke Workspace</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </MotionButton>
+                  )}
+
+                  <MotionButton
+                    type="button"
+                    onClick={() => {
+                      setCompletedRegistration(null);
                       setOnboardingStep('landing');
-                    }
-                  }}
-                  className="w-full inline-flex items-center justify-center gap-2 py-3.5 px-6 rounded-full bg-[#0A3126] hover:bg-[#124737] text-white text-sm font-semibold shadow-[0_12px_26px_-10px_rgba(10,49,38,0.65)] transition-colors whitespace-nowrap"
-                >
-                  <span>
-                    {completedRegistration.mode === 'automatic' && completedRegistration.tenantId
-                      ? 'Masuk ke Workspace'
-                      : 'Buka Pemilih Workspace'}
-                  </span>
-                  <ArrowRight className="w-4 h-4" />
-                </MotionButton>
-
-                <MotionButton
-                  type="button"
-                  onClick={() => {
-                    setCompletedRegistration(null);
-                    setOnboardingStep('landing');
-                  }}
-                  className="w-full inline-flex items-center justify-center py-3 px-6 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#10241C] hover:bg-[#F4F8F5] dark:hover:bg-[#163126] text-[#0A3126] dark:text-[#EAF3ED] text-sm font-semibold transition-colors whitespace-nowrap"
-                >
-                  Kembali ke Beranda
-                </MotionButton>
-              </div>
-            </motion.section>
-          )}
+                    }}
+                    className="w-full inline-flex items-center justify-center py-3 px-6 rounded-full border border-[#D4DFD7] dark:border-[#244435] bg-white dark:bg-[#10241C] hover:bg-[#F4F8F5] dark:hover:bg-[#163126] text-[#0A3126] dark:text-[#EAF3ED] text-sm font-semibold transition-colors whitespace-nowrap"
+                  >
+                    Buka Pemilih Workspace
+                  </MotionButton>
+                </div>
+              </motion.section>
+            );
+          })()}
         </AnimatePresence>
       </main>
 

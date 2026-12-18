@@ -2,10 +2,17 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { collection, doc, getDoc, getDocs, limit, onSnapshot, query, where } from 'firebase/firestore';
 import {
+  AlertTriangle,
+  ArrowLeft,
   Bell,
+  Copy,
+  ExternalLink,
+  Lock,
   Menu,
+  MessageCircle,
   Monitor,
   Moon,
+  ShieldCheck,
   Sun,
 } from 'lucide-react';
 import { auth, db, getDriveTokenInfo, logOut } from './firebase';
@@ -37,6 +44,10 @@ import {
   syncPlatformBackupTelemetry,
 } from './services/backupService';
 import { formatIdr, formatKg } from './lib/formatters';
+import {
+  buildFounderWhatsAppUrl,
+  evaluateTenantSubscription,
+} from './lib/subscriptionUtils';
 import type {
   ApprovalRecord,
   AssetRecord,
@@ -263,8 +274,8 @@ function AppWorkspace({
       if (tSnap.exists()) {
         const tData = { id: tSnap.id, ...(tSnap.data() as Omit<Tenant, 'id'>) };
         tMap[m.tenantId] = tData;
-        const isOperational = (tData.status === 'active' || tData.status === 'trial') && !tData.deleted;
-        if (m.role !== 'investor' && isOperational) {
+        const subEval = evaluateTenantSubscription(tData);
+        if (m.role !== 'investor' && subEval.isOperational) {
           const logoUrl = await fetchTenantLogoUrl(m.tenantId);
           if (logoUrl) logosMap[m.tenantId] = logoUrl;
         }
@@ -342,7 +353,7 @@ function AppWorkspace({
     return unsub;
   }, [user, notify]);
 
-  // Live tenant operational watcher: immediately eject members if active tenant is deactivated or soft-deleted
+  // Live tenant operational watcher: update tenant in real time so expiry locks & Founder renewals reflect instantly
   useEffect(() => {
     if (viewMode !== 'tenant_workspace' || !activeTenantId || !user) return;
     const unsub = onSnapshot(
@@ -356,14 +367,10 @@ function AppWorkspace({
         }
         const liveTenant = { id: snap.id, ...(snap.data() as Omit<Tenant, 'id'>) };
         setTenantsMap((prev) => ({ ...prev, [activeTenantId]: liveTenant }));
-        const operational = (liveTenant.status === 'active' || liveTenant.status === 'trial') && !liveTenant.deleted;
-        if (!operational) {
+        if (liveTenant.deleted === true || liveTenant.status === 'deleted') {
           setActiveTenantId(null);
           setViewMode('auth');
-          notify(
-            `Akses ke "${liveTenant.name}" dihentikan karena status tenant saat ini: ${liveTenant.status.toUpperCase()}.`,
-            'error',
-          );
+          notify(`Akses ke "${liveTenant.name}" dihentikan karena tenant telah dihapus.`, 'error');
         }
       },
       () => {
@@ -384,9 +391,13 @@ function AppWorkspace({
 
   const activeTenant = activeTenantId ? tenantsMap[activeTenantId] || null : null;
   const activeTenantLogoUrl = activeTenantId ? tenantLogosMap[activeTenantId] || null : null;
+  const activeSubscriptionEval = useMemo(
+    () => evaluateTenantSubscription(activeTenant),
+    [activeTenant],
+  );
 
   const refreshTenantData = useCallback(async () => {
-    if (!activeTenantId || !activeMembership) return;
+    if (!activeTenantId || !activeMembership || !activeSubscriptionEval.isOperational) return;
     setTenantLoading(true);
     try {
       if (activeMembership.role === 'investor') {
@@ -505,13 +516,18 @@ function AppWorkspace({
     } finally {
       setTenantLoading(false);
     }
-  }, [activeTenantId, activeMembership, notify]);
+  }, [activeTenantId, activeMembership, activeSubscriptionEval.isOperational, notify]);
 
   useEffect(() => {
-    if (viewMode === 'tenant_workspace' && activeTenantId && activeMembership) {
+    if (
+      viewMode === 'tenant_workspace' &&
+      activeTenantId &&
+      activeMembership &&
+      activeSubscriptionEval.isOperational
+    ) {
       void refreshTenantData();
     }
-  }, [viewMode, activeTenantId, activeMembership, refreshTenantData]);
+  }, [viewMode, activeTenantId, activeMembership, activeSubscriptionEval.isOperational, refreshTenantData]);
 
   const financialSummary = useMemo(
     () =>
@@ -737,9 +753,9 @@ function AppWorkspace({
           registrationEligibility={registrationEligibility}
           onSelectTenant={(tid) => {
             const targetTenant = tenantsMap[tid];
-            if (targetTenant && ((targetTenant.status !== 'active' && targetTenant.status !== 'trial') || targetTenant.deleted)) {
+            if (targetTenant && (targetTenant.deleted || targetTenant.status === 'deleted')) {
               notify(
-                `Tenant "${targetTenant.name}" sedang berstatus ${targetTenant.status.toUpperCase()} dan tidak dapat diakses.`,
+                `Tenant "${targetTenant.name}" telah dihapus dan tidak dapat diakses.`,
                 'error',
               );
               return;
@@ -792,6 +808,170 @@ function AppWorkspace({
           }}
           onNotify={notify}
         />
+      ) : activeTenant && activeMembership && !activeSubscriptionEval.isOperational ? (
+        (() => {
+          const matchedPlan = plans.find((p) => p.planId === activeTenant.planId);
+          const cycle = activeTenant.billingCycle === 'annual' ? 'annual' : 'monthly';
+          const renewAmount = matchedPlan
+            ? cycle === 'annual'
+              ? matchedPlan.annualPrice
+              : matchedPlan.monthlyPrice
+            : 0;
+          const renewRef = `REN-${activeTenant.tenantId.slice(0, 6).toUpperCase()}-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}`;
+          const waRenewalUrl = buildFounderWhatsAppUrl({
+            platformSettings,
+            userName: activeMembership.displayName || platformUser?.displayName || user.displayName || user.email || undefined,
+            userEmail: user.email || undefined,
+            companyName: activeTenant.name,
+            planName: matchedPlan?.name || activeTenant.planId,
+            billingCycle: cycle,
+            amount: renewAmount,
+            referenceCode: renewRef,
+            purpose: 'renewal',
+            expiredAtLabel: activeSubscriptionEval.endDateLabel,
+          });
+
+          return (
+            <div className="min-h-screen bg-[#F6F9F7] dark:bg-[#07130E] text-[#111C17] dark:text-[#EDF3EF] flex flex-col">
+              <header className="w-full bg-white/95 dark:bg-[#0D1E17]/95 backdrop-blur-xl border-b border-[#E5ECE7] dark:border-[#1B3529]">
+                <div className="max-w-5xl mx-auto px-5 h-16 flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <TenantLogo tenantName={activeTenant.name} logoUrl={activeTenantLogoUrl} size="sm" />
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-[#0C3B2E] dark:text-[#EAF3ED] truncate">{activeTenant.name}</div>
+                      <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">FARMO HUB · Status Akses Workspace</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('auth')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl border border-[#DCE5DF] dark:border-[#244435] bg-white dark:bg-[#10241C] hover:bg-[#F2F6F3] dark:hover:bg-[#173227]"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      Ganti Workspace
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void logOut()}
+                      className="px-3.5 py-2 text-xs font-semibold rounded-xl border border-[#DCE5DF] dark:border-[#244435] text-[#5B6D62] hover:bg-[#F2F6F3] dark:hover:bg-[#173227]"
+                    >
+                      Keluar
+                    </button>
+                  </div>
+                </div>
+              </header>
+
+              <main className="flex-1 flex items-center justify-center p-5 sm:p-8">
+                <section className="w-full max-w-xl rounded-[28px] bg-white/95 dark:bg-[#0D1F18]/95 border border-amber-200/80 dark:border-amber-900/60 shadow-[0_24px_64px_-20px_rgba(10,49,38,0.14)] p-6 sm:p-9 space-y-6">
+                  <div className="flex items-start gap-4">
+                    <div className="w-12 h-12 rounded-2xl bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                      <Lock className="w-6 h-6" />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wide bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300">
+                        {activeSubscriptionEval.isExpired ? 'Langganan Berakhir (Workspace Terkunci)' : `Workspace ${activeSubscriptionEval.effectiveStatus.toUpperCase()}`}
+                      </span>
+                      <h1 className="text-xl sm:text-2xl font-extrabold text-[#0C3B2E] dark:text-[#EAF3ED] mt-1.5">
+                        Akses Operasional {activeTenant.name} Sementara Terkunci
+                      </h1>
+                      <p className="text-xs sm:text-sm text-[#5B6D62] dark:text-[#96AEA0] mt-1.5 leading-relaxed">
+                        {activeSubscriptionEval.lockReason}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Subscription Summary */}
+                  <div className="rounded-2xl bg-[#F4F7F5] dark:bg-[#10241C] border border-[#E2EAE4] dark:border-[#1E3B2E] divide-y divide-[#E4ECE7] dark:divide-[#1B3529] text-xs">
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <span className="text-[#5B6D62] dark:text-[#96AEA0]">Perusahaan / Tenant</span>
+                      <strong className="text-[#0C3B2E] dark:text-[#EAF3ED]">{activeTenant.name}</strong>
+                    </div>
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <span className="text-[#5B6D62] dark:text-[#96AEA0]">Paket &amp; Siklus</span>
+                      <strong className="text-[#0C3B2E] dark:text-[#EAF3ED]">
+                        {matchedPlan?.name || activeTenant.planId} ({cycle === 'annual' ? 'Tahunan' : 'Bulanan'})
+                      </strong>
+                    </div>
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <span className="text-[#5B6D62] dark:text-[#96AEA0]">Periode Sebelumnya (WIB)</span>
+                      <strong className="font-mono text-[#0C3B2E] dark:text-[#EAF3ED]">
+                        {activeSubscriptionEval.startDateLabel} — {activeSubscriptionEval.endDateLabel}
+                      </strong>
+                    </div>
+                    {renewAmount > 0 && (
+                      <div className="px-4 py-3 flex items-center justify-between gap-4">
+                        <span className="text-[#5B6D62] dark:text-[#96AEA0]">Estimasi Perpanjangan</span>
+                        <strong className="text-[#0C3B2E] dark:text-[#86E0B3]">{formatIdr(renewAmount)}</strong>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Data Safety Guarantee */}
+                  <div className="rounded-2xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/35 p-4 flex items-start gap-3 text-xs text-emerald-950 dark:text-emerald-200">
+                    <ShieldCheck className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    <div className="leading-relaxed">
+                      <strong>Data Anda Tetap Aman &amp; Tidak Dihapus.</strong> Seluruh catatan transaksi, jurnal akuntansi, data produksi kumbung, inventaris, investor, dan akun tim tetap tersimpan utuh. Workspace akan terbuka kembali secara otomatis segera setelah Founder memverifikasi perpanjangan langganan.
+                    </div>
+                  </div>
+
+                  {/* Manual Transfer Info */}
+                  {platformSettings?.bankAccountNumber && (
+                    <div className="rounded-2xl border border-[#DCE8E0] dark:border-[#1E3B2E] bg-[#F7FBF8] dark:bg-[#0B1C15] p-4 text-xs space-y-1.5">
+                      <div className="font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">Rekening Transfer Manual Perpanjangan</div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[#30453A] dark:text-[#C5DACD]">
+                        <span>
+                          {platformSettings.bankName || 'Bank'} ·{' '}
+                          <code className="font-mono font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                            {platformSettings.bankAccountNumber}
+                          </code>{' '}
+                          {platformSettings.bankAccountHolder && `a.n. ${platformSettings.bankAccountHolder}`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(platformSettings.bankAccountNumber || '');
+                            notify('Nomor rekening disalin.');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF4F1] dark:hover:bg-[#173227]"
+                        >
+                          <Copy className="w-3 h-3" />
+                          Salin
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">
+                        Lampirkan bukti transfer langsung pada chat WhatsApp Founder (Ref: <code className="font-mono">{renewRef}</code>).
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Actions */}
+                  <div className="flex flex-col sm:flex-row gap-3 pt-1">
+                    <a
+                      href={waRenewalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex-1 inline-flex items-center justify-center gap-2 py-3 px-5 rounded-full bg-[#16794B] hover:bg-[#12623D] text-white text-xs sm:text-sm font-semibold shadow-[0_12px_24px_-10px_rgba(22,121,75,0.55)] transition-colors whitespace-nowrap"
+                    >
+                      <MessageCircle className="w-4 h-4 shrink-0" />
+                      <span>Perpanjang via WhatsApp Founder</span>
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-85" />
+                    </a>
+                    {platformUser && ['founder', 'platform_admin'].includes(platformUser.platformRole) && (
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('founder_center')}
+                        className="px-5 py-3 rounded-full border border-[#0C3B2E] dark:border-[#6D9773] text-[#0C3B2E] dark:text-[#86E0B3] text-xs font-semibold hover:bg-[#EFF5F1] dark:hover:bg-[#132920] whitespace-nowrap"
+                      >
+                        Buka Founder Console
+                      </button>
+                    )}
+                  </div>
+                </section>
+              </main>
+            </div>
+          );
+        })()
       ) : activeTenant && activeMembership ? (
         <div className="h-[100dvh] overflow-hidden flex bg-[#F6F8F6] dark:bg-[#081510] text-[#111C17] dark:text-[#EDF3EF]">
           <NestedSidebar
@@ -909,6 +1089,40 @@ function AppWorkspace({
                 </div>
               </div>
             </header>
+
+            {/* Subscription Expiring-Soon Warning Banner (7d / 3d / 1d WIB) */}
+            {activeSubscriptionEval.isExpiringSoon && (
+              <div
+                role="status"
+                className={`px-5 py-2.5 border-b text-xs flex flex-wrap items-center justify-between gap-3 ${
+                  activeSubscriptionEval.warningLevel === '1d'
+                    ? 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-900/60 text-red-900 dark:text-red-200'
+                    : activeSubscriptionEval.warningLevel === '3d'
+                      ? 'bg-orange-50 dark:bg-orange-950/50 border-orange-200 dark:border-orange-900/60 text-orange-900 dark:text-orange-200'
+                      : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900/60 text-amber-950 dark:text-amber-200'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>
+                    Masa berlaku langganan <strong>{activeTenant.name}</strong> akan berakhir{' '}
+                    <strong>
+                      {activeSubscriptionEval.daysRemaining !== null && activeSubscriptionEval.daysRemaining <= 1
+                        ? 'hari ini / besok'
+                        : `dalam ${activeSubscriptionEval.daysRemaining} hari`}
+                    </strong>{' '}
+                    ({activeSubscriptionEval.endDateLabel} WIB). Perpanjang sebelum masa berlaku habis agar akses operasional tidak terkunci.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveRoute({ main: 'settings', sub: 'subscription' })}
+                  className="px-3 py-1 rounded-full bg-[#0C3B2E] text-white font-semibold hover:bg-[#145240] whitespace-nowrap shrink-0"
+                >
+                  Info Perpanjangan
+                </button>
+              </div>
+            )}
 
             <main className="flex-1 p-5 lg:p-7 max-w-[1440px] w-full mx-auto">
               {tenantLoading ? (
@@ -1129,6 +1343,7 @@ function AppWorkspace({
                       }
                       onSubTabChange={(sub) => setActiveRoute({ main: 'settings', sub })}
                       plans={plans}
+                      platformSettings={platformSettings}
                       transactions={transactions}
                       production={production}
                       investors={investors}

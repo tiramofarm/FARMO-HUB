@@ -14,10 +14,13 @@ import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxi
 import {
   ArrowLeft,
   Ban,
+  CalendarClock,
   Check,
   CheckCircle2,
   Megaphone,
+  MessageCircle,
   Pencil,
+  RefreshCw,
   Shield,
   ShieldCheck,
   Trash2,
@@ -30,6 +33,7 @@ import {
   changePlatformUserStatusViaApi,
   changeTenantStatusViaApi,
   createPlatformUserViaApi,
+  manageTenantSubscriptionViaApi,
   purgeDeletedTenantViaApi,
   rejectTenantRequestViaApi,
   softDeletePlatformUserViaApi,
@@ -39,7 +43,13 @@ import {
 } from '../services/governanceService';
 import { formatIdr, generateDocId } from '../lib/formatters';
 import { safeNumber } from '../lib/firestoreSanitize';
+import {
+  DEFAULT_FOUNDER_WHATSAPP,
+  evaluateTenantSubscription,
+  formatJakartaDate,
+} from '../lib/subscriptionUtils';
 import type {
+  BillingCycle,
   FeatureFlag,
   PlatformAnnouncement,
   PlatformBackupTelemetry,
@@ -48,6 +58,7 @@ import type {
   PlatformSetting,
   PlatformUser,
   SubscriptionPlan,
+  SubscriptionStatus,
   SupportTicket,
   Tenant,
   TenantRequest,
@@ -58,8 +69,10 @@ import { LoadingIndicator } from './branding/LoadingIndicator';
 import { formatBytes } from '../services/backupService';
 import { SearchableDropdown } from './shared/SearchableDropdown';
 import {
+  ApproveTenantRequestModal,
   EditPlatformUserModal,
   EditTenantModal,
+  ManageTenantSubscriptionModal,
   PlatformUserActionConfirmModal,
   RowActionMenu,
   TenantPermanentPurgeModal,
@@ -115,9 +128,21 @@ export function FounderControlCenter({
   const [staffRole, setStaffRole] = useState<'platform_admin' | 'support_admin'>('support_admin');
   const [staffSearch, setStaffSearch] = useState('');
   const [staffStatusFilter, setStaffStatusFilter] = useState<'all' | 'active' | 'inactive' | 'deleted'>('all');
-  const [tenantStatusFilter, setTenantStatusFilter] = useState<'all' | 'operational' | 'inactive' | 'deleted'>('all');
+  const [tenantStatusFilter, setTenantStatusFilter] = useState<
+    'all' | 'operational' | 'expiring_soon' | 'expired' | 'inactive' | 'deleted'
+  >('all');
+
+  // Founder Manual Payment & WhatsApp Settings form
+  const [waNumberInput, setWaNumberInput] = useState(DEFAULT_FOUNDER_WHATSAPP);
+  const [bankNameInput, setBankNameInput] = useState('');
+  const [bankAccountInput, setBankAccountInput] = useState('');
+  const [bankHolderInput, setBankHolderInput] = useState('');
+  const [paymentNoteInput, setPaymentNoteInput] = useState('');
+  const [savingPaymentCfg, setSavingPaymentCfg] = useState(false);
 
   // Governance Modals state
+  const [approvingRequest, setApprovingRequest] = useState<TenantRequest | null>(null);
+  const [managingSubscriptionTenant, setManagingSubscriptionTenant] = useState<Tenant | null>(null);
   const [editingTenant, setEditingTenant] = useState<Tenant | null>(null);
   const [tenantStatusConfirm, setTenantStatusConfirm] = useState<{
     tenant: Tenant;
@@ -162,7 +187,18 @@ export function FounderControlCenter({
       setAnnouncements(annSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformAnnouncement, 'id'>) })));
       setFlags(flagsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FeatureFlag, 'id'>) })));
       const globalSetting = settingsSnap.docs.find((d) => d.id === 'global');
-      if (globalSetting) setSettings(globalSetting.data() as PlatformSetting);
+      if (globalSetting) {
+        const sData = globalSetting.data() as PlatformSetting;
+        setSettings(sData);
+        setWaNumberInput(sData.founderWhatsapp || DEFAULT_FOUNDER_WHATSAPP);
+        setBankNameInput(sData.bankName || 'Bank BCA');
+        setBankAccountInput(sData.bankAccountNumber || '');
+        setBankHolderInput(sData.bankAccountHolder || 'FARMO HUB / Tiramo Farm');
+        setPaymentNoteInput(
+          sData.manualPaymentInstructions ||
+            'Lakukan transfer sesuai nominal paket ke rekening resmi Founder, lalu klik tombol Konfirmasi via WhatsApp dan lampirkan bukti transfer di chat WhatsApp.',
+        );
+      }
 
       if (isFounder || platformUser.platformRole === 'platform_admin') {
         const [reqSnap, staffSnap, paySnap, auditSnap, bkpTelSnap] = await Promise.all([
@@ -193,10 +229,16 @@ export function FounderControlCenter({
 
   const metrics = useMemo(() => {
     const planMap = Object.fromEntries(plans.map((p) => [p.planId, p]));
-    const activeTenants = tenants.filter((t) => t.status === 'active');
-    const trialTenants = tenants.filter((t) => t.status === 'trial');
-    const suspendedTenants = tenants.filter((t) => t.status === 'suspended');
-    const pendingReq = requests.filter((r) => r.status === 'pending');
+    const evaluated = tenants.map((t) => ({ tenant: t, sub: evaluateTenantSubscription(t) }));
+    const activeTenants = evaluated.filter((x) => x.sub.isOperational && x.tenant.status === 'active').map((x) => x.tenant);
+    const trialTenants = evaluated.filter((x) => x.sub.isOperational && x.tenant.status === 'trial').map((x) => x.tenant);
+    const expiringSoonTenants = evaluated.filter((x) => x.sub.isOperational && x.sub.isExpiringSoon);
+    const expiredTenants = evaluated.filter((x) => x.sub.isExpired);
+    const suspendedTenants = evaluated.filter(
+      (x) => !x.sub.isExpired && (x.tenant.status === 'suspended' || x.tenant.status === 'inactive' || x.tenant.status === 'cancelled'),
+    );
+    const pendingPaymentReqs = requests.filter((r) => r.status === 'pending' || r.status === 'pending_payment');
+    const pendingVerificationReqs = requests.filter((r) => r.status === 'pending_verification');
 
     const mrr = activeTenants.reduce((sum, t) => {
       const plan = planMap[t.planId];
@@ -218,11 +260,14 @@ export function FounderControlCenter({
     });
 
     return {
-      totalTenants: tenants.length,
+      totalTenants: tenants.filter((t) => !t.deleted && t.status !== 'deleted').length,
       activeCount: activeTenants.length,
       trialCount: trialTenants.length,
+      expiringSoonCount: expiringSoonTenants.length,
+      expiredCount: expiredTenants.length,
       suspendedCount: suspendedTenants.length,
-      pendingRequestsCount: pendingReq.length,
+      pendingRequestsCount: pendingPaymentReqs.length,
+      pendingVerificationCount: pendingVerificationReqs.length,
       mrr,
       arr: mrr * 12,
       totalUsers,
@@ -337,23 +382,124 @@ export function FounderControlCenter({
     }
   };
 
-  const handleApproveRequest = async (req: TenantRequest) => {
+  const handleConfirmApproveRequest = async (payload: {
+    requestId: string;
+    planId: string;
+    billingCycle: BillingCycle;
+    amount: number;
+    startDate: string;
+    endDate: string;
+    initialStatus: 'active' | 'trial';
+    verificationNotes: string;
+  }) => {
     try {
-      const res = await approveTenantRequestViaApi(req.id);
+      const res = await approveTenantRequestViaApi(payload.requestId, {
+        planId: payload.planId,
+        billingCycle: payload.billingCycle,
+        amount: payload.amount,
+        startDate: payload.startDate,
+        endDate: payload.endDate,
+        initialStatus: payload.initialStatus,
+        verificationNotes: payload.verificationNotes,
+      });
       setRequests((prev) =>
-        prev.map((r) => (r.id === req.id ? { ...r, status: 'approved', reviewedBy: user.uid } : r)),
+        prev.map((r) =>
+          r.id === payload.requestId
+            ? {
+                ...r,
+                status: 'approved',
+                reviewedBy: user.uid,
+                verificationNotes: payload.verificationNotes,
+                approvedTenantId: res.tenantId,
+              }
+            : r,
+        ),
       );
       setTenants((prev) => [res.tenant, ...prev]);
-      onNotify(`Tenant "${req.companyName}" disetujui dan workspace berhasil dibuat.`);
-      void refreshAuditLogsOnly();
+      onNotify(
+        `Pembayaran diverifikasi! Tenant "${res.tenant.name}" aktif hingga ${formatJakartaDate(payload.endDate)} WIB.`,
+      );
+      void loadAllPlatformData();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Gagal menyetujui permohonan.', 'error');
+      throw err;
+    }
+  };
+
+  const handleManageSubscription = async (payload: {
+    tenantId: string;
+    mode: 'renew' | 'set_dates' | 'set_status';
+    planId?: string;
+    billingCycle?: BillingCycle;
+    startDate?: string;
+    endDate?: string;
+    durationDays?: number;
+    status?: SubscriptionStatus;
+    paymentStatus?: 'unpaid' | 'pending_verification' | 'paid' | 'rejected';
+    amount?: number;
+    verificationNotes?: string;
+    reason?: string;
+  }) => {
+    try {
+      const res = await manageTenantSubscriptionViaApi(payload);
+      setTenants((prev) =>
+        prev.map((t) => (t.tenantId === payload.tenantId ? { ...t, ...res.tenant } : t)),
+      );
+      onNotify(
+        payload.mode === 'renew'
+          ? `Langganan "${res.tenant.name}" berhasil diperpanjang hingga ${formatJakartaDate(res.tenant.subscriptionEndsAt)} WIB.`
+          : `Pengaturan langganan "${res.tenant.name}" berhasil diperbarui.`,
+      );
+      void loadAllPlatformData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal memperbarui langganan tenant.', 'error');
+      throw err;
+    }
+  };
+
+  const handleSaveManualPaymentSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isFounder) return;
+    setSavingPaymentCfg(true);
+    try {
+      await setDoc(
+        doc(db, 'platform_settings', 'global'),
+        {
+          founderWhatsapp: waNumberInput.trim(),
+          bankName: bankNameInput.trim(),
+          bankAccountNumber: bankAccountInput.trim(),
+          bankAccountHolder: bankHolderInput.trim(),
+          manualPaymentInstructions: paymentNoteInput.trim(),
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+      await logPlatformAudit({
+        actorUid: user.uid,
+        actorEmail: user.email ?? '',
+        action: 'UPDATE_MANUAL_PAYMENT_CONFIG',
+        module: 'Platform Settings',
+        targetId: 'global',
+        beforeSummary: settings?.founderWhatsapp || '-',
+        afterSummary: `WA=${waNumberInput.trim()}; Bank=${bankNameInput.trim()} ${bankAccountInput.trim()}`,
+        reason: 'Pembaruan konfigurasi transfer manual & WhatsApp Founder',
+      });
+      onNotify('Pengaturan rekening transfer manual & WhatsApp Founder berhasil disimpan.');
+      void loadAllPlatformData();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, 'platform_settings/global');
+    } finally {
+      setSavingPaymentCfg(false);
     }
   };
 
   const handleRejectRequest = async (req: TenantRequest) => {
     try {
-      await rejectTenantRequestViaApi(req.id, 'Ditolak oleh administrator platform');
+      await rejectTenantRequestViaApi(
+        req.id,
+        'Ditolak oleh Founder — silakan hubungi WhatsApp Founder untuk klarifikasi pembayaran.',
+      );
       setRequests((prev) =>
         prev.map((r) => (r.id === req.id ? { ...r, status: 'rejected', reviewedBy: user.uid } : r)),
       );
@@ -373,6 +519,8 @@ export function FounderControlCenter({
         description: editingPlan.description,
         monthlyPrice: Math.max(0, safeNumber(editingPlan.monthlyPrice)),
         annualPrice: Math.max(0, safeNumber(editingPlan.annualPrice)),
+        monthlyDurationDays: Math.max(1, Math.round(safeNumber(editingPlan.monthlyDurationDays, 30))),
+        annualDurationDays: Math.max(1, Math.round(safeNumber(editingPlan.annualDurationDays, 365))),
         trialDays: Math.max(0, Math.round(safeNumber(editingPlan.trialDays))),
         maxUsers: Math.max(1, Math.round(safeNumber(editingPlan.maxUsers, 1))),
         maxLocations: Math.max(1, Math.round(safeNumber(editingPlan.maxLocations, 1))),
@@ -530,14 +678,21 @@ export function FounderControlCenter({
       t.email.toLowerCase().includes(q) ||
       t.ownerEmail.toLowerCase().includes(q);
     if (!matchesSearch) return false;
+    const sub = evaluateTenantSubscription(t);
     if (tenantStatusFilter === 'operational') {
-      return (t.status === 'active' || t.status === 'trial') && !t.deleted;
+      return sub.isOperational;
+    }
+    if (tenantStatusFilter === 'expiring_soon') {
+      return sub.isOperational && sub.isExpiringSoon;
+    }
+    if (tenantStatusFilter === 'expired') {
+      return sub.isExpired;
     }
     if (tenantStatusFilter === 'inactive') {
-      return (t.status === 'inactive' || t.status === 'suspended' || t.status === 'past_due') && !t.deleted;
+      return !sub.isOperational && !sub.isExpired && sub.effectiveStatus !== 'deleted';
     }
     if (tenantStatusFilter === 'deleted') {
-      return t.status === 'deleted' || t.deleted === true;
+      return sub.effectiveStatus === 'deleted';
     }
     return true;
   });
@@ -558,31 +713,50 @@ export function FounderControlCenter({
   });
 
   const renderTenantStatusBadge = (t: Tenant) => {
-    if (t.status === 'deleted' || t.deleted) {
+    const sub = evaluateTenantSubscription(t);
+    if (sub.effectiveStatus === 'deleted') {
       return (
         <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900/60">
           Dihapus
         </span>
       );
     }
-    if (t.status === 'active') {
+    if (sub.effectiveStatus === 'expired') {
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900/60">
+          Kedaluwarsa (Terkunci)
+        </span>
+      );
+    }
+    if (sub.effectiveStatus === 'expiring_soon') {
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
+          Segera Berakhir ({sub.daysRemaining}h)
+        </span>
+      );
+    }
+    if (sub.effectiveStatus === 'active') {
       return (
         <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-[#0C3B2E] dark:text-[#86C390] border border-emerald-200 dark:border-emerald-900/60">
           Aktif
         </span>
       );
     }
-    if (t.status === 'trial') {
+    if (sub.effectiveStatus === 'trial') {
       return (
         <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-900/60">
           Trial
         </span>
       );
     }
-    if (t.status === 'inactive' || t.status === 'suspended') {
+    if (sub.effectiveStatus === 'inactive' || sub.effectiveStatus === 'suspended' || sub.effectiveStatus === 'cancelled') {
       return (
         <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
-          {t.status === 'inactive' ? 'Nonaktif' : 'Ditangguhkan'}
+          {sub.effectiveStatus === 'inactive'
+            ? 'Nonaktif'
+            : sub.effectiveStatus === 'cancelled'
+              ? 'Dibatalkan'
+              : 'Ditangguhkan'}
         </span>
       );
     }
@@ -601,8 +775,19 @@ export function FounderControlCenter({
 
     return [
       {
+        key: 'subscription',
+        label: 'Kelola Langganan & Perpanjang',
+        icon: <CalendarClock className="w-3.5 h-3.5" />,
+        tone: 'positive',
+        disabled: !isPlatformAdminOrFounder || isDeleted,
+        disabledReason: isDeleted
+          ? 'Tenant sudah dihapus.'
+          : 'Hanya Founder / Platform Admin yang dapat mengelola langganan.',
+        onClick: () => setManagingSubscriptionTenant(t),
+      },
+      {
         key: 'edit',
-        label: 'Edit Informasi',
+        label: 'Edit Profil Perusahaan',
         icon: <Pencil className="w-3.5 h-3.5" />,
         disabled: !isPlatformAdminOrFounder || isDeleted,
         disabledReason: isDeleted
@@ -824,10 +1009,30 @@ export function FounderControlCenter({
             {tab === 'overview' && (
               <div className="space-y-6">
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                  <KpiMetric label="Total Tenant" value={String(metrics.totalTenants)} meta={`${metrics.activeCount} Aktif · ${metrics.trialCount} Trial`} tone="positive" />
-                  <KpiMetric label="MRR (Estimasi Langganan)" value={formatIdr(metrics.mrr)} meta={`ARR: ${formatIdr(metrics.arr)}`} tone="positive" />
-                  <KpiMetric label="Pengguna Platform" value={String(metrics.totalUsers)} meta={`${metrics.pendingRequestsCount} Pengajuan Pending`} />
-                  <KpiMetric label="Konsumsi Storage & AI" value={`${metrics.totalStorageMb} MB`} meta={`${metrics.totalAiTokens.toLocaleString('id-ID')} token AI · ${metrics.openTickets} Tiket`} />
+                  <KpiMetric
+                    label="Tenant Aktif & Trial"
+                    value={String(metrics.activeCount + metrics.trialCount)}
+                    meta={`${metrics.activeCount} Aktif · ${metrics.trialCount} Trial (dari ${metrics.totalTenants})`}
+                    tone="positive"
+                  />
+                  <KpiMetric
+                    label="Segera Berakhir (≤7 Hari)"
+                    value={String(metrics.expiringSoonCount)}
+                    meta={`${metrics.expiredCount} Kedaluwarsa · ${metrics.suspendedCount} Nonaktif`}
+                    tone={metrics.expiringSoonCount > 0 || metrics.expiredCount > 0 ? 'warning' : 'neutral'}
+                  />
+                  <KpiMetric
+                    label="Menunggu Verifikasi Bayar"
+                    value={String(metrics.pendingVerificationCount)}
+                    meta={`${metrics.pendingRequestsCount} Menunggu Transfer Manual`}
+                    tone={metrics.pendingVerificationCount > 0 ? 'warning' : 'neutral'}
+                  />
+                  <KpiMetric
+                    label="MRR (Estimasi Langganan)"
+                    value={formatIdr(metrics.mrr)}
+                    meta={`ARR: ${formatIdr(metrics.arr)} · ${metrics.totalUsers} User`}
+                    tone="positive"
+                  />
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -845,13 +1050,15 @@ export function FounderControlCenter({
                     </div>
                   </PanelCard>
 
-                  <PanelCard title="Konfigurasi Registrasi & Gateway" subtitle="Kendali sistem oleh Founder">
+                  <PanelCard title="Konfigurasi Registrasi & Pembayaran Manual" subtitle="Ditampilkan otomatis ke pendaftar & layar perpanjangan">
                     <div className="space-y-4 text-xs">
                       <div className="flex items-center justify-between py-2 border-b border-[#EBF0EC] dark:border-[#183025]">
                         <div>
                           <div className="font-semibold">Mode Registrasi Tenant</div>
                           <div className="text-[#5B6D62]">
-                            {settings?.registrationMode === 'automatic' ? 'Otomatis (Direct Trial)' : 'Approval Required'}
+                            {settings?.registrationMode === 'automatic'
+                              ? 'Otomatis (Direct Trial)'
+                              : 'Transfer Manual + Verifikasi Founder'}
                           </div>
                         </div>
                         {isFounder && (
@@ -864,14 +1071,70 @@ export function FounderControlCenter({
                           </button>
                         )}
                       </div>
-                      <div className="flex items-center justify-between py-2 border-b border-[#EBF0EC] dark:border-[#183025]">
-                        <span>Payment Gateway</span>
-                        <span className="font-semibold uppercase">{settings?.paymentGatewayProvider || 'midtrans'}</span>
-                      </div>
-                      <div className="flex items-center justify-between py-2">
-                        <span>Tenant Suspended</span>
-                        <span className="font-mono font-semibold">{metrics.suspendedCount}</span>
-                      </div>
+
+                      <form onSubmit={handleSaveManualPaymentSettings} className="space-y-2.5">
+                        <div>
+                          <label className="block font-medium mb-1">WhatsApp Founder (628xxx)</label>
+                          <input
+                            value={waNumberInput}
+                            onChange={(e) => setWaNumberInput(e.target.value)}
+                            placeholder="6281234567890"
+                            disabled={!isFounder}
+                            className="w-full px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block font-medium mb-1">Nama Bank</label>
+                            <input
+                              value={bankNameInput}
+                              onChange={(e) => setBankNameInput(e.target.value)}
+                              placeholder="BCA / BRI / Mandiri"
+                              disabled={!isFounder}
+                              className="w-full px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                            />
+                          </div>
+                          <div>
+                            <label className="block font-medium mb-1">No. Rekening</label>
+                            <input
+                              value={bankAccountInput}
+                              onChange={(e) => setBankAccountInput(e.target.value)}
+                              placeholder="1234567890"
+                              disabled={!isFounder}
+                              className="w-full px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block font-medium mb-1">Atas Nama Rekening</label>
+                          <input
+                            value={bankHolderInput}
+                            onChange={(e) => setBankHolderInput(e.target.value)}
+                            placeholder="PT FARMO HUB / Founder"
+                            disabled={!isFounder}
+                            className="w-full px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-medium mb-1">Instruksi Transfer Manual</label>
+                          <textarea
+                            rows={2}
+                            value={paymentNoteInput}
+                            onChange={(e) => setPaymentNoteInput(e.target.value)}
+                            disabled={!isFounder}
+                            className="w-full px-3 py-1.5 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+                          />
+                        </div>
+                        {isFounder && (
+                          <button
+                            type="submit"
+                            disabled={savingPaymentCfg}
+                            className="w-full py-2 rounded-lg bg-[#0C3B2E] text-white font-semibold hover:bg-[#145240] disabled:opacity-50"
+                          >
+                            {savingPaymentCfg ? 'Menyimpan...' : 'Simpan Info Transfer & WhatsApp'}
+                          </button>
+                        )}
+                      </form>
                     </div>
                   </PanelCard>
                 </div>
@@ -880,31 +1143,61 @@ export function FounderControlCenter({
 
             {tab === 'tenants' && (
               <div className="space-y-6">
-                {requests.filter((r) => r.status === 'pending').length > 0 && (
-                  <PanelCard title="Pengajuan Tenant Menunggu Persetujuan">
+                {requests.filter((r) =>
+                  ['pending', 'pending_payment', 'pending_verification'].includes(r.status),
+                ).length > 0 && (
+                  <PanelCard
+                    title="Antrian Registrasi & Verifikasi Pembayaran Manual"
+                    subtitle="Periksa transfer yang masuk melalui WhatsApp, lalu tentukan tanggal mulai & berakhir langganan saat mengaktifkan workspace"
+                  >
                     <div className="divide-y divide-[#EBF0EC] dark:divide-[#183025]">
                       {requests
-                        .filter((r) => r.status === 'pending')
+                        .filter((r) =>
+                          ['pending', 'pending_payment', 'pending_verification'].includes(r.status),
+                        )
                         .map((req) => (
-                          <div key={req.id} className="py-3 flex flex-wrap items-center justify-between gap-4">
-                            <div>
-                              <div className="text-sm font-semibold">{req.companyName}</div>
-                              <div className="text-xs text-[#5B6D62]">
-                                {req.email} · {req.phone} · Paket {req.planId}
+                          <div key={req.id} className="py-3.5 flex flex-wrap items-center justify-between gap-4">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                                  {req.companyName}
+                                </span>
+                                {req.referenceCode && (
+                                  <span className="px-2 py-0.5 rounded font-mono text-[10px] bg-[#EFF3F0] dark:bg-[#152B21] text-[#0C3B2E] dark:text-[#C5E4CC]">
+                                    {req.referenceCode}
+                                  </span>
+                                )}
+                                {req.status === 'pending_verification' ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                                    <MessageCircle className="w-3 h-3" />
+                                    Konfirmasi WA Masuk · Menunggu Verifikasi
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                                    Menunggu Transfer Manual
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-xs text-[#5B6D62] dark:text-[#96AEA0]">
+                                {req.fullName ? `${req.fullName} · ` : ''}
+                                {req.email} · {req.phone || '-'} · Paket{' '}
+                                <strong className="uppercase">{req.planId.replace('plan_', '')}</strong> (
+                                {req.billingCycle === 'annual' ? 'Tahunan' : 'Bulanan'}
+                                {typeof req.amount === 'number' && req.amount > 0 ? ` · ${formatIdr(req.amount)}` : ''})
                               </div>
                             </div>
                             <div className="flex items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => handleApproveRequest(req)}
-                                className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white"
+                                onClick={() => setApprovingRequest(req)}
+                                className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#0C3B2E] text-white hover:bg-[#145240]"
                               >
-                                Setujui &amp; Aktifkan
+                                Verifikasi &amp; Aktifkan
                               </button>
                               <button
                                 type="button"
                                 onClick={() => handleRejectRequest(req)}
-                                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-red-300 text-red-700"
+                                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-red-300 text-red-700 hover:bg-red-50"
                               >
                                 Tolak
                               </button>
@@ -916,15 +1209,17 @@ export function FounderControlCenter({
                 )}
 
                 <PanelCard
-                  title="Daftar Perusahaan (Tenants)"
-                  subtitle="Aksi tata kelola: Edit, Aktifkan, Nonaktifkan, Soft Delete, dan Hapus Permanen (khusus Founder pada tenant berstatus Dihapus)"
+                  title="Daftar Perusahaan (Tenants) & Status Langganan"
+                  subtitle="Masa aktif dihitung berbasis server-time (tampilan WIB / Asia/Jakarta). Workspace kedaluwarsa terkunci otomatis tanpa menghapus data."
                   action={
                     <div className="flex flex-wrap items-center gap-2">
-                      <div className="inline-flex items-center rounded-lg border border-[#D4DFD7] dark:border-[#244435] p-0.5 text-[11px]">
+                      <div className="inline-flex items-center rounded-lg border border-[#D4DFD7] dark:border-[#244435] p-0.5 text-[11px] overflow-x-auto">
                         {(
                           [
                             ['all', 'Semua'],
                             ['operational', 'Aktif/Trial'],
+                            ['expiring_soon', 'Segera Berakhir'],
+                            ['expired', 'Kedaluwarsa'],
                             ['inactive', 'Nonaktif'],
                             ['deleted', 'Dihapus'],
                           ] as const
@@ -933,7 +1228,7 @@ export function FounderControlCenter({
                             key={fKey}
                             type="button"
                             onClick={() => setTenantStatusFilter(fKey)}
-                            className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                            className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap transition-colors ${
                               tenantStatusFilter === fKey
                                 ? 'bg-[#0C3B2E] text-white'
                                 : 'text-[#5B6D62] dark:text-[#96AEA0] hover:text-[#0C3B2E]'
@@ -958,9 +1253,9 @@ export function FounderControlCenter({
                         <tr className="border-b border-[#EBF0EC] dark:border-[#183025] text-[#5B6D62]">
                           <th className="py-2.5 pr-4">Perusahaan</th>
                           <th className="py-2.5 pr-4">Paket &amp; Siklus</th>
+                          <th className="py-2.5 pr-4">Masa Aktif (WIB)</th>
                           <th className="py-2.5 pr-4">Status</th>
                           <th className="py-2.5 pr-4 text-right">Anggota</th>
-                          <th className="py-2.5 pr-4 text-right">AI Token</th>
                           <th className="py-2.5 text-right">Aksi Tata Kelola</th>
                         </tr>
                       </thead>
@@ -972,43 +1267,67 @@ export function FounderControlCenter({
                             </td>
                           </tr>
                         ) : (
-                          filteredTenants.map((t) => (
-                            <tr
-                              key={t.tenantId}
-                              className={t.status === 'deleted' || t.deleted ? 'opacity-65' : undefined}
-                            >
-                              <td className="py-3 pr-4">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
-                                    {t.name}
-                                  </span>
-                                  {t.tenantId === TIRAMO_TENANT_ID && (
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#EDF5EF] dark:bg-[#143024] text-[#0C3B2E] dark:text-[#86C390]">
-                                      <ShieldCheck className="w-3 h-3" />
-                                      Utama
+                          filteredTenants.map((t) => {
+                            const sub = evaluateTenantSubscription(t);
+                            return (
+                              <tr
+                                key={t.tenantId}
+                                className={t.status === 'deleted' || t.deleted ? 'opacity-65' : undefined}
+                              >
+                                <td className="py-3 pr-4">
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+                                      {t.name}
                                     </span>
+                                    {t.tenantId === TIRAMO_TENANT_ID && (
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#EDF5EF] dark:bg-[#143024] text-[#0C3B2E] dark:text-[#86C390]">
+                                        <ShieldCheck className="w-3 h-3" />
+                                        Utama
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[#5B6D62] dark:text-[#96AEA0]">
+                                    {t.tenantId} · {t.ownerEmail}
+                                  </div>
+                                </td>
+                                <td className="py-3 pr-4">
+                                  <div className="uppercase font-mono font-medium">
+                                    {t.planId.replace('plan_', '')}
+                                  </div>
+                                  <div className="text-[11px] text-[#5B6D62] capitalize">
+                                    {t.billingCycle === 'annual' ? 'Tahunan' : 'Bulanan'}
+                                  </div>
+                                </td>
+                                <td className="py-3 pr-4">
+                                  <div className="font-medium text-[#0C3B2E] dark:text-[#EAF3ED]">
+                                    {sub.isProtected ? 'Dilindungi (Platform)' : `${sub.startDateLabel} — ${sub.endDateLabel}`}
+                                  </div>
+                                  {!sub.isProtected && sub.daysRemaining !== null && sub.effectiveStatus !== 'deleted' && (
+                                    <div
+                                      className={`text-[11px] ${
+                                        sub.isExpired
+                                          ? 'text-red-600 font-semibold'
+                                          : sub.isExpiringSoon
+                                            ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                                            : 'text-[#5B6D62]'
+                                      }`}
+                                    >
+                                      {sub.isExpired
+                                        ? 'Sudah berakhir'
+                                        : sub.daysRemaining === 0
+                                          ? 'Berakhir hari ini'
+                                          : `${sub.daysRemaining} hari tersisa`}
+                                    </div>
                                   )}
-                                </div>
-                                <div className="text-[#5B6D62] dark:text-[#96AEA0]">
-                                  {t.tenantId} · {t.ownerEmail}
-                                </div>
-                              </td>
-                              <td className="py-3 pr-4">
-                                <div className="uppercase font-mono font-medium">
-                                  {t.planId.replace('plan_', '')}
-                                </div>
-                                <div className="text-[11px] text-[#5B6D62] capitalize">
-                                  {t.billingCycle}
-                                </div>
-                              </td>
-                              <td className="py-3 pr-4">{renderTenantStatusBadge(t)}</td>
-                              <td className="py-3 pr-4 text-right font-mono">{t.memberCount}</td>
-                              <td className="py-3 pr-4 text-right font-mono">{t.aiTokensUsed}</td>
-                              <td className="py-3 text-right">
-                                <RowActionMenu label="Tata Kelola" items={buildTenantActions(t)} />
-                              </td>
-                            </tr>
-                          ))
+                                </td>
+                                <td className="py-3 pr-4">{renderTenantStatusBadge(t)}</td>
+                                <td className="py-3 pr-4 text-right font-mono">{t.memberCount}</td>
+                                <td className="py-3 text-right">
+                                  <RowActionMenu label="Tata Kelola" items={buildTenantActions(t)} />
+                                </td>
+                              </tr>
+                            );
+                          })
                         )}
                       </tbody>
                     </table>
@@ -1205,6 +1524,30 @@ export function FounderControlCenter({
                           type="number"
                           value={editingPlan.aiQuotaMonthly}
                           onChange={(e) => setEditingPlan({ ...editingPlan, aiQuotaMonthly: Number(e.target.value) })}
+                          className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-medium mb-1">Durasi Bulanan (Hari)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={editingPlan.monthlyDurationDays ?? 30}
+                          onChange={(e) =>
+                            setEditingPlan({ ...editingPlan, monthlyDurationDays: Number(e.target.value) })
+                          }
+                          className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-medium mb-1">Durasi Tahunan (Hari)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={editingPlan.annualDurationDays ?? 365}
+                          onChange={(e) =>
+                            setEditingPlan({ ...editingPlan, annualDurationDays: Number(e.target.value) })
+                          }
                           className="w-full px-3 py-2 rounded-lg border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
                         />
                       </div>
@@ -1441,7 +1784,7 @@ export function FounderControlCenter({
                   </div>
                 </PanelCard>
 
-                <PanelCard title="Riwayat Pembayaran Subscription" subtitle="Diverifikasi via webhook server-side">
+                <PanelCard title="Riwayat Pembayaran & Verifikasi Manual" subtitle="Catatan transfer manual & perpanjangan langganan yang diverifikasi Founder">
                   <div className="divide-y divide-[#EBF0EC] dark:divide-[#183025] text-xs">
                     {payments.length === 0 ? (
                       <p className="py-4 text-[#5B6D62]">Belum ada transaksi pembayaran subscription tercatat.</p>
@@ -1449,12 +1792,20 @@ export function FounderControlCenter({
                       payments.map((pay) => (
                         <div key={pay.id} className="py-3 flex items-center justify-between gap-4">
                           <div>
-                            <div className="font-semibold font-mono">{pay.invoiceNumber}</div>
-                            <div className="text-[#5B6D62]">{pay.tenantId} · {pay.method.toUpperCase()}</div>
+                            <div className="font-semibold font-mono">
+                              {pay.referenceCode || pay.invoiceNumber || pay.id}
+                            </div>
+                            <div className="text-[#5B6D62]">
+                              {pay.tenantName || pay.tenantId} · {pay.method.replace('_', ' ').toUpperCase()}
+                              {pay.period ? ` · ${pay.period}` : ''}
+                            </div>
+                            {pay.verificationNotes && (
+                              <div className="text-[11px] text-[#5B6D62] mt-0.5">{pay.verificationNotes}</div>
+                            )}
                           </div>
-                          <div className="text-right">
+                          <div className="text-right shrink-0">
                             <div className="font-mono font-semibold">{formatIdr(pay.amount)}</div>
-                            <div className="uppercase text-[#6D9773]">{pay.status}</div>
+                            <div className="uppercase text-[#6D9773] font-semibold">{pay.status}</div>
                           </div>
                         </div>
                       ))
@@ -1589,7 +1940,21 @@ export function FounderControlCenter({
         )}
       </div>
 
-      {/* Governance Modals — Tenant & Platform Staff */}
+      {/* Governance Modals — Tenant, Subscription & Platform Staff */}
+      <ApproveTenantRequestModal
+        request={approvingRequest}
+        plans={plans}
+        onClose={() => setApprovingRequest(null)}
+        onConfirm={handleConfirmApproveRequest}
+      />
+
+      <ManageTenantSubscriptionModal
+        tenant={managingSubscriptionTenant}
+        plans={plans}
+        onClose={() => setManagingSubscriptionTenant(null)}
+        onSubmit={handleManageSubscription}
+      />
+
       <EditTenantModal
         tenant={editingTenant}
         plans={plans}

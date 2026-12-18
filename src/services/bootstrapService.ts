@@ -13,8 +13,12 @@ import {
 import { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { generateDocId } from '../lib/formatters';
-import type { PlatformUser, SubscriptionPlan, TenantMembership } from '../types/farmo';
-import { approveTenantRequestViaApi, registerTenantViaApi } from './governanceService';
+import type { BillingCycle, PlatformUser, SubscriptionPlan, TenantMembership } from '../types/farmo';
+import {
+  approveTenantRequestViaApi,
+  registerTenantViaApi,
+  type RegisterTenantResult,
+} from './governanceService';
 
 export const FOUNDER_EMAIL = 'tiramofarm@gmail.com';
 export const TIRAMO_TENANT_ID = 'tiramo_farm';
@@ -391,22 +395,28 @@ export async function fetchUserMemberships(uid: string): Promise<TenantMembershi
 
 export async function registerTenantApplication(params: {
   user: User;
+  fullName?: string;
   companyName: string;
   email: string;
   phone: string;
   address: string;
   businessType: string;
   planId: string;
+  billingCycle?: BillingCycle;
+  amount?: number;
   registrationMode: 'approval_required' | 'automatic';
-}): Promise<{ mode: 'automatic' | 'approval_required'; tenantId?: string; message?: string }> {
-  const { companyName, email, phone, address, businessType, planId } = params;
+}): Promise<RegisterTenantResult> {
+  const { user, fullName, companyName, email, phone, address, businessType, planId, billingCycle, amount } = params;
   return registerTenantViaApi({
+    fullName: fullName || user.displayName || undefined,
     companyName,
     email,
     phone,
     address,
     businessType,
     planId,
+    billingCycle,
+    amount,
   });
 }
 

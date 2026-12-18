@@ -362,10 +362,80 @@ export async function runFirestoreQuery(
 }
 
 export const OPERATIONAL_TENANT_STATUSES = new Set(['active', 'trial']);
+export const PROTECTED_PRIMARY_TENANT_ID = 'tiramo_farm';
 
-export function isTenantOperationalDoc(tenant: Record<string, unknown> | null): boolean {
-  if (!tenant) return false;
-  if (tenant.deleted === true) return false;
-  return OPERATIONAL_TENANT_STATUSES.has(String(tenant.status || ''));
+function parseTenantEndTimeMs(tenant: Record<string, unknown>): number | null {
+  const rawTs = tenant.subscriptionEndTs;
+  if (typeof rawTs === 'string' && rawTs.trim()) {
+    const ms = Date.parse(rawTs.trim());
+    if (Number.isFinite(ms)) return ms;
+  }
+  const rawIso = tenant.subscriptionEndsAt;
+  if (typeof rawIso === 'string' && rawIso.trim()) {
+    const trimmed = rawIso.trim();
+    const ms = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? Date.parse(`${trimmed}T23:59:59.999+07:00`)
+      : Date.parse(trimmed);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
 }
+
+export function getTenantAccessBlockReason(
+  tenant: Record<string, unknown> | null,
+  nowMs = Date.now(),
+): { blocked: boolean; code: 'TENANT_INACTIVE' | 'SUBSCRIPTION_EXPIRED' | null; message: string } {
+  if (!tenant) {
+    return {
+      blocked: true,
+      code: 'TENANT_INACTIVE',
+      message: 'Akses ditolak: Data tenant tidak ditemukan.',
+    };
+  }
+  if (tenant.deleted === true || String(tenant.status || '') === 'deleted') {
+    return {
+      blocked: true,
+      code: 'TENANT_INACTIVE',
+      message: 'Akses ditolak: Tenant telah dihapus oleh administrator platform.',
+    };
+  }
+  const tenantId = String(tenant.tenantId || tenant.id || '');
+  const status = String(tenant.status || '');
+
+  if (status === 'expired' || status === 'past_due') {
+    return {
+      blocked: true,
+      code: 'SUBSCRIPTION_EXPIRED',
+      message:
+        'Akses operasional dikunci otomatis: Masa berlaku langganan telah berakhir. Silakan hubungi Founder FARMO HUB untuk perpanjangan.',
+    };
+  }
+
+  if (!OPERATIONAL_TENANT_STATUSES.has(status)) {
+    return {
+      blocked: true,
+      code: 'TENANT_INACTIVE',
+      message: `Akses ditolak: Tenant sedang berstatus "${status || 'inactive'}" dan tidak dapat digunakan.`,
+    };
+  }
+
+  if (tenantId !== PROTECTED_PRIMARY_TENANT_ID) {
+    const endMs = parseTenantEndTimeMs(tenant);
+    if (endMs !== null && nowMs > endMs) {
+      return {
+        blocked: true,
+        code: 'SUBSCRIPTION_EXPIRED',
+        message:
+          'Akses operasional dikunci otomatis: Masa berlaku langganan telah kedaluwarsa. Data Anda tetap aman — hubungi Founder FARMO HUB untuk memperpanjang langganan.',
+      };
+    }
+  }
+
+  return { blocked: false, code: null, message: '' };
+}
+
+export function isTenantOperationalDoc(tenant: Record<string, unknown> | null, nowMs = Date.now()): boolean {
+  return !getTenantAccessBlockReason(tenant, nowMs).blocked;
+}
+
 

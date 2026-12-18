@@ -3,19 +3,38 @@ import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Ban,
+  CalendarClock,
   CheckCircle2,
   Loader2,
   MoreHorizontal,
   Pencil,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import type { PlatformRole, PlatformUser, SubscriptionPlan, Tenant } from '../../types/farmo';
+import type {
+  BillingCycle,
+  PlatformRole,
+  PlatformUser,
+  SubscriptionPlan,
+  SubscriptionStatus,
+  Tenant,
+  TenantRequest,
+} from '../../types/farmo';
 import {
   fetchTenantDependenciesViaApi,
   type TenantDependenciesResult,
 } from '../../services/governanceService';
+import {
+  addDaysToYmd,
+  computeRenewalDates,
+  evaluateTenantSubscription,
+  formatJakartaDate,
+  getPlanDurationDays,
+  getTodayJakartaYmd,
+} from '../../lib/subscriptionUtils';
+import { formatIdr } from '../../lib/formatters';
 import { MotionModal } from '../motion/MotionPrimitives';
 import { SearchableDropdown } from '../shared/SearchableDropdown';
 
@@ -1222,4 +1241,620 @@ export function PlatformUserActionConfirmModal({
   );
 }
 
-export { Pencil, CheckCircle2, Ban, Trash2 };
+/* ============================================================================
+ * 7. ApproveTenantRequestModal — Verifikasi Pembayaran Manual & Aktivasi Tenant
+ * ========================================================================== */
+export function ApproveTenantRequestModal({
+  request,
+  plans,
+  onClose,
+  onConfirm,
+}: {
+  request: TenantRequest | null;
+  plans: SubscriptionPlan[];
+  onClose: () => void;
+  onConfirm: (payload: {
+    requestId: string;
+    planId: string;
+    billingCycle: BillingCycle;
+    amount: number;
+    startDate: string;
+    endDate: string;
+    initialStatus: 'active' | 'trial';
+    verificationNotes: string;
+  }) => Promise<void>;
+}) {
+  const [planId, setPlanId] = useState('plan_starter');
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
+  const [amount, setAmount] = useState('0');
+  const [startDate, setStartDate] = useState(getTodayJakartaYmd());
+  const [endDate, setEndDate] = useState(addDaysToYmd(getTodayJakartaYmd(), 30));
+  const [initialStatus, setInitialStatus] = useState<'active' | 'trial'>('active');
+  const [verificationNotes, setVerificationNotes] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!request) return;
+    const pId = request.planId || plans[0]?.planId || 'plan_starter';
+    const cycle: BillingCycle = request.billingCycle === 'annual' ? 'annual' : 'monthly';
+    const planObj = plans.find((p) => p.planId === pId);
+    const duration = getPlanDurationDays(planObj, cycle);
+    const today = getTodayJakartaYmd();
+    const defaultAmt =
+      typeof request.amount === 'number' && request.amount > 0
+        ? request.amount
+        : planObj
+          ? cycle === 'annual'
+            ? planObj.annualPrice
+            : planObj.monthlyPrice
+          : 0;
+    setPlanId(pId);
+    setBillingCycle(cycle);
+    setAmount(String(defaultAmt));
+    setStartDate(today);
+    setEndDate(addDaysToYmd(today, duration));
+    setInitialStatus('active');
+    setVerificationNotes('Pembayaran transfer manual telah diverifikasi via WhatsApp Founder.');
+  }, [request, plans]);
+
+  if (!request) return null;
+
+  const recalcFromPlanCycle = (nextPlanId: string, nextCycle: BillingCycle, baseStart: string) => {
+    const pObj = plans.find((p) => p.planId === nextPlanId);
+    const dur = getPlanDurationDays(pObj, nextCycle);
+    if (pObj) {
+      setAmount(String(nextCycle === 'annual' ? pObj.annualPrice : pObj.monthlyPrice));
+    }
+    setEndDate(addDaysToYmd(baseStart || getTodayJakartaYmd(), dur));
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await onConfirm({
+        requestId: request.id,
+        planId,
+        billingCycle,
+        amount: Math.max(0, Number(amount || 0)),
+        startDate,
+        endDate,
+        initialStatus,
+        verificationNotes: verificationNotes.trim() || 'Diverifikasi oleh Founder',
+      });
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <MotionModal
+      open={Boolean(request)}
+      title={`Verifikasi Pembayaran & Aktifkan — ${request.companyName}`}
+      subtitle={`Ref: ${request.referenceCode || request.id} · Pemohon: ${request.fullName || request.email}`}
+      onClose={onClose}
+      maxWidthClass="max-w-xl"
+    >
+      <form onSubmit={handleSubmit} className="space-y-4 text-xs">
+        <div className="rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-[#F5F9F6] dark:bg-[#0F241B] p-3.5 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">{request.companyName}</span>
+            <span className="px-2 py-0.5 rounded-md font-mono text-[11px] bg-white dark:bg-[#163326] border border-[#D4DFD7] dark:border-[#244435]">
+              {request.referenceCode || request.id}
+            </span>
+          </div>
+          <div className="text-[#5B6D62] dark:text-[#96AEA0]">
+            {request.email} · {request.phone || '-'} · {request.businessType}
+          </div>
+          {request.whatsappConfirmedAt && (
+            <div className="text-[11px] font-medium text-[#0C3B2E] dark:text-[#86C390]">
+              Pemohon telah menekan konfirmasi WhatsApp pada {formatJakartaDate(request.whatsappConfirmedAt)}.
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block font-medium mb-1">Paket Langganan *</label>
+            <SearchableDropdown
+              value={planId}
+              onChange={(val) => {
+                setPlanId(val);
+                recalcFromPlanCycle(val, billingCycle, startDate);
+              }}
+              options={plans.map((p) => ({
+                value: p.planId,
+                label: `${p.name} (${formatIdr(p.monthlyPrice)}/bln)`,
+              }))}
+              placeholder="Pilih paket..."
+              searchPlaceholder="Cari paket..."
+              ariaLabel="Paket Langganan"
+            />
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Siklus Langganan *</label>
+            <SearchableDropdown
+              value={billingCycle}
+              onChange={(val) => {
+                const c = val as BillingCycle;
+                setBillingCycle(c);
+                recalcFromPlanCycle(planId, c, startDate);
+              }}
+              options={[
+                { value: 'monthly', label: 'Bulanan (30 Hari)' },
+                { value: 'annual', label: 'Tahunan (365 Hari)' },
+              ]}
+              placeholder="Pilih siklus..."
+              searchPlaceholder="Cari siklus..."
+              ariaLabel="Siklus Langganan"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block font-medium mb-1">Tanggal Mulai (WIB) *</label>
+            <input
+              required
+              type="date"
+              value={startDate}
+              onChange={(e) => {
+                setStartDate(e.target.value);
+                recalcFromPlanCycle(planId, billingCycle, e.target.value);
+              }}
+              className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+            />
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Tanggal Berakhir (WIB) *</label>
+            <input
+              required
+              type="date"
+              value={endDate}
+              onChange={(e) => setEndDate(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+            />
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Status Awal</label>
+            <SearchableDropdown
+              value={initialStatus}
+              onChange={(val) => setInitialStatus(val as 'active' | 'trial')}
+              options={[
+                { value: 'active', label: 'Aktif (Lunas)' },
+                { value: 'trial', label: 'Trial' },
+              ]}
+              placeholder="Status..."
+              searchPlaceholder="Cari..."
+              ariaLabel="Status Awal"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block font-medium mb-1">Nominal Transfer Terverifikasi (IDR)</label>
+            <input
+              type="number"
+              min={0}
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+            />
+          </div>
+          <div className="flex flex-col justify-end pb-1 text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">
+            <span>Masa aktif: <strong>{formatJakartaDate(startDate)}</strong> s/d <strong>{formatJakartaDate(endDate)}</strong> (WIB).</span>
+            <span>Setelah melewati tanggal berakhir, workspace terkunci otomatis oleh aturan server.</span>
+          </div>
+        </div>
+
+        <div>
+          <label className="block font-medium mb-1">Catatan Verifikasi Pembayaran *</label>
+          <input
+            required
+            maxLength={400}
+            value={verificationNotes}
+            onChange={(e) => setVerificationNotes(e.target.value)}
+            placeholder="Contoh: Transfer BCA Rp 499.000 diterima a.n. Budi"
+            className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+          />
+        </div>
+
+        <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[#EBF0EC] dark:border-[#183025]">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            className="px-4 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] font-medium"
+          >
+            Batal
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#0C3B2E] text-white font-semibold hover:bg-[#145240] disabled:opacity-50"
+          >
+            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            Verifikasi &amp; Aktifkan Workspace
+          </button>
+        </div>
+      </form>
+    </MotionModal>
+  );
+}
+
+/* ============================================================================
+ * 8. ManageTenantSubscriptionModal — Perpanjangan & Kontrol Masa Aktif Tenant
+ * ========================================================================== */
+export function ManageTenantSubscriptionModal({
+  tenant,
+  plans,
+  onClose,
+  onSubmit,
+}: {
+  tenant: Tenant | null;
+  plans: SubscriptionPlan[];
+  onClose: () => void;
+  onSubmit: (payload: {
+    tenantId: string;
+    mode: 'renew' | 'set_dates' | 'set_status';
+    planId?: string;
+    billingCycle?: BillingCycle;
+    startDate?: string;
+    endDate?: string;
+    durationDays?: number;
+    status?: SubscriptionStatus;
+    paymentStatus?: 'unpaid' | 'pending_verification' | 'paid' | 'rejected';
+    amount?: number;
+    verificationNotes?: string;
+    reason?: string;
+  }) => Promise<void>;
+}) {
+  const [mode, setMode] = useState<'renew' | 'set_dates' | 'set_status'>('renew');
+  const [planId, setPlanId] = useState('plan_starter');
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
+  const [durationDays, setDurationDays] = useState('30');
+  const [startDate, setStartDate] = useState(getTodayJakartaYmd());
+  const [endDate, setEndDate] = useState(addDaysToYmd(getTodayJakartaYmd(), 30));
+  const [status, setStatus] = useState<SubscriptionStatus>('active');
+  const [amount, setAmount] = useState('0');
+  const [notes, setNotes] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!tenant) return;
+    const pId = tenant.planId || plans[0]?.planId || 'plan_starter';
+    const cycle: BillingCycle = tenant.billingCycle === 'annual' ? 'annual' : 'monthly';
+    const planObj = plans.find((p) => p.planId === pId);
+    const dur = getPlanDurationDays(planObj, cycle);
+    const renewalPreview = computeRenewalDates({
+      currentEndAt: tenant.subscriptionEndsAt,
+      currentEndTs: tenant.subscriptionEndTs,
+      billingCycle: cycle,
+      durationDays: dur,
+    });
+    setMode('renew');
+    setPlanId(pId);
+    setBillingCycle(cycle);
+    setDurationDays(String(dur));
+    setStartDate(tenant.subscriptionStartAt || getTodayJakartaYmd());
+    setEndDate(renewalPreview.endDateYmd);
+    setStatus((tenant.status as SubscriptionStatus) || 'active');
+    setAmount(String(planObj ? (cycle === 'annual' ? planObj.annualPrice : planObj.monthlyPrice) : 0));
+    setNotes('');
+  }, [tenant, plans]);
+
+  if (!tenant) return null;
+
+  const evalSub = evaluateTenantSubscription(tenant);
+  const renewalPreview = computeRenewalDates({
+    currentEndAt: tenant.subscriptionEndsAt,
+    currentEndTs: tenant.subscriptionEndTs,
+    billingCycle,
+    durationDays: Math.max(1, Number(durationDays || 30)),
+  });
+
+  const handlePlanOrCycleChange = (nextPlanId: string, nextCycle: BillingCycle) => {
+    const planObj = plans.find((p) => p.planId === nextPlanId);
+    const dur = getPlanDurationDays(planObj, nextCycle);
+    setPlanId(nextPlanId);
+    setBillingCycle(nextCycle);
+    setDurationDays(String(dur));
+    if (planObj) {
+      setAmount(String(nextCycle === 'annual' ? planObj.annualPrice : planObj.monthlyPrice));
+    }
+    const nextRen = computeRenewalDates({
+      currentEndAt: tenant.subscriptionEndsAt,
+      currentEndTs: tenant.subscriptionEndTs,
+      billingCycle: nextCycle,
+      durationDays: dur,
+    });
+    if (mode === 'renew') {
+      setEndDate(nextRen.endDateYmd);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      if (mode === 'renew') {
+        await onSubmit({
+          tenantId: tenant.tenantId,
+          mode: 'renew',
+          planId,
+          billingCycle,
+          durationDays: Math.max(1, Number(durationDays || 30)),
+          endDate,
+          amount: Math.max(0, Number(amount || 0)),
+          verificationNotes: notes.trim() || 'Perpanjangan manual diverifikasi Founder',
+          reason: notes.trim() || 'Perpanjangan manual via Founder Control Center',
+        });
+      } else if (mode === 'set_dates') {
+        await onSubmit({
+          tenantId: tenant.tenantId,
+          mode: 'set_dates',
+          planId,
+          billingCycle,
+          startDate,
+          endDate,
+          status,
+          paymentStatus: Number(amount || 0) > 0 ? 'paid' : undefined,
+          amount: Math.max(0, Number(amount || 0)),
+          reason: notes.trim() || 'Penyesuaian periode langganan manual oleh Founder',
+        });
+      } else {
+        await onSubmit({
+          tenantId: tenant.tenantId,
+          mode: 'set_status',
+          planId,
+          billingCycle,
+          status,
+          reason: notes.trim() || `Perubahan status langganan ke ${status}`,
+        });
+      }
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <MotionModal
+      open={Boolean(tenant)}
+      title={`Kelola Langganan — ${tenant.name}`}
+      subtitle={`ID: ${tenant.tenantId} · Status Efektif: ${evalSub.effectiveStatus.toUpperCase()} · Berakhir: ${evalSub.endDateLabel}`}
+      onClose={onClose}
+      maxWidthClass="max-w-xl"
+    >
+      <form onSubmit={handleSubmit} className="space-y-4 text-xs">
+        <div className="rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-[#F5F9F6] dark:bg-[#0F241B] p-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+              Periode Saat Ini: {evalSub.startDateLabel} — {evalSub.endDateLabel} (WIB)
+            </div>
+            <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">
+              {evalSub.isProtected
+                ? 'Tenant Utama Platform (dilindungi dari auto-lock).'
+                : evalSub.isExpired
+                  ? 'Langganan sudah kedaluwarsa — workspace terkunci otomatis tanpa menghapus data.'
+                  : evalSub.daysRemaining !== null
+                    ? `Sisa masa aktif: ${evalSub.daysRemaining} hari.`
+                    : 'Tanggal berakhir belum ditetapkan.'}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#EEF3EF] dark:bg-[#13261E]">
+          {(
+            [
+              ['renew', 'Perpanjang Manual'],
+              ['set_dates', 'Atur Tanggal'],
+              ['set_status', 'Ubah Status'],
+            ] as const
+          ).map(([mKey, mLabel]) => (
+            <button
+              key={mKey}
+              type="button"
+              onClick={() => setMode(mKey)}
+              className={`py-2 px-2 rounded-lg font-semibold transition-colors ${
+                mode === mKey
+                  ? 'bg-[#0C3B2E] text-white shadow-sm'
+                  : 'text-[#4B5F54] dark:text-[#9CB2A5] hover:text-[#0C3B2E]'
+              }`}
+            >
+              {mLabel}
+            </button>
+          ))}
+        </div>
+
+        {mode !== 'set_status' && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-medium mb-1">Paket Langganan</label>
+              <SearchableDropdown
+                value={planId}
+                onChange={(val) => handlePlanOrCycleChange(val, billingCycle)}
+                options={plans.map((p) => ({
+                  value: p.planId,
+                  label: `${p.name} (${formatIdr(p.monthlyPrice)}/bln)`,
+                }))}
+                placeholder="Pilih paket..."
+                searchPlaceholder="Cari paket..."
+                ariaLabel="Paket Langganan"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Siklus Langganan</label>
+              <SearchableDropdown
+                value={billingCycle}
+                onChange={(val) => handlePlanOrCycleChange(planId, val as BillingCycle)}
+                options={[
+                  { value: 'monthly', label: 'Bulanan (30 Hari)' },
+                  { value: 'annual', label: 'Tahunan (365 Hari)' },
+                ]}
+                placeholder="Pilih siklus..."
+                searchPlaceholder="Cari siklus..."
+                ariaLabel="Siklus Langganan"
+              />
+            </div>
+          </div>
+        )}
+
+        {mode === 'renew' && (
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-medium mb-1">Tambah Durasi (Hari)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={1095}
+                  value={durationDays}
+                  onChange={(e) => {
+                    setDurationDays(e.target.value);
+                    const next = computeRenewalDates({
+                      currentEndAt: tenant.subscriptionEndsAt,
+                      currentEndTs: tenant.subscriptionEndTs,
+                      billingCycle,
+                      durationDays: Math.max(1, Number(e.target.value || 30)),
+                    });
+                    setEndDate(next.endDateYmd);
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Berakhir Baru (WIB) *</label>
+                <input
+                  required
+                  type="date"
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Nominal Transfer (IDR)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+                />
+              </div>
+            </div>
+            <div className="rounded-xl border border-[#C6DFCB] dark:border-[#1E4735] bg-[#F2F8F3] dark:bg-[#0F261C] p-3 text-[11px] text-[#0C3B2E] dark:text-[#C5E4CC]">
+              {renewalPreview.preservedRemainingDays
+                ? `Sisa hari aktif tenant tetap dipertahankan dan ditambahkan +${durationDays} hari hingga ${formatJakartaDate(endDate)} WIB. Status langsung kembali AKTIF & LUNAS.`
+                : `Tenant sudah kedaluwarsa/belum memiliki sisa aktif — perpanjangan dihitung mulai hari ini hingga ${formatJakartaDate(endDate)} WIB dan membuka kembali kunci workspace secara otomatis.`}
+            </div>
+          </div>
+        )}
+
+        {mode === 'set_dates' && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block font-medium mb-1">Tanggal Mulai (WIB) *</label>
+              <input
+                required
+                type="date"
+                value={startDate}
+                onChange={(e) => setStartDate(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Tanggal Berakhir (WIB) *</label>
+              <input
+                required
+                type="date"
+                value={endDate}
+                onChange={(e) => setEndDate(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Status Langganan</label>
+              <SearchableDropdown
+                value={status}
+                onChange={(val) => setStatus(val as SubscriptionStatus)}
+                options={[
+                  { value: 'active', label: 'Aktif' },
+                  { value: 'trial', label: 'Trial' },
+                  { value: 'expired', label: 'Kedaluwarsa (Lock)' },
+                  { value: 'suspended', label: 'Ditangguhkan (Lock)' },
+                  { value: 'inactive', label: 'Nonaktif (Lock)' },
+                ]}
+                placeholder="Pilih status..."
+                searchPlaceholder="Cari status..."
+                ariaLabel="Status Langganan"
+              />
+            </div>
+          </div>
+        )}
+
+        {mode === 'set_status' && (
+          <div className="space-y-3">
+            <div>
+              <label className="block font-medium mb-1">Status Operasional &amp; Langganan *</label>
+              <SearchableDropdown
+                value={status}
+                onChange={(val) => setStatus(val as SubscriptionStatus)}
+                options={[
+                  { value: 'active', label: 'Aktif (Akses Terbuka)' },
+                  { value: 'trial', label: 'Trial (Akses Terbuka)' },
+                  { value: 'expired', label: 'Kedaluwarsa / Expired (Kunci Workspace)' },
+                  { value: 'suspended', label: 'Ditangguhkan / Suspended (Kunci Workspace)' },
+                  { value: 'inactive', label: 'Nonaktif / Inactive (Kunci Workspace)' },
+                  { value: 'cancelled', label: 'Dibatalkan / Cancelled (Kunci Workspace)' },
+                ]}
+                placeholder="Pilih status..."
+                searchPlaceholder="Cari status..."
+                ariaLabel="Status Operasional"
+              />
+            </div>
+            <p className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">
+              Mengunci workspace (Expired/Suspended/Inactive/Cancelled) TIDAK menghapus data operasional maupun akun pengguna tenant.
+            </p>
+          </div>
+        )}
+
+        <div>
+          <label className="block font-medium mb-1">Catatan Audit / Referensi Pembayaran</label>
+          <input
+            maxLength={400}
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder="Contoh: Transfer perpanjangan 30 hari dikonfirmasi via WhatsApp"
+            className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent"
+          />
+        </div>
+
+        <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[#EBF0EC] dark:border-[#183025]">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            className="px-4 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] font-medium"
+          >
+            Batal
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#0C3B2E] text-white font-semibold hover:bg-[#145240] disabled:opacity-50"
+          >
+            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            {mode === 'renew' ? 'Simpan Perpanjangan & Aktifkan' : 'Simpan Perubahan Langganan'}
+          </button>
+        </div>
+      </form>
+    </MotionModal>
+  );
+}
+
+export { Pencil, CheckCircle2, Ban, Trash2, CalendarClock, RefreshCw };
+

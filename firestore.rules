@@ -91,10 +91,17 @@ service cloud.firestore {
       return /databases/$(database)/documents/tenant_owner_locks/$(uid);
     }
 
+    function isTenantNotExpired(tenantData) {
+      return !('subscriptionEndTs' in tenantData) ||
+        tenantData.subscriptionEndTs == null ||
+        (tenantData.subscriptionEndTs is timestamp && request.time <= tenantData.subscriptionEndTs);
+    }
+
     function isTenantOperational(tenantId) {
       return exists(tenantPath(tenantId)) &&
         get(tenantPath(tenantId)).data.status in ['active', 'trial'] &&
-        (!('deleted' in get(tenantPath(tenantId)).data) || get(tenantPath(tenantId)).data.deleted != true);
+        (!('deleted' in get(tenantPath(tenantId)).data) || get(tenantPath(tenantId)).data.deleted != true) &&
+        (tenantId == 'tiramo_farm' || isTenantNotExpired(get(tenantPath(tenantId)).data));
     }
 
     function isPurgeableDeletedTenant(tenantId) {
@@ -180,13 +187,15 @@ service cloud.firestore {
 
     function isValidSubscriptionPlan(data) {
       return data.keys().hasAll(['planId', 'code', 'name', 'description', 'monthlyPrice', 'annualPrice', 'trialDays', 'maxUsers', 'maxLocations', 'storageQuotaMb', 'aiQuotaMonthly', 'features', 'active', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['planId', 'code', 'name', 'description', 'monthlyPrice', 'annualPrice', 'trialDays', 'maxUsers', 'maxLocations', 'storageQuotaMb', 'aiQuotaMonthly', 'features', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['planId', 'code', 'name', 'description', 'monthlyPrice', 'annualPrice', 'monthlyDurationDays', 'annualDurationDays', 'trialDays', 'maxUsers', 'maxLocations', 'storageQuotaMb', 'aiQuotaMonthly', 'features', 'active', 'createdAt', 'updatedAt']) &&
         isValidId(data.planId) &&
         data.code in ['starter', 'professional', 'enterprise'] &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
         data.description is string && data.description.size() <= 400 &&
         data.monthlyPrice is number && data.monthlyPrice >= 0 &&
         data.annualPrice is number && data.annualPrice >= 0 &&
+        (!('monthlyDurationDays' in data) || (data.monthlyDurationDays is number && data.monthlyDurationDays >= 1 && data.monthlyDurationDays <= 3660)) &&
+        (!('annualDurationDays' in data) || (data.annualDurationDays is number && data.annualDurationDays >= 1 && data.annualDurationDays <= 3660)) &&
         data.trialDays is number && data.trialDays >= 0 &&
         data.maxUsers is number && data.maxUsers >= 1 &&
         data.maxLocations is number && data.maxLocations >= 1 &&
@@ -201,7 +210,7 @@ service cloud.firestore {
 
     function isValidTenant(data) {
       return data.keys().hasAll(['tenantId', 'name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'ownerUid', 'ownerEmail', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'trialEndsAt', 'subscriptionEndsAt', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['tenantId', 'name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'ownerUid', 'ownerEmail', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'trialEndsAt', 'subscriptionEndsAt', 'deleted', 'deletedAt', 'deletedBy', 'deletionReason', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'ownerUid', 'ownerEmail', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'trialEndsAt', 'subscriptionStartAt', 'subscriptionEndsAt', 'subscriptionStartTs', 'subscriptionEndTs', 'subscriptionStatus', 'paymentStatus', 'approvedBy', 'approvedAt', 'lastRenewalAt', 'deleted', 'deletedAt', 'deletedBy', 'deletionReason', 'createdAt', 'updatedAt']) &&
         isValidId(data.tenantId) &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
@@ -217,7 +226,15 @@ service cloud.firestore {
         data.aiTokensUsed is number && data.aiTokensUsed >= 0 &&
         data.memberCount is number && data.memberCount >= 1 &&
         data.trialEndsAt is string && data.trialEndsAt.size() <= 40 &&
+        (!('subscriptionStartAt' in data) || (data.subscriptionStartAt is string && data.subscriptionStartAt.size() <= 40)) &&
         data.subscriptionEndsAt is string && data.subscriptionEndsAt.size() <= 40 &&
+        (!('subscriptionStartTs' in data) || data.subscriptionStartTs == null || data.subscriptionStartTs is timestamp) &&
+        (!('subscriptionEndTs' in data) || data.subscriptionEndTs == null || data.subscriptionEndTs is timestamp) &&
+        (!('subscriptionStatus' in data) || data.subscriptionStatus in ['pending', 'active', 'expiring_soon', 'expired', 'suspended', 'cancelled']) &&
+        (!('paymentStatus' in data) || data.paymentStatus in ['unpaid', 'pending_payment', 'pending_verification', 'paid', 'rejected']) &&
+        (!('approvedBy' in data) || (data.approvedBy is string && data.approvedBy.size() <= 128)) &&
+        (!('approvedAt' in data) || (data.approvedAt is string && data.approvedAt.size() <= 40)) &&
+        (!('lastRenewalAt' in data) || (data.lastRenewalAt is string && data.lastRenewalAt.size() <= 40)) &&
         (!('deleted' in data) || data.deleted is bool) &&
         (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 40)) &&
         (!('deletedBy' in data) || (data.deletedBy is string && data.deletedBy.size() <= 128)) &&
@@ -244,27 +261,40 @@ service cloud.firestore {
 
     function isValidTenantRequest(data) {
       return data.keys().hasAll(['companyName', 'email', 'phone', 'address', 'businessType', 'planId', 'requesterUid', 'status', 'reviewedBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['companyName', 'email', 'phone', 'address', 'businessType', 'planId', 'requesterUid', 'status', 'reviewedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['companyName', 'fullName', 'email', 'phone', 'address', 'businessType', 'planId', 'billingCycle', 'amount', 'referenceCode', 'requesterUid', 'status', 'reviewedBy', 'verificationNotes', 'rejectionReason', 'whatsappConfirmedAt', 'approvedTenantId', 'createdAt', 'updatedAt']) &&
         data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120 &&
+        (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 120)) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
         data.phone is string && data.phone.size() <= 40 &&
         data.address is string && data.address.size() <= 300 &&
         data.businessType is string && data.businessType.size() <= 80 &&
         isValidId(data.planId) &&
+        (!('billingCycle' in data) || data.billingCycle in ['monthly', 'annual']) &&
+        (!('amount' in data) || (data.amount is number && data.amount >= 0)) &&
+        (!('referenceCode' in data) || (data.referenceCode is string && data.referenceCode.size() <= 60)) &&
         isValidId(data.requesterUid) &&
-        data.status in ['pending', 'approved', 'rejected'] &&
+        data.status in ['draft', 'pending', 'pending_payment', 'pending_verification', 'approved', 'rejected', 'cancelled'] &&
         data.reviewedBy is string && data.reviewedBy.size() <= 128 &&
+        (!('verificationNotes' in data) || (data.verificationNotes is string && data.verificationNotes.size() <= 500)) &&
+        (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 300)) &&
+        (!('whatsappConfirmedAt' in data) || (data.whatsappConfirmedAt is string && data.whatsappConfirmedAt.size() <= 40)) &&
+        (!('approvedTenantId' in data) || (data.approvedTenantId is string && data.approvedTenantId.size() <= 80)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
     function isValidPlatformSetting(data) {
       return data.keys().hasAll(['registrationMode', 'maintenanceMode', 'paymentGatewayProvider', 'paymentGatewayEnabled', 'updatedBy', 'updatedAt']) &&
-        data.keys().hasOnly(['registrationMode', 'maintenanceMode', 'paymentGatewayProvider', 'paymentGatewayEnabled', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['registrationMode', 'maintenanceMode', 'paymentGatewayProvider', 'paymentGatewayEnabled', 'founderWhatsapp', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'manualPaymentInstructions', 'updatedBy', 'updatedAt']) &&
         data.registrationMode in ['approval_required', 'automatic'] &&
         data.maintenanceMode is bool &&
         data.paymentGatewayProvider is string && data.paymentGatewayProvider.size() <= 60 &&
         data.paymentGatewayEnabled is bool &&
+        (!('founderWhatsapp' in data) || (data.founderWhatsapp is string && data.founderWhatsapp.size() <= 40)) &&
+        (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 80)) &&
+        (!('bankAccountNumber' in data) || (data.bankAccountNumber is string && data.bankAccountNumber.size() <= 60)) &&
+        (!('bankAccountHolder' in data) || (data.bankAccountHolder is string && data.bankAccountHolder.size() <= 120)) &&
+        (!('manualPaymentInstructions' in data) || (data.manualPaymentInstructions is string && data.manualPaymentInstructions.size() <= 1000)) &&
         data.updatedBy is string && data.updatedBy.size() <= 128 &&
         data.updatedAt is timestamp;
     }
@@ -315,15 +345,21 @@ service cloud.firestore {
 
     function isValidPlatformPayment(data) {
       return data.keys().hasAll(['tenantId', 'planId', 'amount', 'currency', 'method', 'status', 'invoiceNumber', 'externalRef', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['tenantId', 'planId', 'amount', 'currency', 'method', 'status', 'invoiceNumber', 'externalRef', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'planId', 'billingCycle', 'amount', 'currency', 'method', 'status', 'invoiceNumber', 'externalRef', 'referenceCode', 'startDate', 'endDate', 'verificationNotes', 'verifiedBy', 'createdAt', 'updatedAt']) &&
         isValidId(data.tenantId) &&
         isValidId(data.planId) &&
+        (!('billingCycle' in data) || data.billingCycle in ['monthly', 'annual']) &&
         data.amount is number && data.amount >= 0 &&
         data.currency is string && data.currency.size() <= 10 &&
-        data.method in ['va', 'qris', 'ewallet', 'bank_transfer', 'card'] &&
-        data.status in ['pending', 'paid', 'failed', 'refunded'] &&
+        data.method in ['va', 'qris', 'ewallet', 'bank_transfer', 'card', 'manual_transfer'] &&
+        data.status in ['pending', 'pending_verification', 'paid', 'failed', 'rejected', 'refunded'] &&
         data.invoiceNumber is string && data.invoiceNumber.size() <= 60 &&
         data.externalRef is string && data.externalRef.size() <= 120 &&
+        (!('referenceCode' in data) || (data.referenceCode is string && data.referenceCode.size() <= 60)) &&
+        (!('startDate' in data) || (data.startDate is string && data.startDate.size() <= 40)) &&
+        (!('endDate' in data) || (data.endDate is string && data.endDate.size() <= 40)) &&
+        (!('verificationNotes' in data) || (data.verificationNotes is string && data.verificationNotes.size() <= 500)) &&
+        (!('verifiedBy' in data) || (data.verifiedBy is string && data.verifiedBy.size() <= 128)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -562,7 +598,7 @@ service cloud.firestore {
         incoming().planId == existing().planId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'monthlyPrice', 'annualPrice', 'trialDays', 'maxUsers', 'maxLocations', 'storageQuotaMb', 'aiQuotaMonthly', 'features', 'active', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'monthlyPrice', 'annualPrice', 'monthlyDurationDays', 'annualDurationDays', 'trialDays', 'maxUsers', 'maxLocations', 'storageQuotaMb', 'aiQuotaMonthly', 'features', 'active', 'updatedAt']);
       allow delete: if false;
     }
 
@@ -573,7 +609,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
       allow update: if isFounder() && isValidId(settingId) && isValidPlatformSetting(incoming()) &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['registrationMode', 'maintenanceMode', 'paymentGatewayProvider', 'paymentGatewayEnabled', 'updatedBy', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['registrationMode', 'maintenanceMode', 'paymentGatewayProvider', 'paymentGatewayEnabled', 'founderWhatsapp', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'manualPaymentInstructions', 'updatedBy', 'updatedAt']);
       allow delete: if false;
     }
 
@@ -598,16 +634,27 @@ service cloud.firestore {
       allow list: if isActivePlatformAccount() && (isPlatformAdmin() || resource.data.requesterUid == request.auth.uid);
       allow create: if isActivePlatformAccount() && isValidId(requestId) && isValidTenantRequest(incoming()) &&
         incoming().requesterUid == request.auth.uid &&
-        incoming().status == 'pending' &&
+        incoming().status in ['pending', 'pending_payment'] &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         !exists(ownerLockPath(request.auth.uid)) &&
         existsAfter(ownerLockPath(request.auth.uid));
-      allow update: if isPlatformAdmin() && isValidId(requestId) && isValidTenantRequest(incoming()) &&
+      allow update: if isActivePlatformAccount() && isValidId(requestId) && isValidTenantRequest(incoming()) &&
         incoming().requesterUid == existing().requesterUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
+        (
+          (
+            isPlatformAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'verificationNotes', 'rejectionReason', 'approvedTenantId', 'planId', 'billingCycle', 'amount', 'updatedAt'])
+          ) ||
+          (
+            existing().requesterUid == request.auth.uid &&
+            existing().status in ['pending', 'pending_payment'] &&
+            incoming().status == 'pending_verification' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'whatsappConfirmedAt', 'updatedAt'])
+          )
+        );
       allow delete: if isFounder() && isValidId(requestId);
     }
 
@@ -635,10 +682,22 @@ service cloud.firestore {
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        !(tenantId == 'tiramo_farm' && incoming().status in ['inactive', 'suspended', 'deleted']) &&
+        !(tenantId == 'tiramo_farm' && incoming().status in ['inactive', 'suspended', 'deleted', 'expired', 'cancelled']) &&
         (
-          (isPlatformAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'trialEndsAt', 'subscriptionEndsAt', 'deleted', 'deletedAt', 'deletedBy', 'deletionReason', 'updatedAt'])) ||
-          (hasTenantRole(tenantId, ['tenant_super_admin']) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'address', 'businessType', 'planId', 'billingCycle', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'updatedAt']))
+          (
+            isPlatformAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'email', 'phone', 'address', 'businessType', 'status',
+              'planId', 'billingCycle', 'trialEndsAt',
+              'subscriptionStartAt', 'subscriptionEndsAt', 'subscriptionStartTs', 'subscriptionEndTs',
+              'subscriptionStatus', 'paymentStatus', 'approvedBy', 'approvedAt', 'lastRenewalAt',
+              'deleted', 'deletedAt', 'deletedBy', 'deletionReason', 'updatedAt'
+            ])
+          ) ||
+          (
+            hasTenantRole(tenantId, ['tenant_super_admin']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'address', 'businessType', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'updatedAt'])
+          )
         );
       allow delete: if isFounder() && isValidId(tenantId) &&
         tenantId != 'tiramo_farm' &&
@@ -1021,15 +1080,17 @@ service cloud.firestore {
         isTenantAdmin(resource.data.tenantId)
       );
       allow create: if isVerifiedUser() && isValidId(paymentId) && isValidPlatformPayment(incoming()) &&
-        (isPlatformAdmin() || isTenantAdmin(incoming().tenantId)) &&
-        incoming().status == 'pending' &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          isPlatformAdmin() ||
+          (isTenantAdmin(incoming().tenantId) && incoming().status in ['pending', 'pending_verification'])
+        );
       allow update: if isPlatformAdmin() && isValidId(paymentId) && isValidPlatformPayment(incoming()) &&
         incoming().tenantId == existing().tenantId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'externalRef', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'externalRef', 'verificationNotes', 'verifiedBy', 'startDate', 'endDate', 'updatedAt']);
       allow delete: if isFounder() && isValidId(paymentId) && isPurgeableDeletedTenant(existing().tenantId);
     }
 

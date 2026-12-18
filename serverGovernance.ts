@@ -101,6 +101,60 @@ function sanitizeTenantSlug(companyName: string): string {
   return `${slug || 'farm'}_${suffix}`;
 }
 
+const JAKARTA_TZ = 'Asia/Jakarta';
+const VALID_SUBSCRIPTION_STATUSES = new Set(['active', 'trial', 'suspended', 'inactive', 'expired', 'cancelled']);
+const VALID_PAYMENT_STATUSES = new Set(['unpaid', 'pending_verification', 'paid', 'rejected']);
+const PENDING_REQUEST_STATUSES = new Set(['pending', 'pending_payment', 'pending_verification']);
+
+function getTodayJakartaYmd(nowMs = Date.now()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: JAKARTA_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const y = parts.find((p) => p.type === 'year')?.value || '2026';
+  const m = parts.find((p) => p.type === 'month')?.value || '01';
+  const d = parts.find((p) => p.type === 'day')?.value || '01';
+  return `${y}-${m}-${d}`;
+}
+
+function parseJakartaYmdToDate(ymd: string, mode: 'start' | 'end'): Date | null {
+  const clean = str(ymd, 40);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return null;
+  const suffix = mode === 'start' ? 'T00:00:00.000+07:00' : 'T23:59:59.999+07:00';
+  const ms = Date.parse(`${clean}${suffix}`);
+  return Number.isFinite(ms) ? new Date(ms) : null;
+}
+
+function addDaysToJakartaYmd(ymd: string, days: number): string {
+  const start = parseJakartaYmdToDate(ymd, 'start') ?? new Date();
+  return getTodayJakartaYmd(start.getTime() + Math.round(days) * 86_400_000);
+}
+
+function parseUnknownDateToMs(val: unknown): number | null {
+  if (!val) return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.getTime() : null;
+  if (typeof val === 'string') {
+    const clean = val.trim();
+    if (!clean) return null;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+      const ms = Date.parse(`${clean}T23:59:59.999+07:00`);
+      return Number.isFinite(ms) ? ms : null;
+    }
+    const ms = Date.parse(clean);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function generateReferenceCode(prefix: 'REG' | 'REN'): string {
+  const datePart = getTodayJakartaYmd().replace(/-/g, '');
+  const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `${prefix}-${datePart}-${rand}`;
+}
+
 function buildAuditWrite(
   deps: GovernanceRouterDeps,
   params: {
@@ -279,7 +333,7 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
       };
     }
 
-    // 3. Legacy pending tenant_requests check (requests where requesterUid == uid && status == 'pending')
+    // 3. Legacy pending tenant_requests check (pending / pending_payment / pending_verification)
     const userRequests = await runFirestoreQuery(
       deps.firestoreBase,
       'tenant_requests',
@@ -287,7 +341,7 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
       idToken,
       10,
     );
-    const pendingReq = userRequests.find((r) => r.status === 'pending');
+    const pendingReq = userRequests.find((r) => PENDING_REQUEST_STATUSES.has(String(r.status || '')));
     if (pendingReq) {
       return {
         eligible: false,
@@ -334,12 +388,15 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
       const authUser = req.authUser!;
       const idToken = req.idToken!;
       const body = req.body as {
+        fullName?: string;
         companyName?: string;
         email?: string;
         phone?: string;
         address?: string;
         businessType?: string;
         planId?: string;
+        billingCycle?: 'monthly' | 'annual';
+        amount?: number;
       };
 
       const companyName = str(body.companyName, 120);
@@ -348,6 +405,7 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
       const address = str(body.address, 300);
       const businessType = str(body.businessType || 'Budidaya Jamur', 80);
       const planId = str(body.planId || 'plan_starter', 64);
+      const billingCycle: 'monthly' | 'annual' = body.billingCycle === 'annual' ? 'annual' : 'monthly';
 
       if (companyName.length < 2) {
         res.status(400).json({ error: 'Nama perusahaan / farm minimal 2 karakter.' });
@@ -377,17 +435,36 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         return;
       }
 
-      const settingsDoc = await fetchFirestoreDoc(deps.firestoreBase, 'platform_settings/global', idToken);
+      const [settingsDoc, planDoc] = await Promise.all([
+        fetchFirestoreDoc(deps.firestoreBase, 'platform_settings/global', idToken),
+        fetchFirestoreDoc(deps.firestoreBase, `subscription_plans/${planId}`, idToken),
+      ]);
       const registrationMode =
         settingsDoc && settingsDoc.registrationMode === 'automatic' ? 'automatic' : 'approval_required';
 
+      const planAmount = planDoc
+        ? Number(
+            billingCycle === 'annual'
+              ? (planDoc.annualPrice ?? planDoc.priceAnnual)
+              : (planDoc.monthlyPrice ?? planDoc.priceMonthly),
+          ) || Math.max(0, Number(body.amount || 0))
+        : Math.max(0, Number(body.amount || 0));
+      const planDurationDays = planDoc
+        ? Number(billingCycle === 'annual' ? planDoc.annualDurationDays || 365 : planDoc.monthlyDurationDays || 30)
+        : billingCycle === 'annual'
+          ? 365
+          : 30;
+
       const ownerEmail = str(authUser.email || email, 200).toLowerCase();
-      const displayName = str(authUser.name || ownerEmail.split('@')[0] || 'Super Admin', 120);
+      const displayName = str(body.fullName || authUser.name || ownerEmail.split('@')[0] || 'Super Admin', 120);
+      const todayYmd = getTodayJakartaYmd();
 
       if (registrationMode === 'automatic') {
         const tenantId = sanitizeTenantSlug(companyName);
-        const trialEndsAt = new Date(Date.now() + 14 * 86400 * 1000).toISOString().slice(0, 10);
-        const subscriptionEndsAt = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
+        const trialEndsAt = addDaysToJakartaYmd(todayYmd, 14);
+        const subscriptionEndsAt = addDaysToJakartaYmd(todayYmd, planDurationDays);
+        const subscriptionStartTs = parseJakartaYmdToDate(todayYmd, 'start')!;
+        const subscriptionEndTs = parseJakartaYmdToDate(subscriptionEndsAt, 'end')!;
         const membershipId = `${tenantId}_${authUser.uid}`;
 
         const lockWrite: FirestoreWrite = {
@@ -419,15 +496,20 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
               address,
               businessType,
               status: 'trial',
+              subscriptionStatus: 'trial',
+              paymentStatus: 'unpaid',
               planId,
-              billingCycle: 'monthly',
+              billingCycle,
               ownerUid: authUser.uid,
               ownerEmail,
               storageUsedMb: 0,
               aiTokensUsed: 0,
               memberCount: 1,
               trialEndsAt,
+              subscriptionStartAt: todayYmd,
               subscriptionEndsAt,
+              subscriptionStartTs,
+              subscriptionEndTs,
             }),
           },
           updateTransforms: [
@@ -466,7 +548,7 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
           module: 'onboarding',
           targetId: tenantId,
           beforeSummary: 'none',
-          afterSummary: `${companyName} (${planId}, status=trial)`,
+          afterSummary: `${companyName} (${planId}, ${billingCycle}, status=trial, ends=${subscriptionEndsAt})`,
           reason: 'Self-service automatic tenant registration (1-account-1-tenant verified)',
         });
 
@@ -480,13 +562,15 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         res.status(201).json({
           mode: 'automatic',
           tenantId,
-          message: `Tenant "${companyName}" berhasil dibuat dan langsung aktif dalam masa trial 14 hari.`,
+          message: `Tenant "${companyName}" berhasil dibuat dan langsung aktif hingga ${subscriptionEndsAt}.`,
         });
         return;
       }
 
-      // approval_required mode
+      // approval_required mode -> manual payment + WhatsApp confirmation flow
       const requestId = `req_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const referenceCode = generateReferenceCode('REG');
+
       const lockWrite: FirestoreWrite = {
         update: {
           name: dbDocPath(deps, `tenant_owner_locks/${authUser.uid}`),
@@ -509,15 +593,23 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         update: {
           name: dbDocPath(deps, `tenant_requests/${requestId}`),
           fields: toFields({
+            fullName: displayName,
             companyName,
             email,
             phone,
             address,
             businessType,
             planId,
+            billingCycle,
+            amount: planAmount,
+            referenceCode,
             requesterUid: authUser.uid,
-            status: 'pending',
+            status: 'pending_payment',
             reviewedBy: '',
+            verificationNotes: '',
+            rejectionReason: '',
+            whatsappConfirmedAt: '',
+            approvedTenantId: '',
           }),
         },
         updateTransforms: [
@@ -534,8 +626,8 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         module: 'onboarding',
         targetId: requestId,
         beforeSummary: 'none',
-        afterSummary: `${companyName} (${planId}, status=pending)`,
-        reason: 'Tenant onboarding application submitted (1-account-1-tenant verified)',
+        afterSummary: `${companyName} (${planId}, ${billingCycle}, Rp${planAmount}, ref=${referenceCode}, status=pending_payment)`,
+        reason: 'Tenant onboarding application submitted (manual payment & Founder verification required)',
       });
 
       await commitFirestoreWrites(deps.firestoreBase, idToken, [lockWrite, reqWrite, auditWrite]);
@@ -543,7 +635,11 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
       res.status(201).json({
         mode: 'approval_required',
         requestId,
-        message: 'Permohonan pendaftaran perusahaan terkirim dan menunggu persetujuan Founder.',
+        referenceCode,
+        amount: planAmount,
+        billingCycle,
+        status: 'pending_payment',
+        message: 'Registrasi tercatat! Silakan lakukan transfer manual & konfirmasi ke WhatsApp Founder FARMO HUB.',
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal mendaftarkan tenant.';
@@ -565,6 +661,77 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
   });
 
   // ---------------------------------------------------------------------------
+  // 2b. POST /api/governance/tenants/confirm-payment (Manual Payment WhatsApp Confirmation)
+  // ---------------------------------------------------------------------------
+  router.post('/tenants/confirm-payment', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const authUser = req.authUser!;
+      const idToken = req.idToken!;
+      const { requestId } = req.body as { requestId?: string };
+      if (!requestId || !deps.validIdRegex.test(requestId)) {
+        res.status(400).json({ error: 'requestId tidak valid.' });
+        return;
+      }
+
+      const reqDoc = await fetchFirestoreDoc(deps.firestoreBase, `tenant_requests/${requestId}`, idToken);
+      if (!reqDoc) {
+        res.status(404).json({ error: 'Permohonan registrasi tidak ditemukan.' });
+        return;
+      }
+      if (String(reqDoc.requesterUid || '') !== authUser.uid) {
+        res.status(403).json({ error: 'Anda tidak memiliki izin untuk mengonfirmasi permohonan milik akun lain.' });
+        return;
+      }
+      const curStatus = String(reqDoc.status || '');
+      if (!PENDING_REQUEST_STATUSES.has(curStatus)) {
+        res.status(409).json({ error: `Status permohonan saat ini "${curStatus}" tidak dapat diubah ke menunggu verifikasi.` });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const reqWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `tenant_requests/${requestId}`),
+          fields: toFields({
+            status: 'pending_verification',
+            whatsappConfirmedAt: nowIso,
+          }),
+        },
+        updateMask: { fieldPaths: ['status', 'whatsappConfirmedAt'] },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: true },
+      };
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: authUser.uid,
+        actorEmail: str(authUser.email || reqDoc.email, 200),
+        action: 'confirm_manual_payment_whatsapp',
+        module: 'onboarding',
+        targetId: requestId,
+        beforeSummary: `status=${curStatus}; ref=${String(reqDoc.referenceCode || '')}`,
+        afterSummary: `status=pending_verification; whatsappConfirmedAt=${nowIso}`,
+        reason: 'Pemohon menekan tombol konfirmasi pembayaran manual via WhatsApp Founder',
+      });
+
+      await commitFirestoreWrites(deps.firestoreBase, idToken, [reqWrite, auditWrite]);
+
+      res.json({
+        ok: true,
+        requestId,
+        status: 'pending_verification',
+        whatsappConfirmedAt: nowIso,
+      });
+    } catch (err) {
+      sendErrorResponse(req, res, {
+        module: 'governance:onboarding',
+        operation: 'confirm_payment',
+        err,
+        fallbackMessage: 'Gagal memperbarui status konfirmasi pembayaran.',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
   // 3. POST /api/governance/tenants/approve-request
   // ---------------------------------------------------------------------------
   router.post('/tenants/approve-request', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
@@ -572,7 +739,17 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
       const admin = await requirePlatformAdmin(req, res);
       if (!admin) return;
 
-      const { requestId } = req.body as { requestId?: string };
+      const body = req.body as {
+        requestId?: string;
+        planId?: string;
+        billingCycle?: 'monthly' | 'annual';
+        amount?: number;
+        startDate?: string;
+        endDate?: string;
+        initialStatus?: 'active' | 'trial';
+        verificationNotes?: string;
+      };
+      const requestId = str(body.requestId, 128);
       if (!requestId || !deps.validIdRegex.test(requestId)) {
         res.status(400).json({ error: 'requestId tidak valid.' });
         return;
@@ -583,20 +760,33 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         res.status(404).json({ error: 'Permohonan tenant tidak ditemukan.' });
         return;
       }
-      if (reqDoc.status !== 'pending') {
-        res.status(409).json({ error: `Permohonan ini sudah berstatus "${String(reqDoc.status)}".` });
+      const curStatus = String(reqDoc.status || '');
+      if (!PENDING_REQUEST_STATUSES.has(curStatus)) {
+        res.status(409).json({ error: `Permohonan ini sudah berstatus "${curStatus}".` });
         return;
       }
 
       const requesterUid = str(reqDoc.requesterUid, 128);
       const companyName = str(reqDoc.companyName, 120);
+      const fullName = str(reqDoc.fullName || '', 120);
       const email = str(reqDoc.email, 200);
       const phone = str(reqDoc.phone, 40);
       const address = str(reqDoc.address, 300);
       const businessType = str(reqDoc.businessType || 'Budidaya Jamur', 80);
-      const planId = str(reqDoc.planId || 'plan_starter', 64);
+      const planId = str(body.planId || reqDoc.planId || 'plan_starter', 64);
+      const billingCycle: 'monthly' | 'annual' =
+        body.billingCycle === 'annual' || (!body.billingCycle && reqDoc.billingCycle === 'annual')
+          ? 'annual'
+          : 'monthly';
+      const initialStatus: 'active' | 'trial' = body.initialStatus === 'trial' ? 'trial' : 'active';
+      const verificationNotes = str(body.verificationNotes || 'Pembayaran manual diverifikasi oleh Founder', 500);
 
-      // Re-verify requester does not already own another tenant
+      if (!deps.validIdRegex.test(planId)) {
+        res.status(400).json({ error: 'planId tidak valid.' });
+        return;
+      }
+
+      // Re-verify requester does not already own another active tenant
       const existingOwned = await runFirestoreQuery(
         deps.firestoreBase,
         'tenants',
@@ -625,10 +815,44 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         return;
       }
 
+      const planDoc = await fetchFirestoreDoc(deps.firestoreBase, `subscription_plans/${planId}`, admin.idToken);
+      const defaultDuration = planDoc
+        ? Number(billingCycle === 'annual' ? planDoc.annualDurationDays || 365 : planDoc.monthlyDurationDays || 30)
+        : billingCycle === 'annual'
+          ? 365
+          : 30;
+      const defaultAmount = planDoc
+        ? Number(
+            billingCycle === 'annual'
+              ? (planDoc.annualPrice ?? planDoc.priceAnnual)
+              : (planDoc.monthlyPrice ?? planDoc.priceMonthly),
+          ) || Number(reqDoc.amount || 0)
+        : Number(reqDoc.amount || 0);
+      const verifiedAmount =
+        typeof body.amount === 'number' && Number.isFinite(body.amount) && body.amount >= 0
+          ? body.amount
+          : Number(reqDoc.amount || defaultAmount || 0);
+
+      const todayYmd = getTodayJakartaYmd();
+      const startDateYmd =
+        body.startDate && /^\d{4}-\d{2}-\d{2}$/.test(body.startDate) ? body.startDate : todayYmd;
+      const endDateYmd =
+        body.endDate && /^\d{4}-\d{2}-\d{2}$/.test(body.endDate)
+          ? body.endDate
+          : addDaysToJakartaYmd(startDateYmd, defaultDuration);
+
+      const subscriptionStartTs = parseJakartaYmdToDate(startDateYmd, 'start');
+      const subscriptionEndTs = parseJakartaYmdToDate(endDateYmd, 'end');
+      if (!subscriptionStartTs || !subscriptionEndTs || subscriptionEndTs.getTime() <= subscriptionStartTs.getTime()) {
+        res.status(400).json({ error: 'Tanggal berakhir langganan harus lebih besar dari tanggal mulai.' });
+        return;
+      }
+
       const tenantId = sanitizeTenantSlug(companyName);
-      const trialEndsAt = new Date(Date.now() + 14 * 86400 * 1000).toISOString().slice(0, 10);
-      const subscriptionEndsAt = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
+      const trialEndsAt = initialStatus === 'trial' ? endDateYmd : startDateYmd;
       const membershipId = `${tenantId}_${requesterUid}`;
+      const nowIso = new Date().toISOString();
+      const referenceCode = str(reqDoc.referenceCode || generateReferenceCode('REG'), 64);
 
       const lockWrite: FirestoreWrite = existingLock
         ? {
@@ -672,16 +896,24 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
             phone,
             address,
             businessType,
-            status: 'trial',
+            status: initialStatus,
+            subscriptionStatus: initialStatus,
+            paymentStatus: 'paid',
             planId,
-            billingCycle: 'monthly',
+            billingCycle,
             ownerUid: requesterUid,
             ownerEmail: email,
             storageUsedMb: 0,
             aiTokensUsed: 0,
             memberCount: 1,
             trialEndsAt,
-            subscriptionEndsAt,
+            subscriptionStartAt: startDateYmd,
+            subscriptionEndsAt: endDateYmd,
+            subscriptionStartTs,
+            subscriptionEndTs,
+            approvedBy: admin.uid,
+            approvedAt: nowIso,
+            lastRenewalAt: nowIso,
           }),
         },
         updateTransforms: [
@@ -699,7 +931,7 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
             tenantId,
             uid: requesterUid,
             email,
-            displayName: email.split('@')[0] || 'Tenant Owner',
+            displayName: fullName || email.split('@')[0] || 'Tenant Owner',
             role: 'tenant_super_admin',
             investorId: '',
             status: 'active',
@@ -719,11 +951,38 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
           fields: toFields({
             status: 'approved',
             reviewedBy: admin.uid,
+            verificationNotes,
+            approvedTenantId: tenantId,
           }),
         },
-        updateMask: { fieldPaths: ['status', 'reviewedBy'] },
+        updateMask: { fieldPaths: ['status', 'reviewedBy', 'verificationNotes', 'approvedTenantId'] },
         updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         currentDocument: { exists: true },
+      };
+
+      const paymentId = `pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const paymentWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `platform_payments/${paymentId}`),
+          fields: toFields({
+            tenantId,
+            tenantName: companyName,
+            planId,
+            billingCycle,
+            amount: verifiedAmount,
+            method: 'manual_transfer',
+            status: 'paid',
+            period: `${startDateYmd} s/d ${endDateYmd}`,
+            referenceCode,
+            startDate: startDateYmd,
+            endDate: endDateYmd,
+            verificationNotes,
+            verifiedBy: admin.uid,
+            paidAt: nowIso,
+          }),
+        },
+        updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: false },
       };
 
       const { write: auditWrite } = buildAuditWrite(deps, {
@@ -732,9 +991,9 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         action: 'approve_tenant_request',
         module: 'onboarding',
         targetId: tenantId,
-        beforeSummary: `request:${requestId} status=pending`,
-        afterSummary: `tenant:${tenantId} (${companyName}) status=trial`,
-        reason: 'Approved customer tenant onboarding request',
+        beforeSummary: `request:${requestId} status=${curStatus} ref=${referenceCode}`,
+        afterSummary: `tenant:${tenantId} (${companyName}) status=${initialStatus} plan=${planId} (${billingCycle}) period=${startDateYmd}..${endDateYmd} amount=Rp${verifiedAmount}`,
+        reason: verificationNotes,
       });
 
       await commitFirestoreWrites(deps.firestoreBase, admin.idToken, [
@@ -742,12 +1001,14 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         tenantWrite,
         membershipWrite,
         reqUpdateWrite,
+        paymentWrite,
         auditWrite,
       ]);
 
       res.json({
         ok: true,
         tenantId,
+        paymentId,
         tenant: {
           id: tenantId,
           tenantId,
@@ -756,16 +1017,24 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
           phone,
           address,
           businessType,
-          status: 'trial',
+          status: initialStatus,
+          subscriptionStatus: initialStatus,
+          paymentStatus: 'paid',
           planId,
-          billingCycle: 'monthly',
+          billingCycle,
           ownerUid: requesterUid,
           ownerEmail: email,
           storageUsedMb: 0,
           aiTokensUsed: 0,
           memberCount: 1,
           trialEndsAt,
-          subscriptionEndsAt,
+          subscriptionStartAt: startDateYmd,
+          subscriptionEndsAt: endDateYmd,
+          subscriptionStartTs: subscriptionStartTs.toISOString(),
+          subscriptionEndTs: subscriptionEndTs.toISOString(),
+          approvedBy: admin.uid,
+          approvedAt: nowIso,
+          lastRenewalAt: nowIso,
         },
       });
     } catch (err) {
@@ -797,11 +1066,13 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         res.status(404).json({ error: 'Permohonan tenant tidak ditemukan.' });
         return;
       }
-      if (reqDoc.status !== 'pending') {
-        res.status(409).json({ error: `Permohonan ini sudah berstatus "${String(reqDoc.status)}".` });
+      const curStatus = String(reqDoc.status || '');
+      if (!PENDING_REQUEST_STATUSES.has(curStatus)) {
+        res.status(409).json({ error: `Permohonan ini sudah berstatus "${curStatus}".` });
         return;
       }
 
+      const rejectionReason = str(reason || 'Ditolak oleh administrator platform', 500);
       const requesterUid = str(reqDoc.requesterUid, 128);
       const writes: FirestoreWrite[] = [
         {
@@ -810,9 +1081,10 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
             fields: toFields({
               status: 'rejected',
               reviewedBy: admin.uid,
+              rejectionReason,
             }),
           },
-          updateMask: { fieldPaths: ['status', 'reviewedBy'] },
+          updateMask: { fieldPaths: ['status', 'reviewedBy', 'rejectionReason'] },
           updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
           currentDocument: { exists: true },
         },
@@ -836,14 +1108,14 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         action: 'reject_tenant_request',
         module: 'onboarding',
         targetId: requestId,
-        beforeSummary: `company=${String(reqDoc.companyName || '')} status=pending`,
+        beforeSummary: `company=${String(reqDoc.companyName || '')} status=${curStatus}`,
         afterSummary: 'status=rejected (pending lock released)',
-        reason: str(reason || 'Ditolak oleh administrator platform', 300),
+        reason: rejectionReason,
       });
       writes.push(auditWrite);
 
       await commitFirestoreWrites(deps.firestoreBase, admin.idToken, writes);
-      res.json({ ok: true, requestId, status: 'rejected' });
+      res.json({ ok: true, requestId, status: 'rejected', rejectionReason });
     } catch (err) {
       sendErrorResponse(req, res, {
         module: 'governance:onboarding',
@@ -915,7 +1187,7 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         return;
       }
 
-      const patch = {
+      const patch: Record<string, unknown> = {
         name,
         email,
         phone,
@@ -926,6 +1198,10 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         trialEndsAt,
         subscriptionEndsAt,
       };
+      const parsedEndTs = parseJakartaYmdToDate(subscriptionEndsAt, 'end');
+      if (parsedEndTs) {
+        patch.subscriptionEndTs = parsedEndTs;
+      }
 
       const tenantWrite: FirestoreWrite = {
         update: {
@@ -944,7 +1220,7 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         module: 'tenants',
         targetId: tenantId,
         beforeSummary: `name=${String(existing.name || '')}; plan=${String(existing.planId || '')}; cycle=${String(existing.billingCycle || '')}`,
-        afterSummary: `name=${name}; plan=${planId}; cycle=${billingCycle}`,
+        afterSummary: `name=${name}; plan=${planId}; cycle=${billingCycle}; ends=${subscriptionEndsAt}`,
         reason: str(body.reason || 'Pembaruan informasi tenant via Governance Control Center', 300),
       });
 
@@ -955,6 +1231,7 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
         tenant: {
           ...existing,
           ...patch,
+          subscriptionEndTs: parsedEndTs ? parsedEndTs.toISOString() : existing.subscriptionEndTs,
           id: tenantId,
           tenantId,
         },
@@ -968,6 +1245,298 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
           : null,
         err,
         fallbackMessage: 'Gagal memperbarui data tenant.',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 5b. POST /api/governance/tenants/subscription (Founder Subscription Lifecycle & Renewal)
+  // ---------------------------------------------------------------------------
+  router.post('/tenants/subscription', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      const body = req.body as {
+        tenantId?: string;
+        mode?: 'renew' | 'set_dates' | 'set_status';
+        planId?: string;
+        billingCycle?: 'monthly' | 'annual';
+        startDate?: string;
+        endDate?: string;
+        durationDays?: number;
+        status?: 'active' | 'trial' | 'suspended' | 'inactive' | 'expired' | 'cancelled';
+        paymentStatus?: 'unpaid' | 'pending_verification' | 'paid' | 'rejected';
+        amount?: number;
+        referenceCode?: string;
+        verificationNotes?: string;
+        reason?: string;
+      };
+
+      const tenantId = str(body.tenantId, 80);
+      const mode = body.mode || 'set_dates';
+      if (!tenantId || !deps.validIdRegex.test(tenantId)) {
+        res.status(400).json({ error: 'tenantId tidak valid.' });
+        return;
+      }
+
+      const existing = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${tenantId}`, admin.idToken);
+      if (!existing) {
+        res.status(404).json({ error: 'Tenant tidak ditemukan.' });
+        return;
+      }
+      if (existing.status === 'deleted' || existing.deleted === true) {
+        res.status(409).json({ error: 'Tenant yang sudah dihapus tidak dapat diubah langganannya.' });
+        return;
+      }
+
+      const planId = str(body.planId || existing.planId || 'plan_starter', 64);
+      if (!deps.validIdRegex.test(planId)) {
+        res.status(400).json({ error: 'planId tidak valid.' });
+        return;
+      }
+      const billingCycle: 'monthly' | 'annual' =
+        body.billingCycle === 'annual' || (!body.billingCycle && existing.billingCycle === 'annual')
+          ? 'annual'
+          : 'monthly';
+
+      const planDoc = await fetchFirestoreDoc(deps.firestoreBase, `subscription_plans/${planId}`, admin.idToken);
+      const planDurationDays = planDoc
+        ? Number(billingCycle === 'annual' ? planDoc.annualDurationDays || 365 : planDoc.monthlyDurationDays || 30)
+        : billingCycle === 'annual'
+          ? 365
+          : 30;
+      const defaultPrice = planDoc
+        ? Number(
+            billingCycle === 'annual'
+              ? (planDoc.annualPrice ?? planDoc.priceAnnual)
+              : (planDoc.monthlyPrice ?? planDoc.priceMonthly),
+          ) || 0
+        : 0;
+
+      const todayYmd = getTodayJakartaYmd();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const patch: Record<string, unknown> = {
+        planId,
+        billingCycle,
+      };
+      let paymentWrite: FirestoreWrite | null = null;
+      let actionName = 'update_tenant_subscription';
+
+      if (mode === 'set_status') {
+        const nextStatus = str(body.status, 30);
+        if (!VALID_SUBSCRIPTION_STATUSES.has(nextStatus)) {
+          res.status(400).json({ error: 'Status langganan tidak valid.' });
+          return;
+        }
+        if (
+          tenantId === PRIMARY_PROTECTED_TENANT_ID &&
+          ['suspended', 'inactive', 'expired', 'cancelled'].includes(nextStatus)
+        ) {
+          res.status(403).json({
+            error: 'Tenant utama platform (Tiramo Farm) dilindungi dan tidak dapat ditangguhkan atau dinonaktifkan.',
+          });
+          return;
+        }
+        patch.status = nextStatus;
+        patch.subscriptionStatus = nextStatus;
+        if (body.paymentStatus && VALID_PAYMENT_STATUSES.has(body.paymentStatus)) {
+          patch.paymentStatus = body.paymentStatus;
+        }
+        actionName = `set_tenant_status_${nextStatus}`;
+      } else if (mode === 'renew') {
+        const duration =
+          typeof body.durationDays === 'number' && Number.isFinite(body.durationDays) && body.durationDays > 0
+            ? Math.round(body.durationDays)
+            : planDurationDays;
+        const currentEndMs =
+          parseUnknownDateToMs(existing.subscriptionEndTs) ??
+          parseUnknownDateToMs(existing.subscriptionEndsAt);
+        let startDateYmd = todayYmd;
+        let endDateYmd = addDaysToJakartaYmd(todayYmd, duration);
+        if (body.startDate && /^\d{4}-\d{2}-\d{2}$/.test(body.startDate)) {
+          startDateYmd = body.startDate;
+          endDateYmd =
+            body.endDate && /^\d{4}-\d{2}-\d{2}$/.test(body.endDate)
+              ? body.endDate
+              : addDaysToJakartaYmd(startDateYmd, duration);
+        } else if (currentEndMs !== null && currentEndMs > nowMs) {
+          const existingEndYmd = getTodayJakartaYmd(currentEndMs);
+          startDateYmd = str(existing.subscriptionStartAt || todayYmd, 40) || todayYmd;
+          endDateYmd =
+            body.endDate && /^\d{4}-\d{2}-\d{2}$/.test(body.endDate)
+              ? body.endDate
+              : addDaysToJakartaYmd(existingEndYmd, duration);
+        }
+
+        const startTs = parseJakartaYmdToDate(startDateYmd, 'start')!;
+        const endTs = parseJakartaYmdToDate(endDateYmd, 'end')!;
+        if (endTs.getTime() <= startTs.getTime()) {
+          res.status(400).json({ error: 'Tanggal berakhir perpanjangan harus setelah tanggal mulai.' });
+          return;
+        }
+
+        patch.status = 'active';
+        patch.subscriptionStatus = 'active';
+        patch.paymentStatus = 'paid';
+        patch.subscriptionStartAt = startDateYmd;
+        patch.subscriptionEndsAt = endDateYmd;
+        patch.subscriptionStartTs = startTs;
+        patch.subscriptionEndTs = endTs;
+        patch.lastRenewalAt = nowIso;
+        actionName = 'renew_tenant_subscription';
+
+        const paidAmount =
+          typeof body.amount === 'number' && Number.isFinite(body.amount) && body.amount >= 0
+            ? body.amount
+            : defaultPrice;
+        const paymentId = `pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const refCode = str(body.referenceCode || generateReferenceCode('REN'), 64);
+        paymentWrite = {
+          update: {
+            name: dbDocPath(deps, `platform_payments/${paymentId}`),
+            fields: toFields({
+              tenantId,
+              tenantName: str(existing.name || tenantId, 120),
+              planId,
+              billingCycle,
+              amount: paidAmount,
+              method: 'manual_transfer',
+              status: 'paid',
+              period: `${startDateYmd} s/d ${endDateYmd}`,
+              referenceCode: refCode,
+              startDate: startDateYmd,
+              endDate: endDateYmd,
+              verificationNotes: str(body.verificationNotes || body.reason || 'Perpanjangan manual diverifikasi Founder', 500),
+              verifiedBy: admin.uid,
+              paidAt: nowIso,
+            }),
+          },
+          updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
+          currentDocument: { exists: false },
+        };
+      } else {
+        // set_dates
+        const startDateYmd = str(body.startDate || existing.subscriptionStartAt || todayYmd, 40);
+        const endDateYmd = str(body.endDate || existing.subscriptionEndsAt || addDaysToJakartaYmd(startDateYmd, planDurationDays), 40);
+        const startTs = parseJakartaYmdToDate(startDateYmd, 'start');
+        const endTs = parseJakartaYmdToDate(endDateYmd, 'end');
+        if (!startTs || !endTs) {
+          res.status(400).json({ error: 'Format tanggal mulai & berakhir wajib YYYY-MM-DD.' });
+          return;
+        }
+        if (endTs.getTime() < startTs.getTime()) {
+          res.status(400).json({ error: 'Tanggal berakhir tidak boleh lebih awal dari tanggal mulai.' });
+          return;
+        }
+
+        const requestedStatus = body.status && VALID_SUBSCRIPTION_STATUSES.has(body.status)
+          ? body.status
+          : endTs.getTime() < nowMs && tenantId !== PRIMARY_PROTECTED_TENANT_ID
+            ? 'expired'
+            : String(existing.status || 'active') === 'expired'
+              ? 'active'
+              : String(existing.status || 'active');
+
+        if (
+          tenantId === PRIMARY_PROTECTED_TENANT_ID &&
+          ['suspended', 'inactive', 'expired', 'cancelled'].includes(requestedStatus)
+        ) {
+          res.status(403).json({
+            error: 'Tenant utama platform (Tiramo Farm) dilindungi dan tidak boleh di-lock.',
+          });
+          return;
+        }
+
+        patch.status = requestedStatus;
+        patch.subscriptionStatus = requestedStatus;
+        patch.subscriptionStartAt = startDateYmd;
+        patch.subscriptionEndsAt = endDateYmd;
+        patch.subscriptionStartTs = startTs;
+        patch.subscriptionEndTs = endTs;
+        if (body.paymentStatus && VALID_PAYMENT_STATUSES.has(body.paymentStatus)) {
+          patch.paymentStatus = body.paymentStatus;
+        }
+
+        if (typeof body.amount === 'number' && Number.isFinite(body.amount) && body.amount > 0) {
+          const paymentId = `pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          paymentWrite = {
+            update: {
+              name: dbDocPath(deps, `platform_payments/${paymentId}`),
+              fields: toFields({
+                tenantId,
+                tenantName: str(existing.name || tenantId, 120),
+                planId,
+                billingCycle,
+                amount: body.amount,
+                method: 'manual_transfer',
+                status: 'paid',
+                period: `${startDateYmd} s/d ${endDateYmd}`,
+                referenceCode: str(body.referenceCode || generateReferenceCode('REN'), 64),
+                startDate: startDateYmd,
+                endDate: endDateYmd,
+                verificationNotes: str(body.verificationNotes || body.reason || 'Penyesuaian periode langganan oleh Founder', 500),
+                verifiedBy: admin.uid,
+                paidAt: nowIso,
+              }),
+            },
+            updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
+            currentDocument: { exists: false },
+          };
+        }
+      }
+
+      const tenantWrite: FirestoreWrite = {
+        update: {
+          name: dbDocPath(deps, `tenants/${tenantId}`),
+          fields: toFields(patch),
+        },
+        updateMask: { fieldPaths: Object.keys(patch) },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: true },
+      };
+
+      const { write: auditWrite } = buildAuditWrite(deps, {
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        action: actionName,
+        module: 'subscriptions',
+        targetId: tenantId,
+        beforeSummary: `status=${String(existing.status || '')}; plan=${String(existing.planId || '')}; ends=${String(existing.subscriptionEndsAt || '')}`,
+        afterSummary: `status=${String(patch.status || existing.status || '')}; plan=${planId}; cycle=${billingCycle}; start=${String(patch.subscriptionStartAt || existing.subscriptionStartAt || '')}; ends=${String(patch.subscriptionEndsAt || existing.subscriptionEndsAt || '')}`,
+        reason: str(body.reason || body.verificationNotes || 'Pengelolaan langganan oleh Founder Control Center', 300),
+      });
+
+      const writes: FirestoreWrite[] = [tenantWrite, ...(paymentWrite ? [paymentWrite] : []), auditWrite];
+      await commitFirestoreWrites(deps.firestoreBase, admin.idToken, writes);
+
+      res.json({
+        ok: true,
+        tenant: {
+          ...existing,
+          ...patch,
+          subscriptionStartTs:
+            patch.subscriptionStartTs instanceof Date
+              ? patch.subscriptionStartTs.toISOString()
+              : existing.subscriptionStartTs,
+          subscriptionEndTs:
+            patch.subscriptionEndTs instanceof Date
+              ? patch.subscriptionEndTs.toISOString()
+              : existing.subscriptionEndTs,
+          id: tenantId,
+          tenantId,
+        },
+      });
+    } catch (err) {
+      sendErrorResponse(req, res, {
+        module: 'governance:subscriptions',
+        operation: 'manage_subscription',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal memperbarui langganan tenant.',
       });
     }
   });

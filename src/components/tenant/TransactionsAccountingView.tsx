@@ -44,6 +44,10 @@ import { formatIdr, todayIso } from '../../lib/formatters';
 import { useMotionSettings } from '../../context/MotionContext';
 import { STANDARD_TOAST_MESSAGES, useToast } from '../../context/ToastContext';
 import { apiRequest } from '../../services/apiClient';
+import {
+  recordTransactionPaymentWithFallback,
+  reverseTransactionWithFallback,
+} from '../../services/accountingService';
 import { deleteCrudRecord, saveCrudRecord } from '../../services/crudService';
 import { createTenantDoc, updateTenantDoc } from '../../services/tenantDataService';
 import type { CrudFieldRule } from '../../services/validationService';
@@ -379,10 +383,10 @@ export function TransactionsAccountingView({
     if (!canControlFinance || tx.status === 'reversed') return;
     const toastId = showLoading('Membuat jurnal koreksi (reversal)...');
     try {
-      await apiRequest('/api/accounting/transactions/reverse', {
-        method: 'POST',
-        body: { tenantId, txId: tx.id, reason: 'Koreksi / Reversal Akuntansi' },
-        fallbackErrorMessage: 'Gagal melakukan reversal transaksi.',
+      await reverseTransactionWithFallback({
+        tenantId,
+        txId: tx.id,
+        reason: 'Koreksi / Reversal Akuntansi',
       });
       setSelectedTx(null);
       resolveToast(toastId, 'Transaksi dibatalkan dengan jurnal koreksi.', 'success');
@@ -404,18 +408,14 @@ export function TransactionsAccountingView({
     const toastId = showLoading('Mencatat pembayaran tagihan...');
     try {
       if (settleTarget.source === 'transaction') {
-        await apiRequest('/api/accounting/transactions/payment', {
-          method: 'POST',
-          body: {
-            tenantId,
-            txId: settleTarget.id,
-            amount: amt,
-            date: todayIso(),
-            method: settleMethod,
-            cashAccount: settleAcc,
-            notes: settleNotes || 'Pelunasan tagihan',
-          },
-          fallbackErrorMessage: 'Gagal mencatat pelunasan tagihan.',
+        await recordTransactionPaymentWithFallback({
+          tenantId,
+          txId: settleTarget.id,
+          amount: amt,
+          date: todayIso(),
+          method: settleMethod,
+          cashAccount: settleAcc,
+          notes: settleNotes || 'Pelunasan tagihan',
         });
       } else if (settleTarget.source === 'sale') {
         await updateTenantDoc(tenantId, 'sales', settleTarget.id, { paymentStatus: 'paid' });

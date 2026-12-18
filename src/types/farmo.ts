@@ -47,6 +47,34 @@ export interface TenantOwnerLock {
   updatedAt?: unknown;
 }
 
+export type BillingCycle = 'monthly' | 'annual';
+
+export type SubscriptionStatus =
+  | 'pending'
+  | 'trial'
+  | 'active'
+  | 'expiring_soon'
+  | 'expired'
+  | 'inactive'
+  | 'suspended'
+  | 'cancelled';
+
+export type PaymentVerificationStatus =
+  | 'unpaid'
+  | 'pending_payment'
+  | 'pending_verification'
+  | 'paid'
+  | 'rejected';
+
+export type TenantRequestStatus =
+  | 'draft'
+  | 'pending'
+  | 'pending_payment'
+  | 'pending_verification'
+  | 'approved'
+  | 'rejected'
+  | 'cancelled';
+
 export interface SubscriptionPlan {
   id: string;
   planId: string;
@@ -55,6 +83,8 @@ export interface SubscriptionPlan {
   description: string;
   monthlyPrice: number;
   annualPrice: number;
+  monthlyDurationDays?: number;
+  annualDurationDays?: number;
   trialDays: number;
   maxUsers: number;
   maxLocations: number;
@@ -76,14 +106,22 @@ export interface Tenant {
   businessType: string;
   status: TenantStatus;
   planId: string;
-  billingCycle: 'monthly' | 'annual';
+  billingCycle: BillingCycle;
   ownerUid: string;
   ownerEmail: string;
   storageUsedMb: number;
   aiTokensUsed: number;
   memberCount: number;
   trialEndsAt: string;
+  subscriptionStartAt?: string;
   subscriptionEndsAt: string;
+  subscriptionStartTs?: unknown;
+  subscriptionEndTs?: unknown;
+  subscriptionStatus?: SubscriptionStatus;
+  paymentStatus?: PaymentVerificationStatus;
+  approvedBy?: string;
+  approvedAt?: string;
+  lastRenewalAt?: string;
   deleted?: boolean;
   deletedAt?: string;
   deletedBy?: string;
@@ -110,14 +148,22 @@ export interface TenantMembership {
 export interface TenantRequest {
   id: string;
   companyName: string;
+  fullName?: string;
   email: string;
   phone: string;
   address: string;
   businessType: string;
   planId: string;
+  billingCycle?: BillingCycle;
+  amount?: number;
+  referenceCode?: string;
   requesterUid: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: TenantRequestStatus;
   reviewedBy: string;
+  verificationNotes?: string;
+  rejectionReason?: string;
+  whatsappConfirmedAt?: string;
+  approvedTenantId?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -127,6 +173,11 @@ export interface PlatformSetting {
   maintenanceMode: boolean;
   paymentGatewayProvider: string;
   paymentGatewayEnabled: boolean;
+  founderWhatsapp?: string;
+  bankName?: string;
+  bankAccountNumber?: string;
+  bankAccountHolder?: string;
+  manualPaymentInstructions?: string;
   updatedBy: string;
   updatedAt?: unknown;
 }
@@ -175,13 +226,21 @@ export interface SupportGrant {
 export interface PlatformPayment {
   id: string;
   tenantId: string;
+  tenantName?: string;
   planId: string;
+  billingCycle?: BillingCycle;
+  period?: string;
   amount: number;
   currency: string;
-  method: 'va' | 'qris' | 'ewallet' | 'bank_transfer' | 'card';
-  status: 'pending' | 'paid' | 'failed' | 'refunded';
+  method: 'va' | 'qris' | 'ewallet' | 'bank_transfer' | 'card' | 'manual_transfer';
+  status: 'pending' | 'pending_verification' | 'paid' | 'failed' | 'rejected' | 'refunded';
   invoiceNumber: string;
   externalRef: string;
+  referenceCode?: string;
+  startDate?: string;
+  endDate?: string;
+  verificationNotes?: string;
+  verifiedBy?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

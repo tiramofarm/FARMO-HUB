@@ -22,6 +22,26 @@ export class ApiRequestError extends Error {
   }
 }
 
+export function isApiBackendUnavailable(err: unknown): boolean {
+  if (!(err instanceof ApiRequestError)) return false;
+  if (
+    err.code === 'API_ENDPOINT_UNAVAILABLE' ||
+    err.code === 'SERVER_INIT_ERROR' ||
+    err.code === 'SERVER_UNAVAILABLE' ||
+    err.code === 'NETWORK_ERROR'
+  ) {
+    return true;
+  }
+  if (err.status === 502 || err.status === 503 || err.status === 504) {
+    return true;
+  }
+  // If Express returned a generic non-business 404 for an unmounted /api/* route
+  if (err.status === 404 && (err.code === 'NOT_FOUND' || err.code === 'HTTP_404') && !err.details?.code) {
+    return true;
+  }
+  return false;
+}
+
 export interface ApiRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;

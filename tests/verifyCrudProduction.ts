@@ -15,6 +15,12 @@ import {
   type FirestoreWrite,
 } from '../serverFirestoreRest.js';
 import { classifyServerError, sanitizeErrorMessage } from '../serverErrorHandler.js';
+import {
+  buildFounderWhatsAppUrl,
+  computeRenewalDates,
+  evaluateTenantSubscription,
+  formatJakartaDate,
+} from '../src/lib/subscriptionUtils.js';
 
 interface TestResult {
   name: string;
@@ -335,6 +341,7 @@ async function main() {
     tok_investor_a: { uid: 'uid_investor_a', email: 'investor@alpha.test', email_verified: true } as DecodedIdToken,
     tok_deactivated: { uid: 'uid_deactivated', email: 'revoked@alpha.test', email_verified: true } as DecodedIdToken,
     tok_cimalaka: { uid: 'uid_cimalaka', email: 'nirmala.architect01@gmail.com', email_verified: true } as DecodedIdToken,
+    tok_new_farm: { uid: 'uid_new_farm', email: 'owner@jamursubur.test', name: 'Budi Petani', email_verified: true } as unknown as DecodedIdToken,
   };
 
   const app = createApiApp({
@@ -387,8 +394,12 @@ async function main() {
         functions?: Record<string, { includeFiles?: string }>;
       };
       assert.ok(
-        vercelCfg.rewrites?.some((r) => r.source === '/api/(.*)' && r.destination === '/api?__farmo_path=$1'),
-        'vercel.json must rewrite /api/(.*) to /api?__farmo_path=$1',
+        vercelCfg.rewrites?.some(
+          (r) =>
+            r.source === '/api/(.*)' &&
+            (r.destination === '/api/index?__farmo_path=$1' || r.destination === '/api?__farmo_path=$1'),
+        ),
+        'vercel.json must rewrite /api/(.*) to /api/index?__farmo_path=$1',
       );
       assert.ok(
         vercelCfg.rewrites?.some((r) => r.source.includes('(?!api') && r.destination === '/index.html'),
@@ -1508,6 +1519,235 @@ async function main() {
       assert.equal(mockFs.getDecoded('tenants/tiramo_farm_dup'), null);
       assert.ok(mockFs.getDecoded('tenants/tiramo_farm'), 'Primary tiramo_farm must stay intact');
       assert.equal(mockFs.getDecoded('tenant_owner_locks/uid_founder')?.tenantId, 'tiramo_farm');
+    });
+
+    // 18. Manual Payment Registration -> WhatsApp Confirmation -> Founder Approval -> Automatic Expiry Lock (403) -> Renewal Unlock
+    await runTest('18. Manual payment registration, WhatsApp confirmation, Founder approval, auto-lock on expiry (403) & renewal unlock', async () => {
+      mockFs.seed('platform_settings/global', {
+        registrationMode: 'approval_required',
+        maintenanceMode: false,
+        paymentGatewayProvider: 'manual_transfer',
+        paymentGatewayEnabled: true,
+        founderWhatsapp: '6281234567890',
+        manualPaymentBankName: 'BCA',
+        manualPaymentAccountNumber: '1234567890',
+        manualPaymentAccountHolder: 'PT FARMO HUB INDONESIA',
+      });
+      mockFs.seed('subscription_plans/plan_professional', {
+        planId: 'plan_professional',
+        code: 'professional',
+        name: 'FARMO PROFESSIONAL',
+        monthlyPrice: 699000,
+        annualPrice: 6990000,
+        monthlyDurationDays: 30,
+        annualDurationDays: 365,
+        trialDays: 14,
+        active: true,
+      });
+
+      // Step 1: New customer registers in approval_required mode -> status pending_payment + referenceCode
+      const regRes = await apiCall('/api/governance/tenants/register', {
+        token: 'tok_new_farm',
+        body: {
+          fullName: 'Budi Petani',
+          companyName: 'Jamur Subur Jaya',
+          email: 'owner@jamursubur.test',
+          phone: '08123456789',
+          address: 'Bogor, Jawa Barat',
+          businessType: 'Budidaya Jamur Tiram',
+          planId: 'plan_professional',
+          billingCycle: 'monthly',
+        },
+      });
+      assert.equal(regRes.status, 201);
+      assert.equal(regRes.json.mode, 'approval_required');
+      assert.equal(regRes.json.status, 'pending_payment');
+      assert.equal(regRes.json.amount, 699000);
+      assert.ok(String(regRes.json.referenceCode || '').startsWith('REG-'));
+      const reqId = String(regRes.json.requestId);
+      assert.ok(reqId);
+
+      // Step 2: Requester confirms manual payment via WhatsApp -> status transitions to pending_verification
+      const confirmRes = await apiCall('/api/governance/tenants/confirm-payment', {
+        token: 'tok_new_farm',
+        body: { requestId: reqId },
+      });
+      assert.equal(confirmRes.status, 200);
+      assert.equal(confirmRes.json.status, 'pending_verification');
+      assert.equal(mockFs.getDecoded(`tenant_requests/${reqId}`)?.status, 'pending_verification');
+
+      // Step 3: Non-founder CANNOT approve
+      const nonFounderApprove = await apiCall('/api/governance/tenants/approve-request', {
+        token: 'tok_admin_a',
+        body: { requestId: reqId },
+      });
+      assert.equal(nonFounderApprove.status, 403);
+
+      // Step 4: Founder approves with explicit startDate & endDate (already expired in the past to test immediate expiry lock!)
+      const approveRes = await apiCall('/api/governance/tenants/approve-request', {
+        token: 'tok_founder',
+        body: {
+          requestId: reqId,
+          planId: 'plan_professional',
+          billingCycle: 'monthly',
+          amount: 699000,
+          startDate: '2026-01-01',
+          endDate: '2026-01-31',
+          initialStatus: 'active',
+          verificationNotes: 'Transfer BCA terverifikasi via WhatsApp',
+        },
+      });
+      assert.equal(approveRes.status, 200);
+      const newTenantId = String(approveRes.json.tenantId);
+      assert.ok(newTenantId.startsWith('jamur_subur_jaya_'));
+      const approvedTenant = mockFs.getDecoded(`tenants/${newTenantId}`);
+      assert.ok(approvedTenant);
+      assert.equal(approvedTenant?.subscriptionStartAt, '2026-01-01');
+      assert.equal(approvedTenant?.subscriptionEndsAt, '2026-01-31');
+      assert.ok(approvedTenant?.subscriptionStartTs);
+      assert.ok(approvedTenant?.subscriptionEndTs);
+      assert.equal(approvedTenant?.paymentStatus, 'paid');
+
+      // Payment record created with status paid & method manual_transfer
+      const payments = mockFs.listDecoded('platform_payments').filter((p) => p.tenantId === newTenantId);
+      assert.equal(payments.length, 1);
+      assert.equal(payments[0].status, 'paid');
+      assert.equal(payments[0].amount, 699000);
+
+      // Step 5: Because subscriptionEndTs (2026-01-31) is in the past, operational CRUD MUST be blocked with 403 SUBSCRIPTION_EXPIRED!
+      const expiredWrite = await apiCall('/api/crud/save', {
+        token: 'tok_new_farm',
+        body: {
+          tenantId: newTenantId,
+          collection: 'customers',
+          payload: { name: 'Should Be Blocked By Expiry' },
+        },
+      });
+      assert.equal(expiredWrite.status, 403);
+      assert.equal(expiredWrite.json.code, 'SUBSCRIPTION_EXPIRED');
+
+      // Seed an operational record to verify data is NEVER deleted during lock or renewal
+      mockFs.seed(`tenants/${newTenantId}/customers/cust_preserved_1`, {
+        tenantId: newTenantId,
+        name: 'Pelanggan Lama Aman',
+        active: true,
+      });
+
+      // Step 6: Founder renews subscription manually -> automatically unlocks tenant & preserves data
+      const renewRes = await apiCall('/api/governance/tenants/subscription', {
+        token: 'tok_founder',
+        body: {
+          tenantId: newTenantId,
+          mode: 'renew',
+          planId: 'plan_professional',
+          billingCycle: 'monthly',
+          amount: 699000,
+          notes: 'Perpanjangan manual bulan berikutnya',
+        },
+      });
+      assert.equal(renewRes.status, 200);
+      assert.equal(renewRes.json.ok, true);
+      assert.equal(mockFs.getDecoded(`tenants/${newTenantId}`)?.status, 'active');
+
+      // Step 7: Immediately after renewal, tenant owner CAN write CRUD again & old data is preserved!
+      const unlockedWrite = await apiCall('/api/crud/save', {
+        token: 'tok_new_farm',
+        body: {
+          tenantId: newTenantId,
+          collection: 'customers',
+          payload: { name: 'Pelanggan Baru Setelah Perpanjangan' },
+        },
+      });
+      assert.equal(unlockedWrite.status, 200);
+      assert.equal(unlockedWrite.json.success, true);
+      assert.ok(mockFs.getDecoded(`tenants/${newTenantId}/customers/cust_preserved_1`), 'Existing tenant data must never be deleted');
+    });
+
+    // 19. Subscription Utility Unit Assertions (Asia/Jakarta WIB, 7d/3d/1d warnings, renewal math, WhatsApp link honesty)
+    await runTest('19. Subscription utils (Asia/Jakarta WIB, warning thresholds, renewal day-preservation, WhatsApp deep link)', async () => {
+      const fixedNow = Date.parse('2026-06-15T05:00:00.000Z'); // 2026-06-15 12:00 WIB
+
+      // Protected primary tenant tiramo_farm never auto-locks even with past date
+      const tiramoEval = evaluateTenantSubscription(
+        { tenantId: 'tiramo_farm', status: 'active', subscriptionEndsAt: '2025-01-01' },
+        fixedNow,
+      );
+      assert.equal(tiramoEval.isProtected, true);
+      assert.equal(tiramoEval.isOperational, true);
+      assert.equal(tiramoEval.isExpired, false);
+
+      // 5 days left -> warningLevel '7d', operational
+      const warn7 = evaluateTenantSubscription(
+        { tenantId: 'farm_x', status: 'active', subscriptionEndsAt: '2026-06-20' },
+        fixedNow,
+      );
+      assert.equal(warn7.isOperational, true);
+      assert.equal(warn7.isExpiringSoon, true);
+      assert.equal(warn7.warningLevel, '7d');
+
+      // 2 days left -> warningLevel '3d'
+      const warn3 = evaluateTenantSubscription(
+        { tenantId: 'farm_x', status: 'active', subscriptionEndsAt: '2026-06-17' },
+        fixedNow,
+      );
+      assert.equal(warn3.warningLevel, '3d');
+
+      // Today -> warningLevel '1d'
+      const warn1 = evaluateTenantSubscription(
+        { tenantId: 'farm_x', status: 'active', subscriptionEndsAt: '2026-06-15' },
+        fixedNow,
+      );
+      assert.equal(warn1.isOperational, true);
+      assert.equal(warn1.warningLevel, '1d');
+
+      // Yesterday -> expired & locked
+      const expired = evaluateTenantSubscription(
+        { tenantId: 'farm_x', status: 'active', subscriptionEndsAt: '2026-06-14' },
+        fixedNow,
+      );
+      assert.equal(expired.isOperational, false);
+      assert.equal(expired.isExpired, true);
+      assert.equal(expired.effectiveStatus, 'expired');
+
+      // Renewal while still active preserves remaining days
+      const activeRenewal = computeRenewalDates({
+        currentEndAt: '2026-06-20',
+        billingCycle: 'monthly',
+        durationDays: 30,
+        nowMs: fixedNow,
+      });
+      assert.equal(activeRenewal.preservedRemainingDays, true);
+      assert.equal(activeRenewal.endDateYmd, '2026-07-20');
+
+      // Renewal when already expired starts fresh from today
+      const expiredRenewal = computeRenewalDates({
+        currentEndAt: '2026-06-10',
+        billingCycle: 'monthly',
+        durationDays: 30,
+        nowMs: fixedNow,
+      });
+      assert.equal(expiredRenewal.preservedRemainingDays, false);
+      assert.equal(expiredRenewal.startDateYmd, '2026-06-15');
+      assert.equal(expiredRenewal.endDateYmd, '2026-07-15');
+
+      // Jakarta formatting & WhatsApp URL generation
+      assert.ok(formatJakartaDate('2026-06-15').includes('2026'));
+      const wa = buildFounderWhatsAppUrl({
+        platformSettings: { founderWhatsapp: '0812-3456-7890' } as never,
+        userName: 'Budi',
+        userEmail: 'budi@farm.id',
+        companyName: 'Jamur Subur',
+        planName: 'FARMO PROFESSIONAL',
+        billingCycle: 'monthly',
+        amount: 699000,
+        referenceCode: 'REG-20260615-AB12',
+        purpose: 'registration',
+      });
+      assert.ok(wa.startsWith('https://wa.me/6281234567890?text='));
+      const decodedWa = decodeURIComponent(wa);
+      assert.ok(decodedWa.includes('Jamur Subur'));
+      assert.ok(decodedWa.includes('REG-20260615-AB12'));
+      assert.ok(decodedWa.includes('Bukti transfer akan saya lampirkan langsung di chat WhatsApp'));
     });
   } finally {
     globalThis.fetch = realFetch;

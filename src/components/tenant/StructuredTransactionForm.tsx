@@ -9,7 +9,7 @@ import {
   Save,
   Trash2,
 } from 'lucide-react';
-import { apiRequest } from '../../services/apiClient';
+import { commitTransactionWithFallback } from '../../services/accountingService';
 import { createTenantDoc } from '../../services/tenantDataService';
 import { formatIdr, todayIso } from '../../lib/formatters';
 import { useMotionSettings } from '../../context/MotionContext';
@@ -464,59 +464,50 @@ export function StructuredTransactionForm({
     setSubmitting(true);
     try {
       const partyObj = partyOptions.find((p) => p.id === partyId);
-      const json = await apiRequest<{
-        error?: string;
-        txNumber?: string;
-        status?: string;
-        deduplicated?: boolean;
-      }>('/api/accounting/transactions/commit', {
-        method: 'POST',
-        body: {
-          tenantId,
-          draftTxId: editingDraft?.id,
-          idempotencyKey,
-          txNumber,
-          date: txDate,
-          txKind,
-          txTypeId: activeTxTypeCfg.id,
-          txTypeCode: activeTxTypeCfg.code,
-          category,
-          subcategory: activeTxTypeCfg.label || txKind,
-          ownerUid,
-          ownerName,
-          partyType:
-            partyObj?.type ||
-            (txKind === 'sale' || txKind === 'receivable_collection'
-              ? 'customer'
-              : txKind === 'capital_in' || txKind === 'capital_return' || txKind === 'cash_advance'
-                ? 'investor'
-                : txKind === 'debt_payment' || txKind === 'capex' || txKind === 'opex' || txKind === 'purchase'
-                  ? 'vendor'
-                  : 'other'),
-          partyId,
-          partyName: partyName.trim(),
-          description: description.trim(),
-          items: items.map((it) => ({
-            itemId: it.itemId || '',
-            productName: it.productName.trim(),
-            quantity: Number(it.quantity),
-            unit: it.unit || 'unit',
-            unitPrice: Number(it.unitPrice),
-          })),
-          discount: discNum,
-          tax: taxNum,
-          additionalFee: feeNum,
-          cashAccount,
-          transferTargetAccount: txKind === 'transfer' ? transferTargetAccount : undefined,
-          paymentMethod,
-          paymentStatus,
-          paidAmount: effectivePaidAmount,
-          dueDate,
-          classification,
-          cycle: cycle || undefined,
-          saveAsDraft,
-        },
-        fallbackErrorMessage: 'Gagal menyimpan transaksi dan jurnal akuntansi.',
+      const json = await commitTransactionWithFallback({
+        tenantId,
+        draftTxId: editingDraft?.id,
+        idempotencyKey,
+        txNumber,
+        date: txDate,
+        txKind,
+        txTypeId: activeTxTypeCfg.id,
+        txTypeCode: activeTxTypeCfg.code,
+        category,
+        subcategory: activeTxTypeCfg.label || txKind,
+        ownerUid,
+        ownerName,
+        partyType:
+          partyObj?.type ||
+          (txKind === 'sale' || txKind === 'receivable_collection'
+            ? 'customer'
+            : txKind === 'capital_in' || txKind === 'capital_return' || txKind === 'cash_advance'
+              ? 'investor'
+              : txKind === 'debt_payment' || txKind === 'capex' || txKind === 'opex' || txKind === 'purchase'
+                ? 'vendor'
+                : 'other'),
+        partyId,
+        partyName: partyName.trim(),
+        description: description.trim(),
+        items: items.map((it) => ({
+          itemId: it.itemId || '',
+          productName: it.productName.trim(),
+          quantity: Number(it.quantity),
+          unit: it.unit || 'unit',
+          unitPrice: Number(it.unitPrice),
+        })),
+        discount: discNum,
+        tax: taxNum,
+        additionalFee: feeNum,
+        cashAccount,
+        transferTargetAccount: txKind === 'transfer' ? transferTargetAccount : undefined,
+        paymentMethod,
+        paymentStatus,
+        paidAmount: effectivePaidAmount,
+        dueDate,
+        classification,
+        cycle: cycle || undefined,
+        saveAsDraft,
       });
 
       setConfirmSaveOpen(false);

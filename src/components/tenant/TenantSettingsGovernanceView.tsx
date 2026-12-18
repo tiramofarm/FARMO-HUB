@@ -1,12 +1,30 @@
 import React, { useEffect, useState } from 'react';
 import { collection, doc, getDocs, limit, query, serverTimestamp, setDoc, Timestamp, where } from 'firebase/firestore';
-import { CheckCircle2, CreditCard, FileSpreadsheet, ImagePlus, LifeBuoy, RotateCcw, ShieldCheck, Sparkles, Upload } from 'lucide-react';
+import {
+  CalendarClock,
+  CheckCircle2,
+  Copy,
+  CreditCard,
+  ExternalLink,
+  FileSpreadsheet,
+  ImagePlus,
+  LifeBuoy,
+  MessageCircle,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+  Upload,
+} from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../firebase';
 import { createTenantDoc } from '../../services/tenantDataService';
 import { logTenantAudit } from '../../services/bootstrapService';
 import { parseImportWorkbookPreview, type WorkbookPreviewRow } from '../../services/reportExportService';
 import { resizeLogoImageFile, saveTenantLogoUrl } from '../../services/tenantBrandingService';
 import { formatIdr, generateDocId } from '../../lib/formatters';
+import {
+  buildFounderWhatsAppUrl,
+  evaluateTenantSubscription,
+} from '../../lib/subscriptionUtils';
 import type { MotionPreference } from '../../config/motion';
 import { useMotionSettings } from '../../context/MotionContext';
 import type {
@@ -15,6 +33,7 @@ import type {
   BackupHistoryRecord,
   BackupScheduleRecord,
   InvestorRecord,
+  PlatformSetting,
   ProductionRecord,
   SubscriptionPlan,
   Tenant,
@@ -38,6 +57,7 @@ interface Props {
   initialSubTab?: SubTab;
   onSubTabChange?: (sub: SubTab) => void;
   plans: SubscriptionPlan[];
+  platformSettings?: PlatformSetting | null;
   transactions: TransactionRecord[];
   production: ProductionRecord[];
   investors: InvestorRecord[];
@@ -72,6 +92,7 @@ export function TenantSettingsGovernanceView({
   initialSubTab,
   onSubTabChange,
   plans,
+  platformSettings,
   transactions,
   production,
   investors,
@@ -650,63 +671,170 @@ export function TenantSettingsGovernanceView({
         </div>
       )}
 
-      {subTab === 'subscription' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <PanelCard title="Status Langganan Tenant" subtitle="Upgrade/downgrade tidak pernah menghapus data historis">
-            <div className="space-y-3 text-xs">
-              <div className="flex justify-between py-2 border-b border-[#EBF0EC] dark:border-[#183025]">
-                <span>Status Tenant</span>
-                <span className="font-semibold uppercase text-[#16794B]">{tenant.status}</span>
-              </div>
-              <div className="flex justify-between py-2 border-b border-[#EBF0EC] dark:border-[#183025]">
-                <span>Paket Aktif</span>
-                <span className="font-mono font-semibold">{tenant.planId}</span>
-              </div>
-              <div className="flex justify-between py-2 border-b border-[#EBF0EC] dark:border-[#183025]">
-                <span>Masa Berlaku Hingga</span>
-                <span className="font-mono">{tenant.subscriptionEndsAt}</span>
-              </div>
-              <div className="flex justify-between py-2">
-                <span>Pemakaian Token AI</span>
-                <span className="font-mono">{tenant.aiTokensUsed.toLocaleString('id-ID')}</span>
-              </div>
-            </div>
-          </PanelCard>
+      {subTab === 'subscription' && (() => {
+        const subEval = evaluateTenantSubscription(tenant);
+        const currentPlan = plans.find((p) => p.planId === tenant.planId);
+        const selectedTargetPlan = plans.find((p) => p.planId === targetPlanId) || currentPlan || plans[0];
+        const cycle = tenant.billingCycle === 'annual' ? 'annual' : 'monthly';
+        const renewalAmount = selectedTargetPlan
+          ? cycle === 'annual'
+            ? selectedTargetPlan.annualPrice
+            : selectedTargetPlan.monthlyPrice
+          : 0;
+        const renewRef = `REN-${tenant.tenantId.slice(0, 6).toUpperCase()}-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}`;
+        const waRenewUrl = buildFounderWhatsAppUrl({
+          platformSettings,
+          userName: userEmail,
+          userEmail,
+          companyName: tenant.name,
+          planName: selectedTargetPlan?.name || tenant.planId,
+          billingCycle: cycle,
+          amount: renewalAmount,
+          referenceCode: renewRef,
+          purpose: 'renewal',
+          expiredAtLabel: subEval.endDateLabel,
+        });
 
-          <PanelCard title="Buat Tagihan Pembayaran / Upgrade Paket" subtitle="Mendukung VA, QRIS, E-Wallet, Transfer Bank (Verifikasi Webhook)">
-            <form onSubmit={handleCreatePaymentInvoice} className="space-y-3 text-xs">
-              <SearchableDropdown
-                value={targetPlanId}
-                onChange={(val) => setTargetPlanId(val)}
-                options={plans.map((p) => ({
-                  value: p.planId,
-                  label: `${p.name} — ${formatIdr(p.monthlyPrice)}/bulan`,
-                }))}
-                placeholder="Pilih paket langganan..."
-                searchPlaceholder="Cari paket..."
-                ariaLabel="Pilih Paket Langganan"
-              />
-              <SearchableDropdown
-                value={payMethod}
-                onChange={(val) => setPayMethod(val as 'va' | 'qris' | 'ewallet' | 'bank_transfer')}
-                options={[
-                  { value: 'qris', label: 'QRIS' },
-                  { value: 'va', label: 'Virtual Account (VA)' },
-                  { value: 'ewallet', label: 'E-Wallet' },
-                  { value: 'bank_transfer', label: 'Transfer Bank' },
-                ]}
-                placeholder="Pilih metode pembayaran..."
-                searchPlaceholder="Cari metode..."
-                ariaLabel="Metode Pembayaran Paket"
-              />
-              <button type="submit" disabled={!isTenantAdmin} className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-full bg-[#0C3B2E] text-white font-semibold disabled:opacity-50">
-                <CreditCard className="w-3.5 h-3.5" />
-                Buat Invoice Pembayaran (Pending)
-              </button>
-            </form>
-          </PanelCard>
-        </div>
-      )}
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <PanelCard
+              title="Status Langganan & Masa Aktif (WIB)"
+              subtitle="Perpanjangan atau upgrade paket tidak pernah menghapus data historis perusahaan Anda"
+            >
+              <div className="space-y-3 text-xs">
+                <div className="flex justify-between py-2 border-b border-[#EBF0EC] dark:border-[#183025]">
+                  <span>Status Efektif</span>
+                  <span
+                    className={`font-semibold uppercase ${
+                      subEval.isExpired
+                        ? 'text-red-600'
+                        : subEval.isExpiringSoon
+                          ? 'text-amber-600'
+                          : 'text-[#16794B]'
+                    }`}
+                  >
+                    {subEval.effectiveStatus}
+                    {subEval.isProtected ? ' (Protected)' : ''}
+                  </span>
+                </div>
+                <div className="flex justify-between py-2 border-b border-[#EBF0EC] dark:border-[#183025]">
+                  <span>Paket &amp; Siklus</span>
+                  <span className="font-semibold">
+                    {currentPlan?.name || tenant.planId} ({cycle === 'annual' ? 'Tahunan' : 'Bulanan'})
+                  </span>
+                </div>
+                <div className="flex justify-between py-2 border-b border-[#EBF0EC] dark:border-[#183025]">
+                  <span>Tanggal Mulai (WIB)</span>
+                  <span className="font-mono">{subEval.startDateLabel}</span>
+                </div>
+                <div className="flex justify-between py-2 border-b border-[#EBF0EC] dark:border-[#183025]">
+                  <span>Masa Berlaku Hingga (WIB)</span>
+                  <span className="font-mono font-semibold flex items-center gap-1.5">
+                    <CalendarClock className="w-3.5 h-3.5 text-[#6D9773]" />
+                    {subEval.endDateLabel}
+                    {!subEval.isProtected && subEval.daysRemaining !== null && (
+                      <span className="text-[#5B6D62] dark:text-[#96AEA0]">
+                        ({subEval.daysRemaining > 0 ? `${subEval.daysRemaining} hari lagi` : 'Berakhir'})
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <div className="flex justify-between py-2 border-b border-[#EBF0EC] dark:border-[#183025]">
+                  <span>Status Pembayaran</span>
+                  <span className="font-mono uppercase">{tenant.paymentStatus || 'verified'}</span>
+                </div>
+                <div className="flex justify-between py-2">
+                  <span>Pemakaian Token AI</span>
+                  <span className="font-mono">{tenant.aiTokensUsed.toLocaleString('id-ID')}</span>
+                </div>
+              </div>
+            </PanelCard>
+
+            <PanelCard
+              title="Perpanjangan Manual & Konfirmasi WhatsApp Founder"
+              subtitle="Transfer manual ke rekening resmi lalu kirim bukti transfer langsung di chat WhatsApp Founder"
+            >
+              <div className="space-y-4 text-xs">
+                {platformSettings?.bankAccountNumber && (
+                  <div className="rounded-xl border border-[#DCE8E0] dark:border-[#1E3B2E] bg-[#F7FBF8] dark:bg-[#0B1C15] p-3.5 space-y-1.5">
+                    <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">Rekening Transfer Resmi FARMO HUB</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span>
+                        {platformSettings.bankName || 'Bank'} ·{' '}
+                        <code className="font-mono font-bold">{platformSettings.bankAccountNumber}</code>
+                        {platformSettings.bankAccountHolder && ` (a.n. ${platformSettings.bankAccountHolder})`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(platformSettings.bankAccountNumber || '');
+                          onNotify('Nomor rekening disalin.');
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#D4DFD7] dark:border-[#244435] hover:bg-[#EFF4F1] dark:hover:bg-[#173227]"
+                      >
+                        <Copy className="w-3 h-3" />
+                        Salin
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <form onSubmit={handleCreatePaymentInvoice} className="space-y-3">
+                  <SearchableDropdown
+                    value={targetPlanId}
+                    onChange={(val) => setTargetPlanId(val)}
+                    options={plans.map((p) => ({
+                      value: p.planId,
+                      label: `${p.name} — ${formatIdr(cycle === 'annual' ? p.annualPrice : p.monthlyPrice)}/${cycle === 'annual' ? 'tahun' : 'bulan'}`,
+                    }))}
+                    placeholder="Pilih paket langganan..."
+                    searchPlaceholder="Cari paket..."
+                    ariaLabel="Pilih Paket Langganan"
+                  />
+
+                  <a
+                    href={waRenewUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-full bg-[#16794B] hover:bg-[#12623D] text-white font-semibold transition-colors"
+                  >
+                    <MessageCircle className="w-4 h-4 shrink-0" />
+                    <span>Perpanjang / Konfirmasi via WhatsApp Founder</span>
+                    <ExternalLink className="w-3.5 h-3.5 opacity-85" />
+                  </a>
+
+                  <div className="pt-2 border-t border-[#EBF0EC] dark:border-[#183025] space-y-2.5">
+                    <div className="text-[11px] text-[#5B6D62] dark:text-[#96AEA0]">
+                      Atau catat referensi invoice tagihan pending ke riwayat billing platform:
+                    </div>
+                    <SearchableDropdown
+                      value={payMethod}
+                      onChange={(val) => setPayMethod(val as 'va' | 'qris' | 'ewallet' | 'bank_transfer')}
+                      options={[
+                        { value: 'bank_transfer', label: 'Transfer Bank Manual' },
+                        { value: 'qris', label: 'QRIS' },
+                        { value: 'va', label: 'Virtual Account (VA)' },
+                        { value: 'ewallet', label: 'E-Wallet' },
+                      ]}
+                      placeholder="Pilih metode pembayaran..."
+                      searchPlaceholder="Cari metode..."
+                      ariaLabel="Metode Pembayaran Paket"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!isTenantAdmin}
+                      className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-full border border-[#0C3B2E] text-[#0C3B2E] dark:text-[#86E0B3] dark:border-[#6D9773] font-semibold disabled:opacity-50 hover:bg-[#EFF5F1] dark:hover:bg-[#132920]"
+                    >
+                      <CreditCard className="w-3.5 h-3.5" />
+                      Catat Tagihan Referensi (Pending)
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </PanelCard>
+          </div>
+        );
+      })()}
 
       {subTab === 'support' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
