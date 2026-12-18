@@ -124,6 +124,68 @@ class InMemoryFirestore {
       });
     }
 
+    // :runQuery
+    if (method === 'POST' && fullPath.endsWith('/documents:runQuery')) {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        structuredQuery?: {
+          from?: Array<{ collectionId: string }>;
+          where?: {
+            fieldFilter?: { field: { fieldPath: string }; op: string; value: Record<string, unknown> };
+            compositeFilter?: {
+              filters?: Array<{
+                fieldFilter?: { field: { fieldPath: string }; op: string; value: Record<string, unknown> };
+              }>;
+            };
+          };
+          limit?: number;
+        };
+      };
+      const colId = body.structuredQuery?.from?.[0]?.collectionId || '';
+      const filters: Array<{ fieldPath: string; value: unknown }> = [];
+      const extractVal = (v: Record<string, unknown>) =>
+        'stringValue' in v
+          ? v.stringValue
+          : 'booleanValue' in v
+            ? v.booleanValue
+            : 'integerValue' in v
+              ? Number(v.integerValue)
+              : 'doubleValue' in v
+                ? Number(v.doubleValue)
+                : null;
+      const where = body.structuredQuery?.where;
+      if (where?.fieldFilter) {
+        filters.push({
+          fieldPath: where.fieldFilter.field.fieldPath,
+          value: extractVal(where.fieldFilter.value),
+        });
+      }
+      if (where?.compositeFilter?.filters) {
+        for (const f of where.compositeFilter.filters) {
+          if (f.fieldFilter) {
+            filters.push({
+              fieldPath: f.fieldFilter.field.fieldPath,
+              value: extractVal(f.fieldFilter.value),
+            });
+          }
+        }
+      }
+      const prefix = `${colId}/`;
+      const matched: Array<{ document: { name: string; fields: Record<string, Record<string, unknown>> } }> = [];
+      for (const [k, fields] of this.docs.entries()) {
+        if (!k.startsWith(prefix) || k.slice(prefix.length).includes('/')) continue;
+        const decoded = decodeFirestoreDoc({ name: `${this.basePrefix}${k}`, fields });
+        const ok = filters.every((f) => decoded[f.fieldPath] === f.value);
+        if (ok) {
+          matched.push({ document: { name: `${this.basePrefix}${k}`, fields } });
+        }
+      }
+      const lim = body.structuredQuery?.limit ?? matched.length;
+      return new Response(JSON.stringify(matched.slice(0, lim)), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
     // Extract relative path after /documents/
     const marker = '/documents/';
     const idx = fullPath.indexOf(marker);
@@ -272,6 +334,7 @@ async function main() {
     tok_anggota_a: { uid: 'uid_anggota_a', email: 'anggota@alpha.test', email_verified: true } as DecodedIdToken,
     tok_investor_a: { uid: 'uid_investor_a', email: 'investor@alpha.test', email_verified: true } as DecodedIdToken,
     tok_deactivated: { uid: 'uid_deactivated', email: 'revoked@alpha.test', email_verified: true } as DecodedIdToken,
+    tok_cimalaka: { uid: 'uid_cimalaka', email: 'nirmala.architect01@gmail.com', email_verified: true } as DecodedIdToken,
   };
 
   const app = createApiApp({
@@ -1256,6 +1319,195 @@ async function main() {
         if (prevSecret === undefined) delete process.env.CRON_SECRET;
         else process.env.CRON_SECRET = prevSecret;
       }
+    });
+
+    // 17. Founder-Only Permanent Purge of Soft-Deleted Tenants, Complete Log Eradication & Same-Account Re-Registration
+    await runTest('17. Founder permanent purge erases soft-deleted tenant + logs & unlocks same Google account for re-registration', async () => {
+      mockFs.seed('platform_settings/global', {
+        registrationMode: 'automatic',
+        maintenanceMode: false,
+        paymentGatewayProvider: 'midtrans',
+        paymentGatewayEnabled: true,
+      });
+      mockFs.seed('tenants/tiramo_farm', {
+        tenantId: 'tiramo_farm',
+        name: 'Tiramo Farm',
+        status: 'active',
+        deleted: false,
+        ownerUid: 'uid_founder',
+        ownerEmail: 'tiramofarm@gmail.com',
+        planId: 'plan_enterprise',
+      });
+      mockFs.seed('tenant_owner_locks/uid_founder', {
+        ownerUid: 'uid_founder',
+        ownerEmail: 'tiramofarm@gmail.com',
+        tenantId: 'tiramo_farm',
+        requestId: '',
+        status: 'active',
+      });
+      mockFs.seed('tenants/tiramo_farm_dup', {
+        tenantId: 'tiramo_farm_dup',
+        name: 'Tiramo Farm',
+        status: 'deleted',
+        deleted: true,
+        ownerUid: 'uid_founder',
+        ownerEmail: 'tiramofarm@gmail.com',
+        planId: 'plan_enterprise',
+      });
+
+      // Seed soft-deleted tenant Cimalaka + subcollections + memberships + requests + platform audit logs + lock
+      mockFs.seed('tenants/cimalaka_test', {
+        tenantId: 'cimalaka_test',
+        name: 'Cimalaka',
+        status: 'deleted',
+        deleted: true,
+        ownerUid: 'uid_cimalaka',
+        ownerEmail: 'nirmala.architect01@gmail.com',
+        planId: 'plan_enterprise',
+      });
+      mockFs.seed('tenant_owner_locks/uid_cimalaka', {
+        ownerUid: 'uid_cimalaka',
+        ownerEmail: 'nirmala.architect01@gmail.com',
+        tenantId: 'cimalaka_test',
+        requestId: 'req_cimalaka_1',
+        status: 'deleted',
+      });
+      mockFs.seed('tenant_memberships/cimalaka_test_uid_cimalaka', {
+        membershipId: 'cimalaka_test_uid_cimalaka',
+        tenantId: 'cimalaka_test',
+        uid: 'uid_cimalaka',
+        email: 'nirmala.architect01@gmail.com',
+        role: 'tenant_super_admin',
+        status: 'suspended',
+      });
+      mockFs.seed('tenant_requests/req_cimalaka_1', {
+        requesterUid: 'uid_cimalaka',
+        email: 'nirmala.architect01@gmail.com',
+        companyName: 'Cimalaka',
+        status: 'approved',
+      });
+      mockFs.seed('platform_audit_logs/paud_cimalaka_del', {
+        actorUid: 'uid_founder',
+        actorEmail: 'tiramofarm@gmail.com',
+        action: 'soft_delete_tenant',
+        module: 'tenants',
+        targetId: 'cimalaka_test',
+      });
+      mockFs.seed('platform_audit_logs/paud_cimalaka_req', {
+        actorUid: 'uid_founder',
+        actorEmail: 'tiramofarm@gmail.com',
+        action: 'approve_tenant_request',
+        module: 'tenant_requests',
+        targetId: 'req_cimalaka_1',
+      });
+      mockFs.seed('platform_backup_telemetry/cimalaka_test', {
+        tenantId: 'cimalaka_test',
+        tenantName: 'Cimalaka',
+      });
+      mockFs.seed('tenants/cimalaka_test/transactions/tx_cim_1', {
+        tenantId: 'cimalaka_test',
+        amount: 50000,
+      });
+      mockFs.seed('tenants/cimalaka_test/audit_logs/aud_cim_1', {
+        tenantId: 'cimalaka_test',
+        action: 'CREATE',
+      });
+
+      // Before purge: same Google account is blocked from registering again
+      const eligBefore = await apiCall('/api/governance/registration-eligibility', {
+        method: 'GET',
+        token: 'tok_cimalaka',
+      });
+      assert.equal(eligBefore.status, 200);
+      assert.equal(eligBefore.json.eligible, false);
+
+      // Guard 1: Non-founder blocked (403)
+      const nonFounderPurge = await apiCall('/api/governance/tenants/purge', {
+        token: 'tok_admin_a',
+        body: { tenantId: 'cimalaka_test', confirmTenantName: 'Cimalaka', confirmPhrase: 'HAPUS PERMANEN' },
+      });
+      assert.equal(nonFounderPurge.status, 403);
+
+      // Guard 2: Primary protected tenant tiramo_farm blocked (403)
+      const primaryPurge = await apiCall('/api/governance/tenants/purge', {
+        token: 'tok_founder',
+        body: { tenantId: 'tiramo_farm', confirmTenantName: 'Tiramo Farm', confirmPhrase: 'HAPUS PERMANEN' },
+      });
+      assert.equal(primaryPurge.status, 403);
+
+      // Guard 3: Active tenant cannot skip soft delete (409)
+      const activePurge = await apiCall('/api/governance/tenants/purge', {
+        token: 'tok_founder',
+        body: { tenantId: 'tenant_alpha', confirmTenantName: 'Alpha Mushroom Farm', confirmPhrase: 'HAPUS PERMANEN' },
+      });
+      assert.equal(activePurge.status, 409);
+
+      // Guard 4: Wrong confirm phrase blocked (400)
+      const badPhrasePurge = await apiCall('/api/governance/tenants/purge', {
+        token: 'tok_founder',
+        body: { tenantId: 'cimalaka_test', confirmTenantName: 'Cimalaka', confirmPhrase: 'HAPUS' },
+      });
+      assert.equal(badPhrasePurge.status, 400);
+
+      // Execute Founder Permanent Purge on cimalaka_test
+      const purgeRes = await apiCall('/api/governance/tenants/purge', {
+        token: 'tok_founder',
+        body: { tenantId: 'cimalaka_test', confirmTenantName: 'Cimalaka', confirmPhrase: 'HAPUS PERMANEN' },
+      });
+      assert.equal(purgeRes.status, 200);
+      assert.equal(purgeRes.json.ok, true);
+      assert.equal(purgeRes.json.ownerLockReleased, true);
+      assert.equal(purgeRes.json.canOwnerReRegister, true);
+
+      // Verify zero traces remain in Firestore (tenant, subcollections, memberships, requests, telemetry, audit logs, lock)
+      assert.equal(mockFs.getDecoded('tenants/cimalaka_test'), null);
+      assert.equal(mockFs.listDecoded('tenants/cimalaka_test/transactions').length, 0);
+      assert.equal(mockFs.listDecoded('tenants/cimalaka_test/audit_logs').length, 0);
+      assert.equal(mockFs.getDecoded('tenant_memberships/cimalaka_test_uid_cimalaka'), null);
+      assert.equal(mockFs.getDecoded('tenant_requests/req_cimalaka_1'), null);
+      assert.equal(mockFs.getDecoded('platform_backup_telemetry/cimalaka_test'), null);
+      assert.equal(mockFs.getDecoded('tenant_owner_locks/uid_cimalaka'), null);
+      const remainingAuditsForCimalaka = mockFs
+        .listDecoded('platform_audit_logs')
+        .filter((l) => l.targetId === 'cimalaka_test' || l.targetId === 'req_cimalaka_1');
+      assert.equal(remainingAuditsForCimalaka.length, 0, 'No residual audit logs for purged tenant should remain');
+
+      // Same Google account is now immediately eligible AND can register a new tenant again!
+      const eligAfter = await apiCall('/api/governance/registration-eligibility', {
+        method: 'GET',
+        token: 'tok_cimalaka',
+      });
+      assert.equal(eligAfter.status, 200);
+      assert.equal(eligAfter.json.eligible, true);
+
+      const reReg = await apiCall('/api/governance/tenants/register', {
+        token: 'tok_cimalaka',
+        body: {
+          companyName: 'Cimalaka Reborn',
+          email: 'nirmala.architect01@gmail.com',
+          phone: '08123456789',
+          address: 'Sumedang',
+          businessType: 'Budidaya Jamur Tiram',
+          planId: 'plan_starter',
+        },
+      });
+      assert.equal(reReg.status, 201);
+      assert.equal(reReg.json.mode, 'automatic');
+      assert.ok(String(reReg.json.tenantId || '').startsWith('cimalaka_reborn_'));
+      const newLock = mockFs.getDecoded('tenant_owner_locks/uid_cimalaka');
+      assert.ok(newLock);
+      assert.equal(newLock?.status, 'active');
+
+      // Purging duplicate deleted tenant owned by Founder MUST preserve primary tiramo_farm & its active owner lock
+      const dupPurge = await apiCall('/api/governance/tenants/purge', {
+        token: 'tok_founder',
+        body: { tenantId: 'tiramo_farm_dup', confirmTenantName: 'Tiramo Farm', confirmPhrase: 'HAPUS PERMANEN' },
+      });
+      assert.equal(dupPurge.status, 200);
+      assert.equal(dupPurge.json.ownerLockReleased, false);
+      assert.equal(mockFs.getDecoded('tenants/tiramo_farm_dup'), null);
+      assert.ok(mockFs.getDecoded('tenants/tiramo_farm'), 'Primary tiramo_farm must stay intact');
+      assert.equal(mockFs.getDecoded('tenant_owner_locks/uid_founder')?.tenantId, 'tiramo_farm');
     });
   } finally {
     globalThis.fetch = realFetch;

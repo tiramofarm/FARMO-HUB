@@ -97,6 +97,16 @@ service cloud.firestore {
         (!('deleted' in get(tenantPath(tenantId)).data) || get(tenantPath(tenantId)).data.deleted != true);
     }
 
+    function isPurgeableDeletedTenant(tenantId) {
+      return isValidId(tenantId) &&
+        tenantId != 'tiramo_farm' &&
+        (
+          !exists(tenantPath(tenantId)) ||
+          get(tenantPath(tenantId)).data.status == 'deleted' ||
+          get(tenantPath(tenantId)).data.deleted == true
+        );
+    }
+
     function membershipPath(tenantId, uid) {
       return /databases/$(database)/documents/tenant_memberships/$(tenantId + '_' + uid);
     }
@@ -528,7 +538,17 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['tenantId', 'requestId', 'status', 'updatedAt']);
-      allow delete: if isPlatformAdmin() && isValidId(ownerUid) && existing().status == 'pending';
+      allow delete: if isValidId(ownerUid) && (
+        (isPlatformAdmin() && existing().status == 'pending') ||
+        (
+          isFounder() &&
+          existing().tenantId != 'tiramo_farm' &&
+          (
+            existing().status == 'deleted' ||
+            (existing().tenantId != '' && isPurgeableDeletedTenant(existing().tenantId))
+          )
+        )
+      );
     }
 
     match /subscription_plans/{planId} {
@@ -588,7 +608,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
-      allow delete: if false;
+      allow delete: if isFounder() && isValidId(requestId);
     }
 
     match /tenants/{tenantId} {
@@ -620,7 +640,9 @@ service cloud.firestore {
           (isPlatformAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'address', 'businessType', 'status', 'planId', 'billingCycle', 'trialEndsAt', 'subscriptionEndsAt', 'deleted', 'deletedAt', 'deletedBy', 'deletionReason', 'updatedAt'])) ||
           (hasTenantRole(tenantId, ['tenant_super_admin']) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'address', 'businessType', 'planId', 'billingCycle', 'storageUsedMb', 'aiTokensUsed', 'memberCount', 'updatedAt']))
         );
-      allow delete: if false;
+      allow delete: if isFounder() && isValidId(tenantId) &&
+        tenantId != 'tiramo_farm' &&
+        (existing().status == 'deleted' || existing().deleted == true);
 
       // -----------------------------------------------------------------------
       // Tenant Subcollections — Strict Tenant Isolation
@@ -709,7 +731,8 @@ service cloud.firestore {
           isValidTenantAuditLog(incoming(), tenantId) &&
           incoming().actorUid == request.auth.uid &&
           incoming().createdAt == request.time;
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isFounder() && isValidId(logId) && isPurgeableDeletedTenant(tenantId);
       }
 
       match /backup_connections/{connectionId} {
@@ -734,7 +757,10 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time;
-        allow delete: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(connectionId);
+        allow delete: if isValidId(tenantId) && isValidId(connectionId) && (
+          isTenantAdmin(tenantId) ||
+          (isFounder() && isPurgeableDeletedTenant(tenantId))
+        );
       }
 
       match /backup_schedules/{scheduleId} {
@@ -759,7 +785,10 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time;
-        allow delete: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(scheduleId);
+        allow delete: if isValidId(tenantId) && isValidId(scheduleId) && (
+          isTenantAdmin(tenantId) ||
+          (isFounder() && isPurgeableDeletedTenant(tenantId))
+        );
       }
 
       match /backup_history/{backupId} {
@@ -784,8 +813,10 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time;
-        allow delete: if isTenantAdmin(tenantId) && isValidId(tenantId) && isValidId(backupId) &&
-          existing().lockedByRestore != true;
+        allow delete: if isValidId(tenantId) && isValidId(backupId) && (
+          (isTenantAdmin(tenantId) && existing().lockedByRestore != true) ||
+          (isFounder() && isPurgeableDeletedTenant(tenantId))
+        );
       }
 
       match /restore_jobs/{jobId} {
@@ -810,7 +841,7 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time;
-        allow delete: if false;
+        allow delete: if isFounder() && isValidId(jobId) && isPurgeableDeletedTenant(tenantId);
       }
 
       match /reset_jobs/{jobId} {
@@ -839,7 +870,7 @@ service cloud.firestore {
           incoming().safetyBackupId == existing().safetyBackupId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time;
-        allow delete: if false;
+        allow delete: if isFounder() && isValidId(jobId) && isPurgeableDeletedTenant(tenantId);
       }
 
       match /{subCol}/{docId} {
@@ -920,7 +951,10 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (isTenantAdmin(existing().tenantId) || isPlatformAdmin()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['role', 'investorId', 'status', 'displayName', 'updatedAt']);
-      allow delete: if isValidId(membershipId) && isTenantAdmin(existing().tenantId);
+      allow delete: if isValidId(membershipId) && (
+        isTenantAdmin(existing().tenantId) ||
+        (isFounder() && isPurgeableDeletedTenant(existing().tenantId))
+      );
     }
 
     match /support_grants/{grantId} {
@@ -948,7 +982,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['active', 'expiresAt', 'scope', 'reason', 'updatedAt']);
-      allow delete: if false;
+      allow delete: if isFounder() && isValidId(grantId) && isPurgeableDeletedTenant(existing().tenantId);
     }
 
     match /support_tickets/{ticketId} {
@@ -974,7 +1008,7 @@ service cloud.firestore {
           (isPlatformStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'priority', 'updatedAt'])) ||
           (hasActiveMembership(existing().tenantId) && incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'status', 'updatedAt']))
         );
-      allow delete: if false;
+      allow delete: if isFounder() && isValidId(ticketId) && isPurgeableDeletedTenant(existing().tenantId);
     }
 
     match /platform_payments/{paymentId} {
@@ -996,7 +1030,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'externalRef', 'updatedAt']);
-      allow delete: if false;
+      allow delete: if isFounder() && isValidId(paymentId) && isPurgeableDeletedTenant(existing().tenantId);
     }
 
     match /platform_audit_logs/{logId} {
@@ -1005,7 +1039,8 @@ service cloud.firestore {
       allow create: if isActivePlatformAccount() && isValidId(logId) && isValidPlatformAuditLog(incoming()) &&
         incoming().actorUid == request.auth.uid &&
         incoming().createdAt == request.time;
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isFounder() && isValidId(logId) && existing().targetId != 'tiramo_farm';
     }
 
     match /platform_backup_telemetry/{tenantId} {
@@ -1015,7 +1050,7 @@ service cloud.firestore {
         (isTenantAdmin(tenantId) || isPlatformAdmin()) &&
         isValidPlatformBackupTelemetry(incoming(), tenantId) &&
         incoming().updatedAt == request.time;
-      allow delete: if false;
+      allow delete: if isFounder() && isPurgeableDeletedTenant(tenantId);
     }
 
     match /platform_backup_history/{backupId} {

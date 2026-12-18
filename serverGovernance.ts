@@ -4,6 +4,7 @@ import { DecodedIdToken } from 'firebase-admin/auth';
 import {
   commitFirestoreWrites,
   fetchFirestoreCollection,
+  fetchFirestoreCollectionAll,
   fetchFirestoreDoc,
   FirestoreWrite,
   runFirestoreQuery,
@@ -30,9 +31,60 @@ export const PRIMARY_PROTECTED_TENANT_ID = 'tiramo_farm';
 const VALID_PLATFORM_ROLES = new Set(['founder', 'platform_admin', 'support_admin', 'none']);
 const VALID_BILLING_CYCLES = new Set(['monthly', 'annual']);
 
+const ALL_TENANT_PURGE_SUBCOLLECTIONS = [
+  'master_items',
+  'transactions',
+  'journal_entries',
+  'opex_budgets',
+  'assets',
+  'baglog_batches',
+  'production_records',
+  'climate_records',
+  'employees',
+  'attendance_payroll',
+  'customers',
+  'sales',
+  'suppliers',
+  'inventory_items',
+  'inventory_movements',
+  'purchase_orders',
+  'simulations',
+  'tasks',
+  'approvals',
+  'notifications',
+  'documents',
+  'financial_periods',
+  'invitations',
+  'investors',
+  'profit_sharing',
+  'audit_logs',
+  'backup_connections',
+  'backup_schedules',
+  'backup_history',
+  'restore_jobs',
+  'reset_jobs',
+] as const;
+
 function dbDocPath(deps: GovernanceRouterDeps, relativeDocPath: string): string {
   const dbId = deps.firestoreBase.split('/databases/')[1].split('/documents')[0];
   return `projects/${deps.projectId}/databases/${dbId}/documents/${relativeDocPath}`;
+}
+
+async function commitDeletesInChunks(
+  deps: GovernanceRouterDeps,
+  idToken: string,
+  relativeDocPaths: string[],
+  chunkSize = 350,
+): Promise<number> {
+  const uniquePaths = Array.from(new Set(relativeDocPaths.filter(Boolean)));
+  for (let i = 0; i < uniquePaths.length; i += chunkSize) {
+    const slice = uniquePaths.slice(i, i + chunkSize);
+    const writes: FirestoreWrite[] = slice.map((relPath) => ({
+      delete: dbDocPath(deps, relPath),
+    }));
+    await commitFirestoreWrites(deps.firestoreBase, idToken, writes);
+  }
+  return uniquePaths.length;
 }
 
 function str(val: unknown, maxLen = 200): string {
@@ -1210,7 +1262,7 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
           `tenant_owner_locks/${ownerUid}`,
           admin.idToken,
         );
-        if (ownerLock) {
+        if (ownerLock && String(ownerLock.tenantId || '') === tenantId) {
           writes.push({
             update: {
               name: dbDocPath(deps, `tenant_owner_locks/${ownerUid}`),
@@ -1260,6 +1312,281 @@ export function createGovernanceRouter(deps: GovernanceRouterDeps) {
           : null,
         err,
         fallbackMessage: 'Gagal menghapus tenant (soft delete).',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 8b. POST /api/governance/tenants/purge (Founder-Only Permanent Purge)
+  // Permanently erases a soft-deleted tenant, ALL subcollections, memberships,
+  // related requests, platform audit logs targeting the tenant, and releases
+  // the owner's single-tenant registration lock so the Google account can
+  // register a new tenant again.
+  // ---------------------------------------------------------------------------
+  router.post('/tenants/purge', deps.requireAuth, async (req: GovernanceAuthedRequest, res: Response) => {
+    try {
+      const admin = await requirePlatformAdmin(req, res);
+      if (!admin) return;
+
+      if (admin.role !== 'founder') {
+        res.status(403).json({
+          error: 'Akses ditolak: Hanya Founder yang diizinkan melakukan penghapusan permanen (purge) tenant.',
+        });
+        return;
+      }
+
+      const body = req.body as {
+        tenantId?: string;
+        confirmTenantName?: string;
+        confirmPhrase?: string;
+      };
+
+      const tenantId = str(body.tenantId, 128);
+      const confirmTenantName = str(body.confirmTenantName, 160);
+      const confirmPhrase = str(body.confirmPhrase, 60);
+
+      if (!tenantId || !deps.validIdRegex.test(tenantId)) {
+        res.status(400).json({ error: 'ID tenant tidak valid.' });
+        return;
+      }
+      if (tenantId === PRIMARY_PROTECTED_TENANT_ID) {
+        res.status(403).json({
+          error: 'Tenant utama platform (Tiramo Farm) dilindungi secara permanen dan tidak boleh dihapus permanen.',
+        });
+        return;
+      }
+
+      const existing = await fetchFirestoreDoc(deps.firestoreBase, `tenants/${tenantId}`, admin.idToken);
+      if (!existing) {
+        res.status(404).json({
+          code: 'TENANT_NOT_FOUND',
+          error: 'Tenant tidak ditemukan atau sudah dihapus permanen.',
+        });
+        return;
+      }
+
+      const isAlreadySoftDeleted = existing.status === 'deleted' || existing.deleted === true;
+      if (!isAlreadySoftDeleted) {
+        res.status(409).json({
+          error:
+            'Penghapusan permanen diblokir: Tenant harus berada dalam status Dihapus (Soft Delete) terlebih dahulu sebelum dihapus permanen.',
+        });
+        return;
+      }
+
+      const tenantName = str(existing.name, 160);
+      if (!confirmTenantName || confirmTenantName.toLowerCase() !== tenantName.toLowerCase()) {
+        res.status(400).json({
+          error: `Konfirmasi nama perusahaan tidak cocok. Ketik persis "${tenantName}" untuk melanjutkan.`,
+        });
+        return;
+      }
+      if (confirmPhrase !== 'HAPUS PERMANEN') {
+        res.status(400).json({
+          error: 'Konfirmasi frasa tidak valid. Ketik persis "HAPUS PERMANEN" untuk melanjutkan.',
+        });
+        return;
+      }
+
+      const ownerUid = str(existing.ownerUid, 128);
+      const ownerEmail = str(existing.ownerEmail || existing.email, 200);
+
+      // 1. Collect all documents inside all 31 tenant subcollections (in batches of 6)
+      const subcollectionPaths: string[] = [];
+      for (let i = 0; i < ALL_TENANT_PURGE_SUBCOLLECTIONS.length; i += 6) {
+        const group = ALL_TENANT_PURGE_SUBCOLLECTIONS.slice(i, i + 6);
+        const results = await Promise.all(
+          group.map(async (subCol) => {
+            const docs = await fetchFirestoreCollectionAll(
+              deps.firestoreBase,
+              `tenants/${tenantId}/${subCol}`,
+              admin.idToken,
+            );
+            return docs
+              .map((d) => str(d.id, 128))
+              .filter((docId) => docId && deps.validIdRegex.test(docId))
+              .map((docId) => `tenants/${tenantId}/${subCol}/${docId}`);
+          }),
+        );
+        for (const paths of results) {
+          subcollectionPaths.push(...paths);
+        }
+      }
+
+      // 2. Collect related root collection records for this tenant
+      const [
+        allTenants,
+        allMemberships,
+        allGrants,
+        allTickets,
+        allPayments,
+        allRequests,
+        allPlatformAudits,
+        telemetryDoc,
+      ] = await Promise.all([
+        fetchFirestoreCollectionAll(deps.firestoreBase, 'tenants', admin.idToken),
+        fetchFirestoreCollectionAll(deps.firestoreBase, 'tenant_memberships', admin.idToken),
+        fetchFirestoreCollectionAll(deps.firestoreBase, 'support_grants', admin.idToken),
+        fetchFirestoreCollectionAll(deps.firestoreBase, 'support_tickets', admin.idToken),
+        fetchFirestoreCollectionAll(deps.firestoreBase, 'platform_payments', admin.idToken),
+        fetchFirestoreCollectionAll(deps.firestoreBase, 'tenant_requests', admin.idToken),
+        fetchFirestoreCollectionAll(deps.firestoreBase, 'platform_audit_logs', admin.idToken),
+        fetchFirestoreDoc(deps.firestoreBase, `platform_backup_telemetry/${tenantId}`, admin.idToken),
+      ]);
+
+      const ownerHasOtherNonDeletedTenant = ownerUid
+        ? allTenants.some(
+            (t) =>
+              str(t.tenantId || t.id, 128) !== tenantId &&
+              str(t.ownerUid, 128) === ownerUid &&
+              t.status !== 'deleted' &&
+              t.deleted !== true,
+          )
+        : false;
+
+      const membershipPaths = allMemberships
+        .filter((m) => str(m.tenantId, 128) === tenantId)
+        .map((m) => str(m.membershipId || m.id, 128))
+        .filter((id) => id && deps.validIdRegex.test(id))
+        .map((id) => `tenant_memberships/${id}`);
+
+      const supportGrantPaths = allGrants
+        .filter((g) => str(g.tenantId, 128) === tenantId)
+        .map((g) => str(g.id, 128))
+        .filter((id) => id && deps.validIdRegex.test(id))
+        .map((id) => `support_grants/${id}`);
+
+      const supportTicketPaths = allTickets
+        .filter((tk) => str(tk.tenantId, 128) === tenantId)
+        .map((tk) => str(tk.id, 128))
+        .filter((id) => id && deps.validIdRegex.test(id))
+        .map((id) => `support_tickets/${id}`);
+
+      const paymentPaths = allPayments
+        .filter((p) => str(p.tenantId, 128) === tenantId)
+        .map((p) => str(p.id, 128))
+        .filter((id) => id && deps.validIdRegex.test(id))
+        .map((id) => `platform_payments/${id}`);
+
+      const telemetryPaths = telemetryDoc ? [`platform_backup_telemetry/${tenantId}`] : [];
+
+      const ownerLock =
+        ownerUid && deps.validIdRegex.test(ownerUid)
+          ? await fetchFirestoreDoc(deps.firestoreBase, `tenant_owner_locks/${ownerUid}`, admin.idToken)
+          : null;
+      const lockedRequestId = ownerLock && str(ownerLock.tenantId, 128) === tenantId ? str(ownerLock.requestId, 128) : '';
+
+      const purgedRequestIds = new Set<string>();
+      const requestPaths: string[] = [];
+      for (const reqDoc of allRequests) {
+        const reqId = str(reqDoc.id, 128);
+        if (!reqId || !deps.validIdRegex.test(reqId)) continue;
+        const reqUid = str(reqDoc.requesterUid, 128);
+        const reqCompany = str(reqDoc.companyName, 160).toLowerCase();
+        const matchesOwnerOnly = ownerUid && reqUid === ownerUid && !ownerHasOtherNonDeletedTenant;
+        const matchesExactRequest =
+          (lockedRequestId && reqId === lockedRequestId) ||
+          (ownerUid &&
+            reqUid === ownerUid &&
+            reqCompany === tenantName.toLowerCase() &&
+            tenantName.toLowerCase() !== 'tiramo farm');
+        if (matchesOwnerOnly || matchesExactRequest) {
+          purgedRequestIds.add(reqId);
+          requestPaths.push(`tenant_requests/${reqId}`);
+        }
+      }
+
+      const auditLogPaths = allPlatformAudits
+        .filter((log) => {
+          const targetId = str(log.targetId, 128);
+          if (!targetId || targetId === PRIMARY_PROTECTED_TENANT_ID) return false;
+          return targetId === tenantId || purgedRequestIds.has(targetId);
+        })
+        .map((log) => str(log.id, 128))
+        .filter((id) => id && deps.validIdRegex.test(id))
+        .map((id) => `platform_audit_logs/${id}`);
+
+      // 3. Delete all subcollections & related records BEFORE deleting the tenant document
+      const deletedSubcollectionDocs = await commitDeletesInChunks(deps, admin.idToken, subcollectionPaths);
+      const deletedMemberships = await commitDeletesInChunks(deps, admin.idToken, membershipPaths);
+      const deletedSupportAndPayments = await commitDeletesInChunks(deps, admin.idToken, [
+        ...supportGrantPaths,
+        ...supportTicketPaths,
+        ...paymentPaths,
+      ]);
+      const deletedTelemetry = await commitDeletesInChunks(deps, admin.idToken, telemetryPaths);
+      const deletedRequests = await commitDeletesInChunks(deps, admin.idToken, requestPaths);
+      const deletedAuditLogs = await commitDeletesInChunks(deps, admin.idToken, auditLogPaths);
+
+      // 4. Release single-tenant owner registration lock (unless protecting another active tenant / tiramo_farm)
+      let ownerLockReleased = false;
+      if (ownerLock && ownerUid && deps.validIdRegex.test(ownerUid)) {
+        const lockTenantId = str(ownerLock.tenantId, 128);
+        const lockStatus = str(ownerLock.status, 40);
+        if (lockTenantId === PRIMARY_PROTECTED_TENANT_ID) {
+          // Safeguard: never delete primary tenant lock; restore status to active if accidentally marked deleted
+          if (lockStatus === 'deleted') {
+            await commitFirestoreWrites(deps.firestoreBase, admin.idToken, [
+              {
+                update: {
+                  name: dbDocPath(deps, `tenant_owner_locks/${ownerUid}`),
+                  fields: toFields({ status: 'active' }),
+                },
+                updateMask: { fieldPaths: ['status'] },
+                updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+                currentDocument: { exists: true },
+              },
+            ]);
+          }
+        } else if (
+          lockTenantId === tenantId ||
+          (lockStatus === 'deleted' && !ownerHasOtherNonDeletedTenant)
+        ) {
+          await commitDeletesInChunks(deps, admin.idToken, [`tenant_owner_locks/${ownerUid}`]);
+          ownerLockReleased = true;
+        }
+      }
+
+      // 5. Permanently delete the tenant document itself last (no residual audit log created)
+      await commitDeletesInChunks(deps, admin.idToken, [`tenants/${tenantId}`]);
+
+      const totalDocuments =
+        deletedSubcollectionDocs +
+        deletedMemberships +
+        deletedSupportAndPayments +
+        deletedTelemetry +
+        deletedRequests +
+        deletedAuditLogs +
+        (ownerLockReleased ? 1 : 0) +
+        1;
+
+      res.json({
+        ok: true,
+        tenantId,
+        tenantName,
+        ownerUid,
+        ownerEmail,
+        ownerLockReleased,
+        canOwnerReRegister: ownerLockReleased || !ownerHasOtherNonDeletedTenant,
+        deletedCounts: {
+          subcollectionDocs: deletedSubcollectionDocs,
+          memberships: deletedMemberships,
+          supportAndPayments: deletedSupportAndPayments,
+          telemetry: deletedTelemetry,
+          requests: deletedRequests,
+          auditLogs: deletedAuditLogs,
+          totalDocuments,
+        },
+      });
+    } catch (err) {
+      sendErrorResponse(req, res, {
+        module: 'governance:tenants',
+        operation: 'purge',
+        tenantId: typeof (req.body as { tenantId?: unknown })?.tenantId === 'string'
+          ? String((req.body as { tenantId?: string }).tenantId)
+          : null,
+        err,
+        fallbackMessage: 'Gagal menghapus tenant secara permanen.',
       });
     }
   });

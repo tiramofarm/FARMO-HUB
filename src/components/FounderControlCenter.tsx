@@ -30,6 +30,7 @@ import {
   changePlatformUserStatusViaApi,
   changeTenantStatusViaApi,
   createPlatformUserViaApi,
+  purgeDeletedTenantViaApi,
   rejectTenantRequestViaApi,
   softDeletePlatformUserViaApi,
   softDeleteTenantViaApi,
@@ -61,6 +62,7 @@ import {
   EditTenantModal,
   PlatformUserActionConfirmModal,
   RowActionMenu,
+  TenantPermanentPurgeModal,
   TenantSoftDeleteModal,
   TenantStatusConfirmModal,
   type RowActionItem,
@@ -122,6 +124,7 @@ export function FounderControlCenter({
     action: 'activate' | 'deactivate';
   } | null>(null);
   const [deletingTenant, setDeletingTenant] = useState<Tenant | null>(null);
+  const [purgingTenant, setPurgingTenant] = useState<Tenant | null>(null);
 
   const [editingPlatformUser, setEditingPlatformUser] = useState<PlatformUser | null>(null);
   const [platformUserConfirm, setPlatformUserConfirm] = useState<{
@@ -308,6 +311,28 @@ export function FounderControlCenter({
       void refreshAuditLogsOnly();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Gagal menghapus tenant.', 'error');
+      throw err;
+    }
+  };
+
+  const handleConfirmPurgeTenant = async (payload: {
+    tenantId: string;
+    confirmTenantName: string;
+    confirmPhrase: string;
+  }) => {
+    try {
+      const res = await purgeDeletedTenantViaApi(payload);
+      setTenants((prev) => prev.filter((t) => t.tenantId !== payload.tenantId));
+      setBackupTelemetry((prev) => prev.filter((b) => b.tenantId !== payload.tenantId));
+      const unlockNote = res.ownerLockReleased
+        ? ` Akun ${res.ownerEmail} kini dapat mendaftar ulang.`
+        : '';
+      onNotify(
+        `Tenant "${res.tenantName}" beserta ${res.deletedCounts.totalDocuments} dokumen & log terkait telah dihapus permanen.${unlockNote}`,
+      );
+      void loadAllPlatformData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal menghapus permanen tenant.', 'error');
       throw err;
     }
   };
@@ -627,6 +652,22 @@ export function FounderControlCenter({
             : 'Izin tidak mencukupi.',
         onClick: () => setDeletingTenant(t),
       },
+      ...(isDeleted
+        ? [
+            {
+              key: 'purge',
+              label: 'Hapus Permanen & Bebaskan Akun',
+              icon: <Trash2 className="w-3.5 h-3.5" />,
+              tone: 'danger' as const,
+              dividerBefore: true,
+              disabled: !isFounder || isProtected,
+              disabledReason: isProtected
+                ? 'Tenant utama platform (Tiramo Farm) tidak boleh dihapus permanen.'
+                : 'Hanya Founder yang dapat menghapus permanen data tenant dan log terkait.',
+              onClick: () => setPurgingTenant(t),
+            },
+          ]
+        : []),
     ];
   };
 
@@ -876,7 +917,7 @@ export function FounderControlCenter({
 
                 <PanelCard
                   title="Daftar Perusahaan (Tenants)"
-                  subtitle="Aksi tata kelola: Edit, Aktifkan, Nonaktifkan, dan Soft Delete dengan verifikasi berlapis"
+                  subtitle="Aksi tata kelola: Edit, Aktifkan, Nonaktifkan, Soft Delete, dan Hapus Permanen (khusus Founder pada tenant berstatus Dihapus)"
                   action={
                     <div className="flex flex-wrap items-center gap-2">
                       <div className="inline-flex items-center rounded-lg border border-[#D4DFD7] dark:border-[#244435] p-0.5 text-[11px]">
@@ -1569,6 +1610,12 @@ export function FounderControlCenter({
           setTenantStatusConfirm({ tenant: t, action: 'deactivate' })
         }
         onConfirmDelete={handleConfirmSoftDeleteTenant}
+      />
+
+      <TenantPermanentPurgeModal
+        tenant={purgingTenant}
+        onClose={() => setPurgingTenant(null)}
+        onConfirmPurge={handleConfirmPurgeTenant}
       />
 
       <EditPlatformUserModal

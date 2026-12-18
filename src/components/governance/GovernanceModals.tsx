@@ -740,6 +740,159 @@ export function TenantSoftDeleteModal({
 }
 
 /* ============================================================================
+ * 4b. TenantPermanentPurgeModal — Founder-only Permanent Purge + Unlock Account
+ * ========================================================================== */
+export function TenantPermanentPurgeModal({
+  tenant,
+  onClose,
+  onConfirmPurge,
+}: {
+  tenant: Tenant | null;
+  onClose: () => void;
+  onConfirmPurge: (payload: {
+    tenantId: string;
+    confirmTenantName: string;
+    confirmPhrase: string;
+  }) => Promise<void>;
+}) {
+  const [confirmName, setConfirmName] = useState('');
+  const [confirmPhrase, setConfirmPhrase] = useState('');
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!tenant) return;
+    setConfirmName('');
+    setConfirmPhrase('');
+    setAcknowledged(false);
+  }, [tenant]);
+
+  if (!tenant) return null;
+
+  const isDeletedStatus = tenant.status === 'deleted' || tenant.deleted === true;
+  const canSubmit =
+    isDeletedStatus &&
+    confirmName.trim().toLowerCase() === tenant.name.trim().toLowerCase() &&
+    confirmPhrase.trim().toUpperCase() === 'HAPUS PERMANEN' &&
+    acknowledged &&
+    !submitting;
+
+  const handlePurge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canSubmit) return;
+    setSubmitting(true);
+    try {
+      await onConfirmPurge({
+        tenantId: tenant.tenantId,
+        confirmTenantName: confirmName.trim(),
+        confirmPhrase: confirmPhrase.trim().toUpperCase(),
+      });
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <MotionModal
+      open={Boolean(tenant)}
+      title={`Hapus Permanen & Bebaskan Akun — ${tenant.name}`}
+      subtitle={`Penghapusan tuntas (Hard Purge) · ID: ${tenant.tenantId}`}
+      onClose={onClose}
+      maxWidthClass="max-w-xl"
+    >
+      <form onSubmit={handlePurge} className="space-y-4 text-xs">
+        <div className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/80 dark:bg-red-950/30 p-4 space-y-2 text-red-900 dark:text-red-200">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+            <div className="space-y-1.5 leading-relaxed">
+              <p className="font-semibold">
+                Tindakan ini BERSIFAT PERMANEN dan tidak dapat dibatalkan!
+              </p>
+              <p>Seluruh jejak data berikut akan dihapus tuntas dari database Firestore:</p>
+              <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                <li>Dokumen perusahaan <span className="font-mono font-semibold">{tenant.tenantId}</span> beserta seluruh 31 subkoleksi data operasional, master, akuntansi, dan riwayat backup.</li>
+                <li>Seluruh data keanggotaan (<span className="font-mono">tenant_memberships</span>), tiket dukungan, pembayaran, dan telemetri tenant ini.</li>
+                <li>Seluruh riwayat permohonan &amp; catatan log audit platform yang merujuk pada tenant ini.</li>
+                <li>
+                  <strong>Pembebasan Akun Pemilik:</strong> Kunci pendaftaran akun Google{' '}
+                  <span className="font-mono font-semibold">{tenant.ownerEmail || tenant.email}</span> akan dilepas sehingga akun tersebut dapat mendaftarkan perusahaan baru kembali di masa mendatang (kecuali akun masih memiliki tenant aktif lain).
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-3 rounded-xl border border-[#DCE5DF] dark:border-[#1E3B2E] p-4">
+          <div className="font-semibold text-[#0C3B2E] dark:text-[#EAF3ED]">
+            Verifikasi Ganda (Khusus Founder)
+          </div>
+
+          <div>
+            <label className="block font-medium mb-1">
+              Ketik nama perusahaan persis:{' '}
+              <span className="font-mono font-bold text-[#0C3B2E] dark:text-[#EAF3ED]">{tenant.name}</span>
+            </label>
+            <input
+              required
+              value={confirmName}
+              onChange={(e) => setConfirmName(e.target.value)}
+              placeholder={tenant.name}
+              className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent focus:outline-none focus:ring-2 focus:ring-red-400/40"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium mb-1">
+              Ketik frasa konfirmasi:{' '}
+              <span className="font-mono font-bold text-red-700 dark:text-red-400">HAPUS PERMANEN</span>
+            </label>
+            <input
+              required
+              value={confirmPhrase}
+              onChange={(e) => setConfirmPhrase(e.target.value)}
+              placeholder="HAPUS PERMANEN"
+              className="w-full px-3 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] bg-transparent font-mono uppercase focus:outline-none focus:ring-2 focus:ring-red-400/40"
+            />
+          </div>
+
+          <label className="flex items-start gap-2.5 pt-1 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={acknowledged}
+              onChange={(e) => setAcknowledged(e.target.checked)}
+              className="mt-0.5 rounded border-[#D4DFD7]"
+            />
+            <span className="text-[11px] leading-relaxed text-[#4B5F54] dark:text-[#9CB2A5]">
+              Saya memahami seluruh data, log terkait, dan keanggotaan tenant ini akan hilang secara permanen, dan akun Google pemilik akan dibebaskan untuk mendaftar ulang.
+            </span>
+          </label>
+        </div>
+
+        <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[#EBF0EC] dark:border-[#183025]">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={submitting}
+            className="px-4 py-2 rounded-xl border border-[#D4DFD7] dark:border-[#244435] font-medium"
+          >
+            Batal
+          </button>
+          <button
+            type="submit"
+            disabled={!canSubmit}
+            className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-red-700 text-white font-semibold hover:bg-red-800 disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+            Hapus Permanen Sekarang
+          </button>
+        </div>
+      </form>
+    </MotionModal>
+  );
+}
+
+/* ============================================================================
  * 5. EditPlatformUserModal — Rounded-2xl modal for editing Platform Staff
  * ========================================================================== */
 export function EditPlatformUserModal({
